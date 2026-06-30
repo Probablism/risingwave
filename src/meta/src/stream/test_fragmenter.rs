@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,18 +13,13 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::vec;
 
 use itertools::Itertools;
 use risingwave_common::catalog::{DatabaseId, FragmentTypeFlag, SchemaId, TableId};
 use risingwave_common::hash::VirtualNode;
-use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_pb::catalog::PbTable;
-use risingwave_pb::common::worker_node::Property;
-use risingwave_pb::common::{
-    PbColumnOrder, PbDirection, PbNullsAre, PbOrderType, WorkerNode, WorkerType,
-};
+use risingwave_pb::common::{PbColumnOrder, PbDirection, PbNullsAre, PbOrderType};
 use risingwave_pb::data::DataType;
 use risingwave_pb::data::data_type::TypeName;
 use risingwave_pb::ddl_service::TableJobType;
@@ -32,17 +27,16 @@ use risingwave_pb::expr::agg_call::PbKind as PbAggKind;
 use risingwave_pb::expr::expr_node::RexNode;
 use risingwave_pb::expr::expr_node::Type::{Add, GreaterThan};
 use risingwave_pb::expr::{AggCall, ExprNode, FunctionCall, PbInputRef};
-use risingwave_pb::plan_common::{ColumnCatalog, ColumnDesc, ExprContext, Field};
+use risingwave_pb::plan_common::{ColumnCatalog, ColumnDesc, Field};
 use risingwave_pb::stream_plan::stream_fragment_graph::{StreamFragment, StreamFragmentEdge};
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
     AggCallState, DispatchStrategy, DispatcherType, ExchangeNode, FilterNode, MaterializeNode,
-    PbDispatchOutputMapping, ProjectNode, SimpleAggNode, SourceNode, StreamContext,
+    PbDispatchOutputMapping, PbStreamContext, ProjectNode, SimpleAggNode, SourceNode,
     StreamFragmentGraph as StreamFragmentGraphProto, StreamNode, StreamSource, agg_call_state,
 };
 
 use crate::MetaResult;
-use crate::controller::cluster::StreamingClusterInfo;
 use crate::manager::{MetaSrvEnv, StreamingJob};
 use crate::model::StreamJobFragments;
 use crate::stream::{
@@ -131,9 +125,9 @@ fn make_source_internal_table(id: u32) -> PbTable {
         make_column(TypeName::Varchar, 1),
     ];
     PbTable {
-        id,
-        schema_id: SchemaId::placeholder().schema_id,
-        database_id: DatabaseId::placeholder().database_id,
+        id: id.into(),
+        schema_id: SchemaId::placeholder(),
+        database_id: DatabaseId::placeholder(),
         name: String::new(),
         columns,
         pk: vec![PbColumnOrder {
@@ -153,9 +147,9 @@ fn make_internal_table(id: u32, is_agg_value: bool) -> PbTable {
         columns.push(make_column(TypeName::Int32, 1));
     }
     PbTable {
-        id,
-        schema_id: SchemaId::placeholder().schema_id,
-        database_id: DatabaseId::placeholder().database_id,
+        id: id.into(),
+        schema_id: SchemaId::placeholder(),
+        database_id: DatabaseId::placeholder(),
         name: String::new(),
         columns,
         pk: vec![PbColumnOrder {
@@ -172,9 +166,9 @@ fn make_internal_table(id: u32, is_agg_value: bool) -> PbTable {
 
 fn make_empty_table(id: u32) -> PbTable {
     PbTable {
-        id,
-        schema_id: SchemaId::placeholder().schema_id,
-        database_id: DatabaseId::placeholder().database_id,
+        id: id.into(),
+        schema_id: SchemaId::placeholder(),
+        database_id: DatabaseId::placeholder(),
         name: String::new(),
         columns: vec![],
         pk: vec![],
@@ -209,7 +203,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
     let source_node = StreamNode {
         node_body: Some(NodeBody::Source(Box::new(SourceNode {
             source_inner: Some(StreamSource {
-                source_id: 1,
+                source_id: 1.into(),
                 state_table: Some(make_source_internal_table(0)),
                 columns,
                 ..Default::default()
@@ -219,12 +213,10 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         ..Default::default()
     };
     fragments.push(StreamFragment {
-        fragment_id: 2,
+        fragment_id: 2.into(),
         node: Some(source_node),
         fragment_type_mask: FragmentTypeFlag::Source as u32,
         requires_singleton: false,
-        table_ids_cnt: 0,
-        upstream_table_ids: vec![],
     });
 
     // exchange node
@@ -243,7 +235,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         ],
         input: vec![],
         stream_key: vec![2],
-        operator_id: 1,
+        operator_id: 1.into(),
         identity: "ExchangeExecutor".to_owned(),
         ..Default::default()
     };
@@ -266,7 +258,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         fields: vec![], // TODO: fill this later
         input: vec![exchange_node],
         stream_key: vec![0, 1],
-        operator_id: 2,
+        operator_id: 2.into(),
         identity: "FilterExecutor".to_owned(),
         ..Default::default()
     };
@@ -275,7 +267,6 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
     let simple_agg_node = StreamNode {
         node_body: Some(NodeBody::SimpleAgg(Box::new(SimpleAggNode {
             agg_calls: vec![make_sum_aggcall(0), make_sum_aggcall(1)],
-            distribution_key: Default::default(),
             is_append_only: false,
             agg_call_states: vec![make_agg_call_result_state(), make_agg_call_result_state()],
             intermediate_state_table: Some(make_empty_table(1)),
@@ -284,18 +275,16 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         input: vec![filter_node],
         fields: vec![], // TODO: fill this later
         stream_key: vec![0, 1],
-        operator_id: 3,
+        operator_id: 3.into(),
         identity: "SimpleAggExecutor".to_owned(),
         ..Default::default()
     };
 
     fragments.push(StreamFragment {
-        fragment_id: 1,
+        fragment_id: 1.into(),
         node: Some(simple_agg_node),
         fragment_type_mask: 0,
         requires_singleton: false,
-        table_ids_cnt: 0,
-        upstream_table_ids: vec![],
     });
 
     // exchange node
@@ -309,7 +298,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         fields: vec![make_field(TypeName::Int64), make_field(TypeName::Int64)],
         input: vec![],
         stream_key: vec![0, 1],
-        operator_id: 4,
+        operator_id: 4.into(),
         identity: "ExchangeExecutor".to_owned(),
         ..Default::default()
     };
@@ -318,7 +307,6 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
     let simple_agg_node_1 = StreamNode {
         node_body: Some(NodeBody::SimpleAgg(Box::new(SimpleAggNode {
             agg_calls: vec![make_sum_aggcall(0), make_sum_aggcall(1)],
-            distribution_key: Default::default(),
             is_append_only: false,
             agg_call_states: vec![make_agg_call_result_state(), make_agg_call_result_state()],
             intermediate_state_table: Some(make_empty_table(2)),
@@ -327,7 +315,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         fields: vec![], // TODO: fill this later
         input: vec![exchange_node_1],
         stream_key: vec![0, 1],
-        operator_id: 5,
+        operator_id: 5.into(),
         identity: "SimpleAggExecutor".to_owned(),
         ..Default::default()
     };
@@ -355,7 +343,7 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         fields: vec![], // TODO: fill this later
         input: vec![simple_agg_node_1],
         stream_key: vec![1, 2],
-        operator_id: 6,
+        operator_id: 6.into(),
         identity: "ProjectExecutor".to_owned(),
         ..Default::default()
     };
@@ -366,23 +354,24 @@ fn make_stream_fragments() -> Vec<StreamFragment> {
         stream_key: vec![],
         node_body: Some(NodeBody::Materialize(Box::new(MaterializeNode {
             // `table_id` and `table` are left empty when generated from frontend.
-            table_id: TableId::placeholder().table_id(),
+            table_id: TableId::placeholder(),
             table: None,
             column_orders: vec![make_column_order(1), make_column_order(2)],
+            staging_table: None,
+            refresh_progress_table: None,
+            cleaned_by_ttl_watermark: false,
         }))),
         fields: vec![], // TODO: fill this later
-        operator_id: 7,
+        operator_id: 7.into(),
         identity: "MaterializeExecutor".to_owned(),
         ..Default::default()
     };
 
     fragments.push(StreamFragment {
-        fragment_id: 0,
+        fragment_id: 0.into(),
         node: Some(mview_node),
         fragment_type_mask: FragmentTypeFlag::Mview as u32,
         requires_singleton: true,
-        table_ids_cnt: 0,
-        upstream_table_ids: vec![],
     });
 
     fragments
@@ -397,8 +386,8 @@ fn make_fragment_edges() -> Vec<StreamFragmentEdge> {
                 output_mapping: PbDispatchOutputMapping::identical(0).into(), /* dummy length as it's not used */
             }),
             link_id: 4,
-            upstream_id: 1,
-            downstream_id: 0,
+            upstream_id: 1.into(),
+            downstream_id: 0.into(),
         },
         StreamFragmentEdge {
             dispatch_strategy: Some(DispatchStrategy {
@@ -407,8 +396,8 @@ fn make_fragment_edges() -> Vec<StreamFragmentEdge> {
                 output_mapping: PbDispatchOutputMapping::identical(0).into(), /* dummy length as it's not used */
             }),
             link_id: 1,
-            upstream_id: 2,
-            downstream_id: 1,
+            upstream_id: 2.into(),
+            downstream_id: 1.into(),
         },
     ]
 }
@@ -418,67 +407,35 @@ fn make_stream_graph() -> StreamFragmentGraphProto {
     StreamFragmentGraphProto {
         fragments: HashMap::from_iter(fragments.into_iter().map(|f| (f.fragment_id, f))),
         edges: make_fragment_edges(),
-        ctx: Some(StreamContext::default()),
+        ctx: Some(PbStreamContext::default()),
         dependent_table_ids: vec![],
         table_ids_cnt: 3,
         parallelism: None,
+        backfill_parallelism: None,
+        adaptive_parallelism_strategy: Default::default(),
+        backfill_adaptive_parallelism_strategy: Default::default(),
         max_parallelism: VirtualNode::COUNT_FOR_TEST as _,
         backfill_order: Default::default(),
-    }
-}
-
-fn make_cluster_info() -> StreamingClusterInfo {
-    let worker_nodes: HashMap<u32, WorkerNode> = std::iter::once((
-        0,
-        WorkerNode {
-            id: 0,
-            property: Some(Property {
-                parallelism: 8,
-                resource_group: Some(DEFAULT_RESOURCE_GROUP.to_owned()),
-                ..Default::default()
-            }),
-            r#type: WorkerType::ComputeNode.into(),
-            ..Default::default()
-        },
-    ))
-    .collect();
-
-    let schedulable_workers = worker_nodes.keys().cloned().collect();
-
-    StreamingClusterInfo {
-        worker_nodes,
-        schedulable_workers,
-        unschedulable_workers: Default::default(),
     }
 }
 
 #[tokio::test]
 async fn test_graph_builder() -> MetaResult<()> {
     let env = MetaSrvEnv::for_test().await;
-    let parallel_degree = 4;
     let job = StreamingJob::Table(None, make_materialize_table(888), TableJobType::General);
 
     let graph = make_stream_graph();
-    let expr_context = ExprContext {
-        time_zone: graph.ctx.as_ref().unwrap().timezone.clone(),
-        strict_mode: false,
-    };
     let fragment_graph = StreamFragmentGraph::new(&env, graph, &job)?;
     let internal_tables = fragment_graph.incomplete_internal_tables();
 
-    let actor_graph_builder = ActorGraphBuilder::new(
-        job.id(),
-        DEFAULT_RESOURCE_GROUP.to_owned(),
-        CompleteStreamFragmentGraph::for_test(fragment_graph),
-        make_cluster_info(),
-        NonZeroUsize::new(parallel_degree).unwrap(),
-    )?;
+    let actor_graph_builder =
+        ActorGraphBuilder::new(CompleteStreamFragmentGraph::for_test(fragment_graph))?;
     let ActorGraphBuildResult {
         graph,
         upstream_fragment_downstreams,
         downstream_fragment_relations,
         ..
-    } = actor_graph_builder.generate_graph(&env, &job, expr_context)?;
+    } = actor_graph_builder.generate_graph()?;
 
     let new_fragment_relation = || {
         upstream_fragment_downstreams
@@ -491,12 +448,11 @@ async fn test_graph_builder() -> MetaResult<()> {
             })
     };
 
-    let stream_job_fragments = StreamJobFragments::for_test(TableId::default(), graph);
-    let actors = stream_job_fragments.actors();
-    let mview_actor_ids = stream_job_fragments.mview_actor_ids();
+    let stream_job_fragments = StreamJobFragments::for_test(0.into(), graph);
+    let mview_fragment_ids = stream_job_fragments.mview_fragment_ids();
 
-    assert_eq!(actors.len(), 9);
-    assert_eq!(mview_actor_ids, vec![1]);
+    assert_eq!(mview_fragment_ids.len(), 1);
+
     assert_eq!(internal_tables.len(), 3);
 
     for fragment in stream_job_fragments.fragments() {

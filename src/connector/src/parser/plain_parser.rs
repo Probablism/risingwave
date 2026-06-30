@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,8 +13,11 @@
 // limitations under the License.
 
 use risingwave_common::bail;
+use thiserror_ext::AsReport;
 
-use super::unified::json::TimestamptzHandling;
+use super::unified::json::{
+    BigintUnsignedHandlingMode, TimeHandling, TimestampHandling, TimestamptzHandling,
+};
 use super::unified::kv_event::KvEvent;
 use super::{
     AccessBuilderImpl, ByteStreamSourceParser, EncodingProperties, SourceStreamChunkRowWriter,
@@ -69,7 +72,13 @@ impl PlainParser {
         };
 
         let transaction_meta_builder = Some(AccessBuilderImpl::DebeziumJson(
-            DebeziumJsonAccessBuilder::new(TimestamptzHandling::GuessNumberUnit)?,
+            DebeziumJsonAccessBuilder::new(
+                TimestamptzHandling::GuessNumberUnit,
+                TimestampHandling::GuessNumberUnit,
+                TimeHandling::Micro,
+                BigintUnsignedHandlingMode::Long,
+                false,
+            )?,
         ));
 
         let schema_change_builder = Some(AccessBuilderImpl::DebeziumJson(
@@ -127,11 +136,55 @@ impl PlainParser {
 
                     return match parse_schema_change(
                         &accessor,
-                        self.source_ctx.source_id.into(),
+                        self.source_ctx.source_id,
+                        &self.source_ctx.source_name,
                         &self.source_ctx.connector_props,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(schema_change) => Ok(ParseResult::SchemaChange(schema_change)),
-                        Err(err) => Err(err)?,
+                        Err(err) => {
+                            // Report CDC auto schema change fail event
+                            let (fail_info, table_name, cdc_table_id) = match &err {
+                                crate::parser::AccessError::CdcAutoSchemaChangeError {
+                                    ty,
+                                    table_name,
+                                    ..
+                                } => {
+                                    // Parse table_name format: "schema"."table" -> schema.table
+                                    let clean_table_name =
+                                        table_name.trim_matches('"').replace("\".\"", ".");
+                                    let fail_info = format!(
+                                        "Unsupported data type '{}' in source '{}' table '{}'",
+                                        ty, self.source_ctx.source_name, clean_table_name
+                                    );
+                                    // Build cdc_table_id: source_name.schema.table_name
+                                    let cdc_table_id = format!(
+                                        "{}.{}",
+                                        self.source_ctx.source_name, clean_table_name
+                                    );
+
+                                    (fail_info, clean_table_name, cdc_table_id)
+                                }
+                                _ => {
+                                    let fail_info = format!(
+                                        "Failed to parse schema change: {:?}, source: {}",
+                                        err.as_report(),
+                                        self.source_ctx.source_name
+                                    );
+                                    (fail_info, "".to_owned(), "".to_owned())
+                                }
+                            };
+                            self.source_ctx.on_cdc_auto_schema_change_failure(
+                                self.source_ctx.source_id,
+                                table_name,
+                                cdc_table_id,
+                                "".to_owned(), // upstream_ddl is not available in this context
+                                fail_info,
+                            );
+
+                            Err(err)?
+                        }
                     };
                 }
                 CdcMessageType::Unspecified => {
@@ -208,17 +261,20 @@ mod tests {
     use std::sync::Arc;
 
     use expect_test::expect;
-    use futures::StreamExt;
     use futures::executor::block_on;
+    use futures::{StreamExt, TryStreamExt};
     use futures_async_stream::try_stream;
     use itertools::Itertools;
     use risingwave_common::catalog::ColumnCatalog;
-    use risingwave_pb::connector_service::cdc_message;
+    use risingwave_pb::connector_service::{SourceType, cdc_message};
 
     use super::*;
     use crate::parser::{MessageMeta, SourceStreamChunkBuilder, TransactionControl};
     use crate::source::cdc::DebeziumCdcMeta;
-    use crate::source::{ConnectorProperties, SourceCtrlOpts, SourceMessage, SplitId};
+    use crate::source::{
+        ConnectorProperties, SourceCtrlOpts, SourceMessage, SourceMessageEvent, SourceReaderEvent,
+        SplitId,
+    };
 
     #[tokio::test]
     async fn test_emit_transactional_chunk() {
@@ -248,16 +304,17 @@ mod tests {
         let message_stream = source_message_stream(transactional);
         let chunk_stream = crate::parser::parse_message_stream(
             parser,
-            message_stream.boxed(),
+            message_stream.map_ok(SourceMessageEvent::Data).boxed(),
             SourceCtrlOpts::for_test(),
         );
-        let output: std::result::Result<Vec<_>, _> = block_on(chunk_stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect();
+        let output: std::result::Result<Vec<_>, _> = block_on(chunk_stream.try_collect::<Vec<_>>());
         let output = output
             .unwrap()
             .into_iter()
-            .filter(|c| c.cardinality() > 0)
+            .filter_map(|event| match event {
+                SourceReaderEvent::DataChunk(chunk) if chunk.cardinality() > 0 => Some(chunk),
+                SourceReaderEvent::DataChunk(_) | SourceReaderEvent::SplitProgress(_) => None,
+            })
             .enumerate()
             .map(|(i, c)| {
                 if i == 0 {
@@ -289,16 +346,17 @@ mod tests {
         let message_stream = source_message_stream(transactional);
         let chunk_stream = crate::parser::parse_message_stream(
             parser,
-            message_stream.boxed(),
+            message_stream.map_ok(SourceMessageEvent::Data).boxed(),
             SourceCtrlOpts::for_test(),
         );
-        let output: std::result::Result<Vec<_>, _> = block_on(chunk_stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect();
+        let output: std::result::Result<Vec<_>, _> = block_on(chunk_stream.try_collect::<Vec<_>>());
         let output = output
             .unwrap()
             .into_iter()
-            .filter(|c| c.cardinality() > 0)
+            .filter_map(|event| match event {
+                SourceReaderEvent::DataChunk(chunk) if chunk.cardinality() > 0 => Some(chunk),
+                SourceReaderEvent::DataChunk(_) | SourceReaderEvent::SplitProgress(_) => None,
+            })
             .inspect(|c| {
                 // 5 data messages in a single chunk
                 assert_eq!(5, c.cardinality());
@@ -337,6 +395,7 @@ mod tests {
                         } else {
                             cdc_message::CdcMessageType::Data
                         },
+                        SourceType::Unspecified,
                     )),
                     split_id: SplitId::from("1001"),
                     offset: "0".into(),
@@ -351,6 +410,7 @@ mod tests {
                         "orders".to_owned(),
                         0,
                         cdc_message::CdcMessageType::Data,
+                        SourceType::Unspecified,
                     )),
                     split_id: SplitId::from("1001"),
                     offset: "0".into(),
@@ -369,6 +429,7 @@ mod tests {
                         } else {
                             cdc_message::CdcMessageType::Data
                         },
+                        SourceType::Unspecified,
                     )),
                     split_id: SplitId::from("1001"),
                     offset: "0".into(),
@@ -411,6 +472,7 @@ mod tests {
             "orders".to_owned(),
             0,
             cdc_message::CdcMessageType::TransactionMeta,
+            SourceType::Unspecified,
         ));
         let msg_meta = MessageMeta {
             source_meta: &cdc_meta,
@@ -478,6 +540,7 @@ mod tests {
             "mydb.test".to_owned(),
             0,
             cdc_message::CdcMessageType::SchemaChange,
+            SourceType::Mysql,
         ));
         let msg_meta = MessageMeta {
             source_meta: &cdc_meta,

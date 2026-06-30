@@ -31,7 +31,7 @@ statement ok
 create table t1 (id int primary key, name string, g int  as id + 1);
 
 statement error auto schema change not supported for sink-into-table
-create sink s into t1 from t with (connector = 'blackhole', auto.schema.change = 'true');
+create sink s into t1 from t with (auto.schema.change = 'true');
 
 statement error auto schema change not supported for table with non-hidden generated column or sys column
 create sink s from t1 with (connector = 'blackhole', auto.schema.change = 'true');
@@ -41,13 +41,16 @@ drop table t1;
 
 ## end
 
-## test only support backfill type as ArrangementBackfill
+## deprecated arrangement backfill setting is ignored
 
 statement ok
 SET STREAMING_USE_ARRANGEMENT_BACKFILL=false;
 
-statement error auto schema change only support for ArrangementBackfill
+statement ok
 create sink s from t with (connector = 'blackhole', auto.schema.change = 'true');
+
+statement ok
+drop sink s;
 
 statement ok
 SET STREAMING_USE_ARRANGEMENT_BACKFILL=true;
@@ -90,6 +93,18 @@ id                  integer             false     NULL
 name                character varying   false     NULL
 "t._row_id"         serial              true      NULL
 name1               character varying   false     NULL
+distribution key    t._row_id           NULL      NULL
+table description   s                   NULL      NULL
+
+statement ok
+alter table t drop column name1;
+
+query TTTT
+describe s;
+----
+id                  integer             false     NULL
+name                character varying   false     NULL
+"t._row_id"         serial              true      NULL
 distribution key    t._row_id           NULL      NULL
 table description   s                   NULL      NULL
 
@@ -236,6 +251,46 @@ statement ok
 drop table empty_table;
 
 # end
+
+# test auto schema change with sink decouple
+
+statement ok
+set sink_decouple to true;
+
+statement ok
+create table t2 (id int primary key, name string);
+
+statement ok
+create sink s from t2 with (connector = 'blackhole', auto.schema.change = 'true');
+
+statement ok
+insert into t2 values (1, 'aaa');
+
+statement ok
+alter table t2 add column v3 int default 66;
+
+statement ok
+insert into t2 values (2, 'bbb', 10);
+
+statement ok
+flush;
+
+query ITI rowsort
+select * from t2;
+----
+1 aaa 66
+2 bbb 10
+
+statement ok
+drop sink s;
+
+statement ok
+drop table t2;
+
+statement ok
+set sink_decouple to default;
+
+#end
 
 # error on auto schema change on cross database table
 statement ok

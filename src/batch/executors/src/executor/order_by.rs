@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -125,7 +125,7 @@ impl SortExecutor {
         let mut input_stream = self.child.execute();
         #[for_await]
         for chunk in &mut input_stream {
-            let chunk = chunk?.compact();
+            let chunk = chunk?.compact_vis();
             let chunk_estimated_heap_size = chunk.estimated_heap_size();
             chunks.push(chunk);
             if !self.mem_context.add(chunk_estimated_heap_size as i64) && check_memory {
@@ -336,7 +336,7 @@ impl SortSpillManager {
         spill_metrics: Arc<BatchSpillMetrics>,
     ) -> Result<Self> {
         let suffix_uuid = uuid::Uuid::new_v4();
-        let dir = format!("/{}-{}/", agg_identity, suffix_uuid);
+        let dir = format!("{}-{}/", agg_identity, suffix_uuid);
         let op = SpillOp::create(dir, spill_backend)?;
         let input_writers = Vec::with_capacity(partition_num);
         let input_chunk_builders = Vec::with_capacity(partition_num);
@@ -852,7 +852,7 @@ mod tests {
                 Field::unnamed(
                     StructType::unnamed(vec![DataType::Varchar, DataType::Float32]).into(),
                 ),
-                Field::unnamed(DataType::List(Box::new(DataType::Int64))),
+                Field::unnamed(DataType::Int64.list()),
             ],
         };
         let mut struct_builder = StructArrayBuilder::with_type(
@@ -862,8 +862,7 @@ mod tests {
                 DataType::Float32,
             ])),
         );
-        let mut list_builder =
-            ListArrayBuilder::with_type(0, DataType::List(Box::new(DataType::Int64)));
+        let mut list_builder = ListArrayBuilder::with_type(0, DataType::Int64.list());
         // {abcd, -1.2}   .
         // {c, 0}         [1, ., 3]
         // {c, .}         .
@@ -918,8 +917,7 @@ mod tests {
                 DataType::Float32,
             ])),
         );
-        let mut list_builder =
-            ListArrayBuilder::with_type(0, DataType::List(Box::new(DataType::Int64)));
+        let mut list_builder = ListArrayBuilder::with_type(0, DataType::Int64.list());
         // {abcd, -1.2}   .
         // {c, 0}         [2]
         // {c, 0}         [1, ., 3]

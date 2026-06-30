@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
+
 use pgwire::pg_response::{PgResponse, StatementType};
+use risingwave_batch::task::ShutdownToken;
 use risingwave_common::bail;
 use risingwave_common::catalog::Engine;
 use risingwave_connector::sink::CONNECTOR_TYPE_KEY;
@@ -21,10 +24,27 @@ use risingwave_sqlparser::ast::ObjectName;
 use crate::binder::Binder;
 use crate::error::{ErrorCode, Result, RwError};
 use crate::handler::{HandlerArgs, RwPgResponse};
+use crate::scheduler::SchedulerError;
+
+async fn await_cancelable<T, E, F>(shutdown_rx: &mut ShutdownToken, future: F) -> Result<T>
+where
+    E: Into<RwError>,
+    F: Future<Output = std::result::Result<T, E>>,
+{
+    tokio::pin!(future);
+
+    tokio::select! {
+        result = &mut future => result.map_err(Into::into),
+        _ = shutdown_rx.cancelled() => {
+            Err(SchedulerError::QueryCancelled("Cancelled by user".to_owned()).into())
+        }
+    }
+}
 
 pub async fn handle_vacuum(
     handler_args: HandlerArgs,
     object_name: ObjectName,
+    full: bool,
 ) -> Result<RwPgResponse> {
     let session = &handler_args.session;
     let db_name = &session.database();
@@ -65,7 +85,7 @@ pub async fn handle_vacuum(
                         ))
                     })?;
 
-                sink.id.sink_id()
+                sink.id
             } else {
                 return Err(ErrorCode::InvalidInputSyntax(format!(
                     "VACUUM can only be used on Iceberg engine tables or Iceberg sinks, but table '{}' uses {:?} engine",
@@ -79,7 +99,7 @@ pub async fn handle_vacuum(
         {
             if let Some(connector_type) = sink.properties.get(CONNECTOR_TYPE_KEY) {
                 if connector_type == "iceberg" {
-                    sink.id.sink_id()
+                    sink.id
                 } else {
                     return Err(ErrorCode::InvalidInputSyntax(format!(
                         "VACUUM can only be used on Iceberg sinks, but sink '{}' is of type '{}'",
@@ -99,10 +119,33 @@ pub async fn handle_vacuum(
         }
     };
 
-    session
-        .env()
-        .meta_client()
-        .compact_iceberg_table(sink_id)
+    let mut shutdown_rx = session.reset_cancel_query_flag();
+
+    if full {
+        // VACUUM FULL: perform compaction followed by snapshot expiration
+        await_cancelable(
+            &mut shutdown_rx,
+            session.env().meta_client().compact_iceberg_table(sink_id),
+        )
         .await?;
+        await_cancelable(
+            &mut shutdown_rx,
+            session
+                .env()
+                .meta_client()
+                .expire_iceberg_table_snapshots(sink_id),
+        )
+        .await?;
+    } else {
+        // Regular VACUUM: only expire snapshots
+        await_cancelable(
+            &mut shutdown_rx,
+            session
+                .env()
+                .meta_client()
+                .expire_iceberg_table_snapshots(sink_id),
+        )
+        .await?;
+    }
     Ok(PgResponse::builder(StatementType::VACUUM).into())
 }

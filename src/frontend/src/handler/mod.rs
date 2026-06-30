@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ use pgwire::pg_response::StatementType::{self, ABORT, BEGIN, COMMIT, ROLLBACK, S
 use pgwire::pg_response::{PgResponse, PgResponseBuilder, RowSetResult};
 use pgwire::pg_server::BoxedError;
 use pgwire::types::{Format, Row};
-use risingwave_common::catalog::AlterDatabaseParam;
+use risingwave_common::catalog::{AlterDatabaseParam, ICEBERG_SINK_PREFIX};
 use risingwave_common::types::Fields;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::{bail, bail_not_implemented};
@@ -42,6 +42,8 @@ use crate::scheduler::{DistributedQueryStream, LocalQueryStream};
 use crate::session::SessionImpl;
 use crate::utils::WithOptions;
 
+mod alter_compaction_group;
+mod alter_connection_props;
 mod alter_database_param;
 mod alter_mv;
 mod alter_owner;
@@ -54,14 +56,20 @@ mod alter_sink_props;
 mod alter_source_column;
 mod alter_source_props;
 mod alter_source_with_sr;
+mod alter_streaming_config;
 mod alter_streaming_enable_unaligned_join;
 mod alter_streaming_rate_limit;
+mod alter_subscription_retention;
 mod alter_swap_rename;
 mod alter_system;
 mod alter_table_column;
 pub mod alter_table_drop_connector;
+pub mod alter_table_props;
 mod alter_table_with_sr;
 pub mod alter_user;
+mod alter_utils;
+mod alter_watermark;
+mod backup;
 pub mod cancel_job;
 pub mod close_cursor;
 mod comment;
@@ -82,6 +90,7 @@ pub mod create_table_as;
 pub mod create_user;
 pub mod create_view;
 pub mod declare_cursor;
+mod delete_meta_snapshot;
 pub mod describe;
 pub mod discard;
 mod drop_connection;
@@ -109,6 +118,7 @@ pub mod privilege;
 pub mod query;
 mod recover;
 mod refresh;
+mod reset_source;
 pub mod show;
 mod transaction;
 mod use_db;
@@ -117,7 +127,9 @@ pub mod vacuum;
 pub mod variable;
 mod wait;
 
-pub use alter_table_column::{get_new_table_definition_for_cdc_table, get_replace_table_plan};
+pub use alter_table_column::{
+    fetch_table_catalog_for_alter, get_new_table_definition_for_cdc_table, get_replace_table_plan,
+};
 
 /// The [`PgResponseBuilder`] used by RisingWave.
 pub type RwPgResponseBuilder = PgResponseBuilder<PgResponseStream>;
@@ -274,7 +286,15 @@ pub async fn handle(
             statement,
             analyze,
             options,
-        } => explain::handle_explain(handler_args, *statement, options, analyze).await,
+        } => {
+            Box::pin(explain::handle_explain(
+                handler_args,
+                *statement,
+                options,
+                analyze,
+            ))
+            .await
+        }
         Statement::ExplainAnalyzeStreamJob {
             target,
             duration_secs,
@@ -382,7 +402,7 @@ pub async fn handle(
             source_watermarks,
             append_only,
             on_conflict,
-            with_version_column,
+            with_version_columns,
             cdc_table_info,
             include_column_options,
             webhook_info,
@@ -403,13 +423,16 @@ pub async fn handle(
                     columns,
                     append_only,
                     on_conflict,
-                    with_version_column.map(|x| x.real_value()),
+                    with_version_columns
+                        .iter()
+                        .map(|col| col.real_value())
+                        .collect(),
                     engine,
                 )
                 .await;
             }
             let format_encode = format_encode.map(|s| s.into_v2_with_warning());
-            create_table::handle_create_table(
+            Box::pin(create_table::handle_create_table(
                 handler_args,
                 name,
                 columns,
@@ -420,12 +443,15 @@ pub async fn handle(
                 source_watermarks,
                 append_only,
                 on_conflict,
-                with_version_column.map(|x| x.real_value()),
+                with_version_columns
+                    .iter()
+                    .map(|col| col.real_value())
+                    .collect(),
                 cdc_table_info,
                 include_column_options,
                 webhook_info,
                 engine,
-            )
+            ))
             .await
         }
         Statement::CreateDatabase {
@@ -479,7 +505,7 @@ pub async fn handle(
             DescribeKind::Plain => describe::handle_describe(handler_args, name),
         },
         Statement::DescribeFragment { fragment_id } => {
-            describe::handle_describe_fragment(handler_args, fragment_id).await
+            describe::handle_describe_fragment(handler_args, fragment_id.into()).await
         }
         Statement::Discard(..) => discard::handle_discard(handler_args),
         Statement::ShowObjects {
@@ -508,8 +534,9 @@ pub async fn handle(
                     | ObjectType::Index
                     | ObjectType::Table
                     | ObjectType::Schema
-                    | ObjectType::Connection => true,
-                    ObjectType::Database | ObjectType::User | ObjectType::Secret => {
+                    | ObjectType::Connection
+                    | ObjectType::Secret => true,
+                    ObjectType::Database | ObjectType::User => {
                         bail_not_implemented!("DROP CASCADE");
                     }
                 }
@@ -567,7 +594,8 @@ pub async fn handle(
                     .await
                 }
                 ObjectType::Secret => {
-                    drop_secret::handle_drop_secret(handler_args, object_name, if_exists).await
+                    drop_secret::handle_drop_secret(handler_args, object_name, if_exists, cascade)
+                        .await
                 }
             }
         }
@@ -592,6 +620,15 @@ pub async fn handle(
         | Statement::Insert { .. }
         | Statement::Delete { .. }
         | Statement::Update { .. } => query::handle_query(handler_args, stmt, formats).await,
+        Statement::Copy {
+            entity: CopyEntity::Query(query),
+            target: CopyTarget::Stdout,
+        } => {
+            let response =
+                query::handle_query(handler_args, Statement::Query(query), vec![Format::Text])
+                    .await?;
+            Ok(response.into_copy_query_to_stdout())
+        }
         Statement::CreateView {
             materialized,
             if_not_exists,
@@ -621,7 +658,11 @@ pub async fn handle(
             }
         }
         Statement::Flush => flush::handle_flush(handler_args).await,
-        Statement::Wait => wait::handle_wait(handler_args).await,
+        Statement::Wait(target) => wait::handle_wait(handler_args, target).await,
+        Statement::Backup => backup::handle_backup(handler_args).await,
+        Statement::DeleteMetaSnapshots { snapshot_ids } => {
+            delete_meta_snapshot::handle_delete_meta_snapshots(handler_args, snapshot_ids).await
+        }
         Statement::Recover => recover::handle_recover(handler_args).await,
         Statement::SetVariable {
             local: _,
@@ -652,11 +693,13 @@ pub async fn handle(
         Statement::CreateIndex {
             name,
             table_name,
+            method,
             columns,
             include,
             distributed_by,
             unique,
             if_not_exists,
+            with_properties: _,
         } => {
             if unique {
                 bail_not_implemented!("create unique index");
@@ -667,7 +710,8 @@ pub async fn handle(
                 if_not_exists,
                 name,
                 table_name,
-                columns.to_vec(),
+                method,
+                columns.clone(),
                 include,
                 distributed_by,
             )
@@ -683,6 +727,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_DATABASE,
+                    None,
                 )
                 .await
             }
@@ -754,6 +799,18 @@ pub async fn handle(
                 )
                 .await
             }
+            AlterDatabaseOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                alter_database_param::handle_alter_database_resource_group(
+                    handler_args,
+                    name,
+                    resource_group,
+                    deferred,
+                )
+                .await
+            }
         },
         Statement::AlterSchema { name, operation } => match operation {
             AlterSchemaOperation::RenameSchema { schema_name } => {
@@ -765,6 +822,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_SCHEMA,
+                    None,
                 )
                 .await
             }
@@ -782,7 +840,26 @@ pub async fn handle(
             AlterTableOperation::AddColumn { .. }
             | AlterTableOperation::DropColumn { .. }
             | AlterTableOperation::AlterColumn { .. } => {
-                alter_table_column::handle_alter_table_column(handler_args, name, operation).await
+                Box::pin(alter_table_column::handle_alter_table_column(
+                    handler_args,
+                    name,
+                    operation,
+                ))
+                .await
+            }
+            AlterTableOperation::AlterWatermark {
+                column_name,
+                expr,
+                with_ttl,
+            } => {
+                Box::pin(alter_watermark::handle_alter_watermark(
+                    handler_args,
+                    name,
+                    column_name,
+                    expr,
+                    with_ttl,
+                ))
+                .await
             }
             AlterTableOperation::RenameTable { table_name } => {
                 alter_rename::handle_rename_table(handler_args, TableType::Table, name, table_name)
@@ -794,6 +871,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_TABLE,
+                    None,
                 )
                 .await
             }
@@ -802,6 +880,19 @@ pub async fn handle(
                 deferred,
             } => {
                 alter_parallelism::handle_alter_parallelism(
+                    handler_args,
+                    name,
+                    parallelism,
+                    StatementType::ALTER_TABLE,
+                    deferred,
+                )
+                .await
+            }
+            AlterTableOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                alter_parallelism::handle_alter_backfill_parallelism(
                     handler_args,
                     name,
                     parallelism,
@@ -821,34 +912,64 @@ pub async fn handle(
                 .await
             }
             AlterTableOperation::RefreshSchema => {
-                alter_table_with_sr::handle_refresh_schema(handler_args, name).await
+                Box::pin(alter_table_with_sr::handle_refresh_schema(
+                    handler_args,
+                    name,
+                ))
+                .await
             }
             AlterTableOperation::SetSourceRateLimit { rate_limit } => {
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
-                    PbThrottleTarget::TableWithSource,
+                    PbThrottleTarget::Table,
+                    risingwave_pb::common::PbThrottleType::Source,
                     name,
                     rate_limit,
                 )
                 .await
             }
             AlterTableOperation::DropConnector => {
-                alter_table_drop_connector::handle_alter_table_drop_connector(handler_args, name)
-                    .await
+                Box::pin(
+                    alter_table_drop_connector::handle_alter_table_drop_connector(
+                        handler_args,
+                        name,
+                    ),
+                )
+                .await
             }
             AlterTableOperation::SetDmlRateLimit { rate_limit } => {
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
-                    PbThrottleTarget::TableDml,
+                    PbThrottleTarget::Table,
+                    risingwave_pb::common::PbThrottleType::Dml,
                     name,
                     rate_limit,
+                )
+                .await
+            }
+            AlterTableOperation::SetConfig { entries } => {
+                alter_streaming_config::handle_alter_streaming_set_config(
+                    handler_args,
+                    name,
+                    entries,
+                    StatementType::ALTER_TABLE,
+                )
+                .await
+            }
+            AlterTableOperation::ResetConfig { keys } => {
+                alter_streaming_config::handle_alter_streaming_reset_config(
+                    handler_args,
+                    name,
+                    keys,
+                    StatementType::ALTER_TABLE,
                 )
                 .await
             }
             AlterTableOperation::SetBackfillRateLimit { rate_limit } => {
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
-                    PbThrottleTarget::CdcTable,
+                    PbThrottleTarget::Table,
+                    risingwave_pb::common::PbThrottleType::Backfill,
                     name,
                     rate_limit,
                 )
@@ -864,13 +985,7 @@ pub async fn handle(
                 .await
             }
             AlterTableOperation::AlterConnectorProps { alter_props } => {
-                // If exists a associated source, it should be of the same name.
-                crate::handler::alter_source_props::handle_alter_table_connector_props(
-                    handler_args,
-                    name,
-                    alter_props,
-                )
-                .await
+                alter_table_props::handle_alter_table_props(handler_args, name, alter_props).await
             }
             AlterTableOperation::AddConstraint { .. }
             | AlterTableOperation::DropConstraint { .. }
@@ -897,6 +1012,50 @@ pub async fn handle(
                     parallelism,
                     StatementType::ALTER_INDEX,
                     deferred,
+                )
+                .await
+            }
+            AlterIndexOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                alter_parallelism::handle_alter_backfill_parallelism(
+                    handler_args,
+                    name,
+                    parallelism,
+                    StatementType::ALTER_INDEX,
+                    deferred,
+                )
+                .await
+            }
+            AlterIndexOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                alter_resource_group::handle_alter_resource_group(
+                    handler_args,
+                    name,
+                    resource_group,
+                    StatementType::ALTER_INDEX,
+                    deferred,
+                )
+                .await
+            }
+            AlterIndexOperation::SetConfig { entries } => {
+                alter_streaming_config::handle_alter_streaming_set_config(
+                    handler_args,
+                    name,
+                    entries,
+                    StatementType::ALTER_INDEX,
+                )
+                .await
+            }
+            AlterIndexOperation::ResetConfig { keys } => {
+                alter_streaming_config::handle_alter_streaming_reset_config(
+                    handler_args,
+                    name,
+                    keys,
+                    StatementType::ALTER_INDEX,
                 )
                 .await
             }
@@ -941,6 +1100,22 @@ pub async fn handle(
                     )
                     .await
                 }
+                AlterViewOperation::SetBackfillParallelism {
+                    parallelism,
+                    deferred,
+                } => {
+                    if !materialized {
+                        bail_not_implemented!("ALTER VIEW SET BACKFILL PARALLELISM");
+                    }
+                    alter_parallelism::handle_alter_backfill_parallelism(
+                        handler_args,
+                        name,
+                        parallelism,
+                        statement_type,
+                        deferred,
+                    )
+                    .await
+                }
                 AlterViewOperation::SetResourceGroup {
                     resource_group,
                     deferred,
@@ -963,6 +1138,7 @@ pub async fn handle(
                         name,
                         new_owner_name,
                         statement_type,
+                        None,
                     )
                     .await
                 }
@@ -983,6 +1159,7 @@ pub async fn handle(
                     alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                         handler_args,
                         PbThrottleTarget::Mv,
+                        risingwave_pb::common::PbThrottleType::Backfill,
                         name,
                         rate_limit,
                     )
@@ -1015,6 +1192,30 @@ pub async fn handle(
                     }
                     alter_mv::handle_alter_mv(handler_args, name, query).await
                 }
+                AlterViewOperation::SetConfig { entries } => {
+                    if !materialized {
+                        bail!("SET CONFIG is only supported for materialized views");
+                    }
+                    alter_streaming_config::handle_alter_streaming_set_config(
+                        handler_args,
+                        name,
+                        entries,
+                        statement_type,
+                    )
+                    .await
+                }
+                AlterViewOperation::ResetConfig { keys } => {
+                    if !materialized {
+                        bail!("RESET CONFIG is only supported for materialized views");
+                    }
+                    alter_streaming_config::handle_alter_streaming_reset_config(
+                        handler_args,
+                        name,
+                        keys,
+                        statement_type,
+                    )
+                    .await
+                }
             }
         }
 
@@ -1031,6 +1232,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_SINK,
+                    None,
                 )
                 .await
             }
@@ -1057,6 +1259,50 @@ pub async fn handle(
                 )
                 .await
             }
+            AlterSinkOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                alter_parallelism::handle_alter_backfill_parallelism(
+                    handler_args,
+                    name,
+                    parallelism,
+                    StatementType::ALTER_SINK,
+                    deferred,
+                )
+                .await
+            }
+            AlterSinkOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                alter_resource_group::handle_alter_resource_group(
+                    handler_args,
+                    name,
+                    resource_group,
+                    StatementType::ALTER_SINK,
+                    deferred,
+                )
+                .await
+            }
+            AlterSinkOperation::SetConfig { entries } => {
+                alter_streaming_config::handle_alter_streaming_set_config(
+                    handler_args,
+                    name,
+                    entries,
+                    StatementType::ALTER_SINK,
+                )
+                .await
+            }
+            AlterSinkOperation::ResetConfig { keys } => {
+                alter_streaming_config::handle_alter_streaming_reset_config(
+                    handler_args,
+                    name,
+                    keys,
+                    StatementType::ALTER_SINK,
+                )
+                .await
+            }
             AlterSinkOperation::SwapRenameSink { target_sink } => {
                 alter_swap_rename::handle_swap_rename(
                     handler_args,
@@ -1070,6 +1316,17 @@ pub async fn handle(
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
                     PbThrottleTarget::Sink,
+                    risingwave_pb::common::PbThrottleType::Sink,
+                    name,
+                    rate_limit,
+                )
+                .await
+            }
+            AlterSinkOperation::SetBackfillRateLimit { rate_limit } => {
+                alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
+                    handler_args,
+                    PbThrottleTarget::Sink,
+                    risingwave_pb::common::PbThrottleType::Backfill,
                     name,
                     rate_limit,
                 )
@@ -1095,6 +1352,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_SUBSCRIPTION,
+                    None,
                 )
                 .await
             }
@@ -1105,6 +1363,14 @@ pub async fn handle(
                     new_schema_name,
                     StatementType::ALTER_SUBSCRIPTION,
                     None,
+                )
+                .await
+            }
+            AlterSubscriptionOperation::SetRetention { retention } => {
+                alter_subscription_retention::handle_alter_subscription_retention(
+                    handler_args,
+                    name,
+                    retention,
                 )
                 .await
             }
@@ -1141,6 +1407,7 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_SOURCE,
+                    None,
                 )
                 .await
             }
@@ -1165,6 +1432,7 @@ pub async fn handle(
                 alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
                     handler_args,
                     PbThrottleTarget::Source,
+                    risingwave_pb::common::PbThrottleType::Source,
                     name,
                     rate_limit,
                 )
@@ -1192,6 +1460,40 @@ pub async fn handle(
                 )
                 .await
             }
+            AlterSourceOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                alter_parallelism::handle_alter_backfill_parallelism(
+                    handler_args,
+                    name,
+                    parallelism,
+                    StatementType::ALTER_SOURCE,
+                    deferred,
+                )
+                .await
+            }
+            AlterSourceOperation::SetConfig { entries } => {
+                alter_streaming_config::handle_alter_streaming_set_config(
+                    handler_args,
+                    name,
+                    entries,
+                    StatementType::ALTER_SOURCE,
+                )
+                .await
+            }
+            AlterSourceOperation::ResetConfig { keys } => {
+                alter_streaming_config::handle_alter_streaming_reset_config(
+                    handler_args,
+                    name,
+                    keys,
+                    StatementType::ALTER_SOURCE,
+                )
+                .await
+            }
+            AlterSourceOperation::ResetSource => {
+                reset_source::handle_reset_source(handler_args, name).await
+            }
         },
         Statement::AlterFunction {
             name,
@@ -1203,6 +1505,16 @@ pub async fn handle(
                     handler_args,
                     name,
                     new_schema_name,
+                    StatementType::ALTER_FUNCTION,
+                    args,
+                )
+                .await
+            }
+            AlterFunctionOperation::ChangeOwner { new_owner_name } => {
+                alter_owner::handle_alter_owner(
+                    handler_args,
+                    name,
+                    new_owner_name,
                     StatementType::ALTER_FUNCTION,
                     args,
                 )
@@ -1226,6 +1538,15 @@ pub async fn handle(
                     name,
                     new_owner_name,
                     StatementType::ALTER_CONNECTION,
+                    None,
+                )
+                .await
+            }
+            AlterConnectionOperation::AlterConnectorProps { alter_props } => {
+                alter_connection_props::handle_alter_connection_connector_props(
+                    handler_args,
+                    name,
+                    alter_props,
                 )
                 .await
             }
@@ -1233,31 +1554,74 @@ pub async fn handle(
         Statement::AlterSystem { param, value } => {
             alter_system::handle_alter_system(handler_args, param, value).await
         }
-        Statement::AlterSecret {
-            name,
-            with_options,
-            operation,
-        } => alter_secret::handle_alter_secret(handler_args, name, with_options, operation).await,
+        Statement::AlterSecret { name, operation } => match operation {
+            AlterSecretOperation::ChangeCredential {
+                with_options,
+                new_credential,
+            } => {
+                alter_secret::handle_alter_secret(handler_args, name, with_options, new_credential)
+                    .await
+            }
+            AlterSecretOperation::ChangeOwner { new_owner_name } => {
+                alter_owner::handle_alter_owner(
+                    handler_args,
+                    name,
+                    new_owner_name,
+                    StatementType::ALTER_SECRET,
+                    None,
+                )
+                .await
+            }
+        },
         Statement::AlterFragment {
-            fragment_id,
-            operation: AlterFragmentOperation::AlterBackfillRateLimit { rate_limit },
-        } => {
-            alter_streaming_rate_limit::handle_alter_streaming_rate_limit_by_id(
-                &handler_args.session,
-                PbThrottleTarget::Fragment,
-                fragment_id,
-                rate_limit,
-                StatementType::SET_VARIABLE,
-            )
-            .await
-        }
+            fragment_ids,
+            operation,
+        } => match operation {
+            AlterFragmentOperation::AlterBackfillRateLimit { rate_limit } => {
+                let [fragment_id] = fragment_ids.as_slice() else {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "ALTER FRAGMENT ... SET RATE_LIMIT supports exactly one fragment id"
+                            .to_owned(),
+                    )
+                    .into());
+                };
+                alter_streaming_rate_limit::handle_alter_streaming_rate_limit_by_id(
+                    &handler_args.session,
+                    PbThrottleTarget::Fragment,
+                    risingwave_pb::common::PbThrottleType::Backfill,
+                    *fragment_id,
+                    rate_limit,
+                    StatementType::SET_VARIABLE,
+                )
+                .await
+            }
+            AlterFragmentOperation::SetParallelism { parallelism } => {
+                alter_parallelism::handle_alter_fragment_parallelism(
+                    handler_args,
+                    fragment_ids.into_iter().map_into().collect(),
+                    parallelism,
+                )
+                .await
+            }
+        },
         Statement::AlterDefaultPrivileges { .. } => {
             handle_privilege::handle_alter_default_privileges(handler_args, stmt).await
         }
-        Statement::StartTransaction { modes } => {
-            transaction::handle_begin(handler_args, START_TRANSACTION, modes).await
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            alter_compaction_group::handle_alter_compaction_group(
+                handler_args,
+                group_ids,
+                operation,
+            )
+            .await
         }
-        Statement::Begin { modes } => transaction::handle_begin(handler_args, BEGIN, modes).await,
+        Statement::StartTransaction { modes } => {
+            transaction::handle_begin(handler_args, START_TRANSACTION, modes)
+        }
+        Statement::Begin { modes } => transaction::handle_begin(handler_args, BEGIN, modes),
         Statement::Commit { chain } => {
             transaction::handle_commit(handler_args, COMMIT, chain).await
         }
@@ -1269,7 +1633,7 @@ pub async fn handle(
             modes,
             snapshot,
             session,
-        } => transaction::handle_set(handler_args, modes, snapshot, session).await,
+        } => transaction::handle_set(handler_args, modes, snapshot, session),
         Statement::CancelJobs(jobs) => handle_cancel(handler_args, jobs).await,
         Statement::Kill(worker_process_id) => handle_kill(handler_args, worker_process_id).await,
         Statement::Comment {
@@ -1282,11 +1646,13 @@ pub async fn handle(
             name,
             data_types,
             statement,
-        } => prepared_statement::handle_prepare(name, data_types, statement).await,
+        } => prepared_statement::handle_prepare(name, data_types, statement),
         Statement::Deallocate { name, prepare } => {
-            prepared_statement::handle_deallocate(name, prepare).await
+            prepared_statement::handle_deallocate(name, prepare)
         }
-        Statement::Vacuum { object_name } => vacuum::handle_vacuum(handler_args, object_name).await,
+        Statement::Vacuum { object_name, full } => {
+            vacuum::handle_vacuum(handler_args, object_name, full).await
+        }
         Statement::Refresh { table_name } => {
             refresh::handle_refresh(handler_args, table_name).await
         }
@@ -1298,110 +1664,125 @@ fn check_ban_ddl_for_iceberg_engine_table(
     session: Arc<SessionImpl>,
     stmt: &Statement,
 ) -> Result<()> {
-    match stmt {
-        Statement::AlterTable {
-            name,
-            operation:
-                operation @ (AlterTableOperation::AddColumn { .. }
-                | AlterTableOperation::DropColumn { .. }),
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE {} is not supported for iceberg table: {}.{}",
-                    operation,
-                    schema_name,
-                    name
-                );
-            }
-        }
+    if let Statement::AlterTable { name, operation } = stmt {
+        let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
+        if table.is_iceberg_engine_table() {
+            let has_auto_refresh_schema_sink = if matches!(
+                operation,
+                AlterTableOperation::AddColumn { .. } | AlterTableOperation::DropColumn { .. }
+            ) {
+                let catalog_reader = session.env().catalog_reader().read_guard();
+                let db_name = session.database();
+                let sink_name = format!("{}{}", ICEBERG_SINK_PREFIX, table.name());
+                let sink = catalog_reader
+                    .get_schema_by_name(&db_name, &schema_name)
+                    .ok()
+                    .and_then(|schema| schema.get_created_sink_by_name(&sink_name));
+                sink.and_then(|s| s.auto_refresh_schema_from_table)
+                    .is_some()
+            } else {
+                false
+            };
 
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::RenameTable { .. },
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE RENAME is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
+            check_ban_alter_table_operation_for_iceberg_engine_table(
+                operation,
+                &schema_name,
+                name,
+                has_auto_refresh_schema_sink,
+            )?;
         }
-
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::ChangeOwner { .. },
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE CHANGE OWNER is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
-        }
-
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::SetParallelism { .. },
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE SET PARALLELISM is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
-        }
-
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::SetSchema { .. },
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE SET SCHEMA is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
-        }
-
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::RefreshSchema,
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE REFRESH SCHEMA is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
-        }
-
-        Statement::AlterTable {
-            name,
-            operation: AlterTableOperation::SetSourceRateLimit { .. },
-        } => {
-            let (table, schema_name) = get_table_catalog_by_table_name(session.as_ref(), name)?;
-            if table.is_iceberg_engine_table() {
-                bail!(
-                    "ALTER TABLE SET SOURCE RATE LIMIT is not supported for iceberg table: {}.{}",
-                    schema_name,
-                    name
-                );
-            }
-        }
-
-        _ => {}
     }
 
+    Ok(())
+}
+
+fn check_ban_alter_table_operation_for_iceberg_engine_table(
+    operation: &AlterTableOperation,
+    schema_name: &str,
+    table_name: &ObjectName,
+    has_auto_refresh_schema_sink: bool,
+) -> Result<()> {
+    match operation {
+        AlterTableOperation::AddColumn { .. } => {
+            if !has_auto_refresh_schema_sink {
+                bail!(
+                    "ALTER TABLE {} is not supported for iceberg table without auto schema change sink: {}.{}",
+                    operation,
+                    schema_name,
+                    table_name
+                );
+            }
+        }
+        AlterTableOperation::DropColumn { .. } => {
+            if !has_auto_refresh_schema_sink {
+                bail!(
+                    "ALTER TABLE {} is not supported for iceberg table without auto schema change sink: {}.{}",
+                    operation,
+                    schema_name,
+                    table_name
+                );
+            }
+        }
+        AlterTableOperation::RenameColumn { .. }
+        | AlterTableOperation::ChangeColumn { .. }
+        | AlterTableOperation::AlterColumn { .. } => {
+            bail!(
+                "ALTER TABLE {} is not supported for iceberg table: {}.{}. Existing column schema mutation is not supported currently",
+                operation,
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::RenameTable { .. } => {
+            bail!(
+                "ALTER TABLE RENAME is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::SetParallelism { .. } => {
+            bail!(
+                "ALTER TABLE SET PARALLELISM is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::SetBackfillParallelism { .. } => {
+            bail!(
+                "ALTER TABLE SET BACKFILL PARALLELISM is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::SetSchema { .. } => {
+            bail!(
+                "ALTER TABLE SET SCHEMA is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::RefreshSchema => {
+            bail!(
+                "ALTER TABLE REFRESH SCHEMA is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::SetSourceRateLimit { .. } => {
+            bail!(
+                "ALTER TABLE SET SOURCE RATE LIMIT is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        AlterTableOperation::AlterWatermark { .. } => {
+            bail!(
+                "ALTER TABLE ALTER WATERMARK is not supported for iceberg table: {}.{}",
+                schema_name,
+                table_name
+            );
+        }
+        _ => {}
+    }
     Ok(())
 }

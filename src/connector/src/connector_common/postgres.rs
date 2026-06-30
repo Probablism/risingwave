@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use postgres_openssl::MakeTlsConnector;
 use risingwave_common::bail;
@@ -23,9 +23,10 @@ use risingwave_common::catalog::{ColumnDesc, ColumnId};
 use risingwave_common::types::{DataType, ScalarImpl, StructType};
 use sea_schema::postgres::def::{ColumnType as SeaType, TableDef, TableInfo};
 use sea_schema::postgres::discovery::SchemaDiscovery;
-use serde_derive::Deserialize;
-use sqlx::PgPool;
+use sea_schema::sea_query::{Alias, IntoIden};
+use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{PgPool, Row};
 use thiserror_ext::AsReport;
 use tokio_postgres::types::Kind as PgKind;
 use tokio_postgres::{Client as PgClient, NoTls};
@@ -33,13 +34,132 @@ use tokio_postgres::{Client as PgClient, NoTls};
 #[cfg(not(madsim))]
 use super::maybe_tls_connector::MaybeMakeTlsConnector;
 use crate::error::ConnectorResult;
+use crate::sink::postgres::TcpKeepaliveConfig;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// SQL query to discover primary key columns directly from PostgreSQL system tables.
+/// This bypasses querying `information_schema.table_constraints` to avoid permission issues.
+/// Match `pg_class` and `pg_namespace` by exact catalog names instead of casting a
+/// constructed string to `regclass`, as unquoted `regclass` input folds mixed-case
+/// table names to lower case.
+const DISCOVER_PRIMARY_KEY_QUERY: &str = r#"
+    SELECT a.attname as column_name
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    WHERE n.nspname = $1
+      AND c.relname = $2
+      AND i.indisprimary = true
+    ORDER BY array_position(i.indkey, a.attnum)
+"#;
+
+/// Discover pgvector columns with both `atttypmod` (dimension) and `format_type` text.
+/// `vector(n)` is stored as `atttypmod = n`, while dimension-less `vector` uses `-1`.
+/// We rely on this to keep user-defined type modifiers that are not preserved by sea-schema.
+const DISCOVER_PGVECTOR_COLUMNS_QUERY: &str = r#"
+    SELECT
+      a.attname as column_name,
+      a.atttypmod as atttypmod,
+      format_type(a.atttypid, a.atttypmod) as formatted_type
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_type t ON t.oid = a.atttypid
+    WHERE n.nspname = $1
+      AND c.relname = $2
+      AND t.typname = 'vector'
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+    ORDER BY a.attnum
+"#;
+
+pub struct PgConnectionConfig {
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub ssl_mode: SslMode,
+    pub ssl_root_cert: Option<String>,
+}
+
+pub fn pg_connection_config_from_properties(
+    props: &BTreeMap<String, String>,
+) -> ConnectorResult<PgConnectionConfig> {
+    Ok(PgConnectionConfig {
+        host: props
+            .get("hostname")
+            .context("missing `hostname` in postgres-cdc properties")?
+            .clone(),
+        port: props
+            .get("port")
+            .context("missing `port` in postgres-cdc properties")?
+            .clone(),
+        user: props
+            .get("username")
+            .context("missing `username` in postgres-cdc properties")?
+            .clone(),
+        password: props.get("password").cloned().unwrap_or_default(),
+        database: props
+            .get("database.name")
+            .context("missing `database.name` in postgres-cdc properties")?
+            .clone(),
+        ssl_mode: props
+            .get("ssl.mode")
+            .and_then(|v| v.parse::<SslMode>().ok())
+            .unwrap_or_default(),
+        ssl_root_cert: props.get("ssl.root.cert").cloned(),
+    })
+}
+
+pub async fn create_pg_client_from_properties(
+    props: &BTreeMap<String, String>,
+    tcp_keepalive: Option<TcpKeepaliveConfig>,
+) -> ConnectorResult<PgClient> {
+    let config = pg_connection_config_from_properties(props)?;
+    create_pg_client(
+        &config.user,
+        &config.password,
+        &config.host,
+        &config.port,
+        &config.database,
+        &config.ssl_mode,
+        &config.ssl_root_cert,
+        tcp_keepalive,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn discover_pgvector_dimensions(
+    client: &PgClient,
+    schema: &str,
+    table: &str,
+) -> ConnectorResult<HashMap<String, usize>> {
+    let rows = client
+        .query(DISCOVER_PGVECTOR_COLUMNS_QUERY, &[&schema, &table])
+        .await?;
+
+    let mut dims = HashMap::new();
+    for row in rows {
+        let col_name: String = row.get("column_name");
+        let atttypmod: i32 = row.get("atttypmod");
+        if atttypmod > 0
+            && let Ok(dim) = usize::try_from(atttypmod)
+        {
+            dims.insert(col_name, dim);
+        }
+    }
+    Ok(dims)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SslMode {
     #[serde(alias = "disable")]
     Disabled,
     #[serde(alias = "prefer")]
+    #[default]
     Preferred,
     #[serde(alias = "require")]
     Required,
@@ -53,18 +173,115 @@ pub enum SslMode {
     VerifyFull,
 }
 
-impl Default for SslMode {
-    fn default() -> Self {
-        Self::Preferred
-    }
-}
-
 pub struct PostgresExternalTable {
     column_descs: Vec<ColumnDesc>,
     pk_names: Vec<String>,
 }
 
 impl PostgresExternalTable {
+    /// Discover primary key columns directly from PostgreSQL system tables.
+    /// This bypasses querying `information_schema.table_constraints` to avoid requiring table owner permissions.
+    async fn discover_primary_key(
+        connection: &PgPool,
+        schema_name: &str,
+        table_name: &str,
+    ) -> ConnectorResult<Vec<String>> {
+        let rows = sqlx::query(DISCOVER_PRIMARY_KEY_QUERY)
+            .bind(schema_name)
+            .bind(table_name)
+            .fetch_all(connection)
+            .await
+            .context("Failed to discover primary key columns")?;
+
+        let pk_columns = rows
+            .into_iter()
+            .map(|row| row.get::<String, _>("column_name"))
+            .collect();
+
+        Ok(pk_columns)
+    }
+
+    /// Discover schema with workaround for primary key discovery
+    /// This method uses direct PostgreSQL system table queries for primary keys
+    /// to avoid permission issues when querying `information_schema.table_constraints`
+    async fn discover_pk_and_full_columns(
+        username: &str,
+        password: &str,
+        host: &str,
+        port: u16,
+        database: &str,
+        schema: &str,
+        table: &str,
+        ssl_mode: &SslMode,
+        ssl_root_cert: &Option<String>,
+    ) -> ConnectorResult<(Vec<sea_schema::postgres::def::ColumnInfo>, Vec<String>)> {
+        let mut options = PgConnectOptions::new()
+            .username(username)
+            .password(password)
+            .host(host)
+            .port(port)
+            .database(database)
+            .ssl_mode(match ssl_mode {
+                SslMode::Disabled => PgSslMode::Disable,
+                SslMode::Preferred => PgSslMode::Prefer,
+                SslMode::Required => PgSslMode::Require,
+                SslMode::VerifyCa => PgSslMode::VerifyCa,
+                SslMode::VerifyFull => PgSslMode::VerifyFull,
+            });
+
+        if (*ssl_mode == SslMode::VerifyCa || *ssl_mode == SslMode::VerifyFull)
+            && let Some(root_cert) = ssl_root_cert
+        {
+            options = options.ssl_root_cert(root_cert.as_str());
+        }
+
+        let connection = PgPool::connect_with(options).await?;
+
+        // Use sea-schema only for column discovery (no permission issues)
+        let schema_discovery = SchemaDiscovery::new(connection.clone(), schema);
+        let empty_map: HashMap<String, Vec<String>> = HashMap::new();
+        let columns = schema_discovery
+            .discover_columns(
+                Alias::new(schema).into_iden(),
+                Alias::new(table).into_iden(),
+                &empty_map,
+            )
+            .await?;
+
+        let pgvector_columns = sqlx::query(DISCOVER_PGVECTOR_COLUMNS_QUERY)
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&connection)
+            .await
+            .context("Failed to discover PostgreSQL pgvector columns")?;
+        let formatted_type_by_column: HashMap<String, String> = pgvector_columns
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("column_name"),
+                    row.get::<String, _>("formatted_type"),
+                )
+            })
+            .collect();
+
+        // sea-schema reports pgvector as `Unknown("vector")` and drops the dimension.
+        // Patch it with PostgreSQL's formatted type text so we can derive vector(n).
+        let mut columns = columns;
+        for col in &mut columns {
+            if let SeaType::Unknown(name) = &col.col_type
+                && name.eq_ignore_ascii_case("vector")
+                && let Some(formatted_type) = formatted_type_by_column.get(&col.name)
+            {
+                col.col_type = SeaType::Unknown(formatted_type.clone());
+            }
+        }
+
+        // Use direct system table query for primary key discovery
+        let pk_columns = Self::discover_primary_key(&connection, schema, table).await?;
+
+        Ok((columns, pk_columns))
+    }
+
     async fn discover_schema(
         username: &str,
         password: &str,
@@ -125,7 +342,8 @@ impl PostgresExternalTable {
         is_append_only: bool,
     ) -> ConnectorResult<Self> {
         tracing::debug!("connect to postgres external table");
-        let table_schema = Self::discover_schema(
+
+        let (columns, pk_names) = Self::discover_pk_and_full_columns(
             username,
             password,
             host,
@@ -137,8 +355,9 @@ impl PostgresExternalTable {
             ssl_root_cert,
         )
         .await?;
+
         let mut column_descs = vec![];
-        for col in &table_schema.columns {
+        for col in &columns {
             let rw_data_type = sea_type_to_rw_type(&col.col_type)?;
             let column_desc = if let Some(ref default_expr) = col.default {
                 // parse the value of "column_default" field in information_schema.columns,
@@ -168,16 +387,13 @@ impl PostgresExternalTable {
             column_descs.push(column_desc);
         }
 
-        if !is_append_only && table_schema.primary_key_constraints.is_empty() {
+        // Check primary key existence using the directly discovered pk_names
+        if !is_append_only && pk_names.is_empty() {
             return Err(anyhow!(
                 "Postgres table should define the primary key for non-append-only tables"
             )
             .into());
         }
-        let mut pk_names = vec![];
-        table_schema.primary_key_constraints.iter().for_each(|pk| {
-            pk_names.extend(pk.columns.clone());
-        });
 
         Ok(Self {
             column_descs,
@@ -246,6 +462,14 @@ impl fmt::Display for SslMode {
     }
 }
 
+impl std::str::FromStr for SslMode {
+    type Err = serde_json::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(serde_json::Value::String(s.to_owned()))
+    }
+}
+
 pub async fn create_pg_client(
     user: &str,
     password: &str,
@@ -254,6 +478,7 @@ pub async fn create_pg_client(
     database: &str,
     ssl_mode: &SslMode,
     ssl_root_cert: &Option<String>,
+    tcp_keepalive: Option<TcpKeepaliveConfig>,
 ) -> anyhow::Result<PgClient> {
     let mut pg_config = tokio_postgres::Config::new();
     pg_config
@@ -262,6 +487,27 @@ pub async fn create_pg_client(
         .host(host)
         .port(port.parse::<u16>().unwrap())
         .dbname(database);
+
+    // Configure TCP keepalive if provided
+    if let Some(keepalive) = tcp_keepalive {
+        pg_config.keepalives(true);
+        pg_config.keepalives_idle(std::time::Duration::from_secs(
+            keepalive.tcp_keepalive_idle as u64,
+        ));
+        #[cfg(not(target_os = "windows"))]
+        {
+            pg_config.keepalives_interval(std::time::Duration::from_secs(
+                keepalive.tcp_keepalive_interval as u64,
+            ));
+            pg_config.keepalives_retries(keepalive.tcp_keepalive_count);
+        }
+        tracing::info!(
+            "TCP keepalive enabled: idle={}s, interval={}s, retries={}",
+            keepalive.tcp_keepalive_idle,
+            keepalive.tcp_keepalive_interval,
+            keepalive.tcp_keepalive_count
+        );
+    }
 
     let (_verify_ca, verify_hostname) = match ssl_mode {
         SslMode::VerifyCa => (true, false),
@@ -362,7 +608,7 @@ pub fn sea_type_to_rw_type(col_type: &SeaType) -> ConnectorResult<DataType> {
                 }
             };
 
-            DataType::List(Box::new(item_type))
+            DataType::list(item_type)
         }
         SeaType::PgLsn => DataType::Int64,
         SeaType::Cidr
@@ -389,13 +635,45 @@ pub fn sea_type_to_rw_type(col_type: &SeaType) -> ConnectorResult<DataType> {
             bail!("{:?} type not supported", col_type);
         }
         SeaType::Unknown(name) => {
-            // NOTES: user-defined enum type is classified as `Unknown`
-            tracing::warn!("Unknown Postgres data type: {name}, map to varchar");
-            DataType::Varchar
+            if let Some(dim) = parse_pgvector_dimension(name)? {
+                DataType::Vector(dim)
+            } else {
+                // NOTES: user-defined enum type is classified as `Unknown`
+                tracing::warn!("Unknown Postgres data type: {name}, map to varchar");
+                DataType::Varchar
+            }
         }
     };
 
     Ok(dtype)
+}
+
+fn parse_pgvector_dimension(type_name: &str) -> ConnectorResult<Option<usize>> {
+    let normalized = type_name.trim().to_ascii_lowercase();
+    if normalized == "vector" {
+        bail!("pgvector type `vector` is missing dimension, expected `vector(n)`")
+    }
+    if !normalized.starts_with("vector(") || !normalized.ends_with(')') {
+        return Ok(None);
+    }
+
+    let dim_text = normalized
+        .trim_start_matches("vector(")
+        .trim_end_matches(')')
+        .trim();
+    let dim = dim_text
+        .parse::<usize>()
+        .map_err(|_| anyhow!("invalid pgvector dimension in type `{type_name}`"))?;
+
+    if !(1..=DataType::VEC_MAX_SIZE).contains(&dim) {
+        bail!(
+            "pgvector dimension out of range in type `{}`: expect 1..={}",
+            type_name,
+            DataType::VEC_MAX_SIZE
+        );
+    }
+
+    Ok(Some(dim))
 }
 
 // Used for sink connector
@@ -483,5 +761,23 @@ fn sea_type_to_pg_type(sea_type: &SeaType) -> ConnectorResult<tokio_postgres::ty
             ))
         }
         _ => bail!("unsupported type: {:?}", sea_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pgvector_dimension;
+
+    #[test]
+    fn test_parse_pgvector_dimension() {
+        assert_eq!(parse_pgvector_dimension("vector(3)").unwrap(), Some(3));
+        assert_eq!(parse_pgvector_dimension("VECTOR(768)").unwrap(), Some(768));
+        assert_eq!(parse_pgvector_dimension("varchar").unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_pgvector_dimension_requires_size() {
+        let err = parse_pgvector_dimension("vector").unwrap_err();
+        assert!(err.to_string().contains("missing dimension"));
     }
 }

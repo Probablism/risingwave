@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -123,7 +123,6 @@ lazy_acl_modes!(ALL_AVAILABLE_CONNECTION_MODES, { Usage });
 lazy_acl_modes!(ALL_AVAILABLE_SECRET_MODES, { Usage });
 
 impl AclModeSet {
-    #[allow(dead_code)]
     pub fn empty() -> Self {
         Self {
             modes: BitFlags::empty(),

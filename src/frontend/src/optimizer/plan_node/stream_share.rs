@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +47,7 @@ impl StreamShare {
             PlanBase::new_stream_with_core(
                 &core,
                 dist,
-                input.append_only(),
+                input.stream_kind(),
                 input.emit_on_window_close(),
                 input.watermark_columns().clone(),
                 input.columns_monotonicity().clone(),
@@ -106,7 +106,7 @@ impl StreamShare {
         &self,
         state: &mut BuildFragmentGraphState,
     ) -> SchedulerResult<PbStreamNode> {
-        let operator_id = self.base.id().0 as u32;
+        let operator_id = self.base.id().to_stream_node_operator_id();
 
         match state.get_share_stream_node(operator_id) {
             None => {
@@ -123,7 +123,7 @@ impl StreamShare {
                     input,
                     identity: self.distill_to_string(),
                     node_body: Some(node_body),
-                    operator_id: self.id().0 as _,
+                    operator_id: self.id().to_stream_node_operator_id(),
                     stream_key: self
                         .stream_key()
                         .unwrap_or_else(|| panic!("should always have a stream key in the stream plan but not, sub plan: {}",
@@ -132,7 +132,7 @@ impl StreamShare {
                         .map(|x| *x as u32)
                         .collect(),
                     fields: self.schema().to_prost(),
-                    append_only: self.append_only(),
+                    stream_kind: self.stream_kind().to_protobuf() as i32,
                 };
 
                 state.add_share_stream_node(operator_id, stream_node.clone());

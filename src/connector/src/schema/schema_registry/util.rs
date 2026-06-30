@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,8 +16,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use reqwest::Method;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_derive::Deserialize;
 use url::{ParseError, Url};
 
 use crate::schema::{InvalidOptionError, bail_invalid_option_error};
@@ -153,7 +153,7 @@ pub struct Subject {
 #[derive(Debug, Deserialize)]
 pub struct SchemaReference {
     /// The name of the reference.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub name: String,
     /// The subject that the referenced schema belongs to
     pub subject: String,

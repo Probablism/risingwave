@@ -29,7 +29,9 @@ use super::{
     ExprRewritable, PlanBase, PlanTreeNodeUnary, Stream, StreamNode, StreamPlanRef as PlanRef,
 };
 use crate::catalog::TableCatalog;
+use crate::error::Result;
 use crate::expr::{Expr, ExprDisplay, ExprImpl, ExprRewriter, ExprVisitor, collect_input_refs};
+use crate::optimizer::property::reject_upsert_input;
 use crate::stream_fragmenter::BuildFragmentGraphState;
 use crate::utils::{ColIndexMapping, ColIndexMappingRewriteExt};
 
@@ -61,11 +63,10 @@ impl Distill for StreamMaterializedExprs {
         {
             vec.push(("output_watermarks", display_output_watermarks));
         }
-        if verbose && self.state_clean_col_idx.is_some() {
-            vec.push((
-                "state_clean_col_idx",
-                Pretty::display(&self.state_clean_col_idx.unwrap()),
-            ));
+        if let Some(idx) = self.state_clean_col_idx
+            && verbose
+        {
+            vec.push(("state_clean_col_idx", Pretty::display(&idx)));
         }
 
         childless_record("StreamMaterializedExprs", vec)
@@ -74,7 +75,11 @@ impl Distill for StreamMaterializedExprs {
 
 impl StreamMaterializedExprs {
     /// Creates a new `StreamMaterializedExprs` node.
-    pub fn new(input: PlanRef, exprs: Vec<ExprImpl>, field_names: BTreeMap<usize, String>) -> Self {
+    pub fn new(
+        input: PlanRef,
+        exprs: Vec<ExprImpl>,
+        field_names: BTreeMap<usize, String>,
+    ) -> Result<Self> {
         let input_watermark_cols = input.watermark_columns();
 
         // Determine if we have a watermark column for state cleaning
@@ -108,19 +113,21 @@ impl StreamMaterializedExprs {
             input.stream_key().map(|v| v.to_vec()),
             fd_set,
             input.distribution().clone(),
-            input.append_only(),
+            // Note: even though we persist the evaluation results, there are still passthrough columns.
+            // We still cannot handle upsert input.
+            reject_upsert_input!(input),
             input.emit_on_window_close(),
             input.watermark_columns().clone(),
             input.columns_monotonicity().clone(),
         );
 
-        Self {
+        Ok(Self {
             base,
             input,
             exprs,
             field_names,
             state_clean_col_idx,
-        }
+        })
     }
 
     fn derive_schema(
@@ -197,7 +204,11 @@ impl StreamMaterializedExprs {
 
         if let Some(idx) = clean_wtmk_in_pk {
             catalog.clean_watermark_index_in_pk = Some(idx);
-            catalog.cleaned_by_watermark = true;
+        }
+
+        // Also populate the new clean_watermark_indices field
+        if let Some(col_idx) = self.state_clean_col_idx {
+            catalog.clean_watermark_indices = vec![col_idx];
         }
 
         catalog
@@ -210,13 +221,15 @@ impl PlanTreeNodeUnary<Stream> for StreamMaterializedExprs {
     }
 
     fn clone_with_input(&self, input: PlanRef) -> Self {
-        Self::new(input, self.exprs.clone(), self.field_names.clone())
+        Self::new(input, self.exprs.clone(), self.field_names.clone()).unwrap()
     }
 }
 impl_plan_tree_node_for_unary! { Stream, StreamMaterializedExprs }
 
 impl StreamNode for StreamMaterializedExprs {
     fn to_stream_prost_body(&self, state: &mut BuildFragmentGraphState) -> PbNodeBody {
+        // `StreamMaterializedExprs` is specifically used to safely evaluate impure expressions by
+        // materializing results into state. So we don't need to check for pureness here.
         PbNodeBody::MaterializedExprs(Box::new(MaterializedExprsNode {
             exprs: self.exprs.iter().map(|expr| expr.to_expr_proto()).collect(),
             state_table: Some(
@@ -240,7 +253,9 @@ impl ExprRewritable<Stream> for StreamMaterializedExprs {
             .iter()
             .map(|e| r.rewrite_expr(e.clone()))
             .collect();
-        Self::new(self.input.clone(), new_exprs, self.field_names.clone()).into()
+        Self::new(self.input.clone(), new_exprs, self.field_names.clone())
+            .unwrap()
+            .into()
     }
 }
 

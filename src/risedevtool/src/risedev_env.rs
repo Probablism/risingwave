@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,6 +36,7 @@ pub fn generate_risedev_env(services: &Vec<ServiceConfig>) -> String {
                         c.provide_opendal.as_ref().unwrap(),
                         c.provide_minio.as_ref().unwrap(),
                         c.provide_aws_s3.as_ref().unwrap(),
+                        c.provide_moat.as_ref().unwrap(),
                         HummockInMemoryStrategy::Disallowed,
                         &mut cmd,
                     )
@@ -158,6 +159,47 @@ pub fn generate_risedev_env(services: &Vec<ServiceConfig>) -> String {
                 )
                 .unwrap();
             }
+            ServiceConfig::Nats(c) => {
+                let server_url = format!("nats://{}:{}", c.address, c.port);
+                writeln!(env, r#"NATS_SERVER_URL="{server_url}""#).unwrap();
+                writeln!(env, r#"RISEDEV_NATS_SERVER_URL="{server_url}""#).unwrap();
+                writeln!(
+                    env,
+                    r#"RISEDEV_NATS_WITH_OPTIONS_COMMON="connector='nats',server_url='{server_url}'""#,
+                )
+                .unwrap();
+            }
+            ServiceConfig::Mqtt(c) => {
+                let url = format!("tcp://{}:{}", c.address, c.port);
+                writeln!(env, r#"MQTT_URL="{url}""#).unwrap();
+                writeln!(env, r#"RISEDEV_MQTT_URL="{url}""#).unwrap();
+                writeln!(
+                    env,
+                    r#"RISEDEV_MQTT_WITH_OPTIONS_COMMON="connector='mqtt',url='{url}'""#,
+                )
+                .unwrap();
+            }
+            ServiceConfig::Minio(c) => {
+                let endpoint = format!("http://{}:{}", c.address, c.port);
+                writeln!(env, r#"RISEDEV_MINIO_ENDPOINT="{endpoint}""#).unwrap();
+                writeln!(env, r#"RISEDEV_MINIO_ACCESS_KEY="{0}""#, c.root_user).unwrap();
+                writeln!(env, r#"RISEDEV_MINIO_SECRET_KEY="{0}""#, c.root_password).unwrap();
+
+                writeln!(
+                    env,
+                    r#"RISEDEV_DELTALAKE_LOCATION="s3a://deltalake/deltalake-test""#
+                )
+                .unwrap();
+                writeln!(env, r#"RISEDEV_DELTALAKE_S3_ENDPOINT="{endpoint}""#).unwrap();
+                writeln!(env, r#"RISEDEV_DELTALAKE_S3_REGION="us-east-1""#).unwrap();
+                writeln!(env, r#"RISEDEV_DELTALAKE_S3_ACCESS_KEY="{0}""#, c.root_user).unwrap();
+                writeln!(
+                    env,
+                    r#"RISEDEV_DELTALAKE_S3_SECRET_KEY="{0}""#,
+                    c.root_password
+                )
+                .unwrap();
+            }
             ServiceConfig::MetaNode(meta_node_config) => {
                 writeln!(
                     env,
@@ -165,6 +207,13 @@ pub fn generate_risedev_env(services: &Vec<ServiceConfig>) -> String {
                     meta_node_config.address, meta_node_config.dashboard_port
                 )
                 .unwrap();
+            }
+            ServiceConfig::Lakekeeper(c) => {
+                let base_url = format!("http://{}:{}", c.address, c.port);
+                let catalog_url = format!("{}/catalog", base_url);
+                writeln!(env, r#"RISEDEV_LAKEKEEPER_URL="{base_url}""#,).unwrap();
+                writeln!(env, r#"LAKEKEEPER_CATALOG_URL="{catalog_url}""#,).unwrap();
+                writeln!(env, r#"RISEDEV_LAKEKEEPER_WITH_OPTIONS_COMMON="connector='iceberg',catalog.type='rest',catalog.uri='{catalog_url}'""#,).unwrap();
             }
             _ => {}
         }

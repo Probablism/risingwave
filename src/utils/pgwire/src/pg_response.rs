@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,6 +91,8 @@ pub enum StatementType {
     ALTER_CONNECTION,
     ALTER_SYSTEM,
     ALTER_SECRET,
+    ALTER_FRAGMENT,
+    ALTER_COMPACTION_GROUP,
     REVOKE_PRIVILEGE,
     // Introduce ORDER_BY statement type cuz Calcite unvalidated AST has SqlKind.ORDER_BY. Note
     // that Statement Type is not designed to be one to one mapping with SqlKind.
@@ -114,6 +116,8 @@ pub enum StatementType {
     FETCH_CURSOR,
     WAIT,
     KILL,
+    BACKUP,
+    DELETE_META_SNAPSHOTS,
     RECOVER,
     USE,
     PREPARE,
@@ -133,6 +137,8 @@ pub type BoxedCallback = Pin<Box<dyn Callback>>;
 
 pub struct PgResponse<VS> {
     stmt_type: StatementType,
+    is_copy_query_to_stdout: bool,
+
     // row count of affected row. Used for INSERT, UPDATE, DELETE, COPY, and other statements that
     // don't return rows.
     row_cnt: Option<i32>,
@@ -163,6 +169,7 @@ impl<VS> From<PgResponseBuilder<VS>> for PgResponse<VS> {
     fn from(builder: PgResponseBuilder<VS>) -> Self {
         Self {
             stmt_type: builder.stmt_type,
+            is_copy_query_to_stdout: false, // set a false from builder, alter later
             row_cnt: builder.row_cnt,
             row_cnt_format: builder.row_cnt_format,
             notices: builder.notices,
@@ -287,6 +294,8 @@ impl StatementType {
             }
             Statement::AlterTable { .. } => Ok(StatementType::ALTER_TABLE),
             Statement::AlterSystem { .. } => Ok(StatementType::ALTER_SYSTEM),
+            Statement::AlterFragment { .. } => Ok(StatementType::ALTER_FRAGMENT),
+            Statement::AlterCompactionGroup { .. } => Ok(StatementType::ALTER_COMPACTION_GROUP),
             Statement::DropFunction { .. } => Ok(StatementType::DROP_FUNCTION),
             Statement::Discard(..) => Ok(StatementType::DISCARD),
             Statement::SetVariable { .. } => Ok(StatementType::SET_VARIABLE),
@@ -327,7 +336,10 @@ impl StatementType {
             Statement::FetchCursor { .. } => Ok(StatementType::FETCH_CURSOR),
             Statement::CloseCursor { .. } => Ok(StatementType::CLOSE_CURSOR),
             Statement::Flush => Ok(StatementType::FLUSH),
-            Statement::Wait => Ok(StatementType::WAIT),
+            Statement::Wait(_) => Ok(StatementType::WAIT),
+            Statement::Backup => Ok(StatementType::BACKUP),
+            Statement::DeleteMetaSnapshots { .. } => Ok(StatementType::DELETE_META_SNAPSHOTS),
+            Statement::Recover => Ok(StatementType::RECOVER),
             Statement::Use { .. } => Ok(StatementType::USE),
             Statement::Vacuum { .. } => Ok(StatementType::VACUUM),
             _ => Err("unsupported statement type".to_owned()),
@@ -374,6 +386,7 @@ impl StatementType {
                 | StatementType::DELETE_RETURNING
                 | StatementType::UPDATE_RETURNING
                 | StatementType::CANCEL_COMMAND
+                | StatementType::BACKUP
                 | StatementType::FETCH_CURSOR
         )
     }
@@ -398,6 +411,12 @@ where
 
     pub fn empty_result(stmt_type: StatementType) -> Self {
         PgResponseBuilder::empty(stmt_type).into()
+    }
+
+    pub fn into_copy_query_to_stdout(mut self) -> Self {
+        self.is_copy_query_to_stdout = true;
+        self.stmt_type = StatementType::COPY;
+        self
     }
 
     pub fn stmt_type(&self) -> StatementType {
@@ -428,8 +447,12 @@ where
         self.stmt_type == StatementType::EMPTY
     }
 
-    pub fn row_desc(&self) -> Vec<PgFieldDescriptor> {
-        self.row_desc.clone()
+    pub fn is_copy_query_to_stdout(&self) -> bool {
+        self.is_copy_query_to_stdout
+    }
+
+    pub fn row_desc(&self) -> &[PgFieldDescriptor] {
+        &self.row_desc
     }
 
     pub fn values_stream(&mut self) -> &mut VS {

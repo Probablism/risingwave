@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -54,6 +54,7 @@ impl WindowFuncKind {
                 Ok(PbGeneralType::Lead) => Self::Lead,
                 Err(_) => bail!("no such window function type"),
             },
+            #[expect(deprecated)]
             PbType::Aggregate(kind) => Self::Aggregate(AggType::from_protobuf_flatten(
                 PbAggKind::try_from(*kind).context("no such aggregate function type")?,
                 None,

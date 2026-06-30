@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,6 +34,22 @@ use crate::store::{ChangeLogValue, StateStoreIterExt, StateStoreReadLogItem};
 
 pub trait TableIter: Send {
     async fn next_row(&mut self) -> StorageResult<Option<OwnedRow>>;
+}
+
+pub fn should_calculate_prefix_hint(
+    prefix_hint_len: usize,
+    pk_prefix_len: usize,
+    is_prefix: bool,
+) -> bool {
+    if prefix_hint_len == 0 {
+        return false;
+    }
+
+    if is_prefix {
+        prefix_hint_len <= pk_prefix_len
+    } else {
+        prefix_hint_len == pk_prefix_len
+    }
 }
 
 pub async fn collect_data_chunk<E, S, R>(
@@ -117,10 +133,6 @@ impl<T: AsRef<[u8]>, R> KeyedRow<T, R> {
 
     pub fn into_owned_row(self) -> R {
         self.row
-    }
-
-    pub fn into_owned_row_key(self) -> (TableKey<T>, R) {
-        (self.vnode_prefixed_key, self.row)
     }
 
     pub fn vnode(&self) -> VirtualNode {

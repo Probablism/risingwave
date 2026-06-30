@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,6 +91,7 @@ impl Frame {
         use risingwave_pb::expr::window_frame::PbType;
         let bounds = match frame.get_type()? {
             PbType::Unspecified => bail!("unspecified type of `WindowFrame`"),
+            #[expect(deprecated)]
             PbType::RowsLegacy => {
                 #[expect(deprecated)]
                 {

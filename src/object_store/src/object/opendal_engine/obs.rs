@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ use opendal::layers::LoggingLayer;
 use opendal::services::Obs;
 use risingwave_common::config::ObjectStoreConfig;
 
-use super::{MediaType, OpendalObjectStore};
+use super::{MediaType, OpendalObjectStore, new_operator};
 use crate::object::ObjectResult;
 use crate::object::object_metrics::ObjectStoreMetrics;
 
@@ -47,9 +47,11 @@ impl OpendalObjectStore {
             .access_key_id(&access_key_id)
             .secret_access_key(&secret_access_key);
 
-        let op: Operator = Operator::new(builder)?
-            .layer(LoggingLayer::default())
-            .finish();
+        let op = new_operator(
+            &config,
+            Operator::new(builder)?.layer(LoggingLayer::default()),
+        );
+
         Ok(Self {
             op,
             media_type: MediaType::Obs,

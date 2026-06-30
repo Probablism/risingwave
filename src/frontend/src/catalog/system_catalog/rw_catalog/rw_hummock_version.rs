@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,9 +16,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use itertools::Itertools;
+use risingwave_common::id::TableId;
 use risingwave_common::types::{Fields, JsonbVal};
 use risingwave_frontend_macro::system_catalog;
 use risingwave_hummock_sdk::version::HummockVersion;
+use risingwave_pb::hummock::{PbBloomFilterType, PbSstableFilterLayout};
+use risingwave_pb::id::{
+    CompactionGroupId, HummockSstableId, HummockSstableObjectId, HummockVersionId,
+};
 use serde_json::json;
 
 use crate::catalog::system_catalog::SysCatalogReaderImpl;
@@ -27,16 +32,16 @@ use crate::error::Result;
 #[derive(Fields)]
 struct RwHummockVersion {
     #[primary_key]
-    version_id: i64,
+    version_id: HummockVersionId,
     compaction_group: JsonbVal,
 }
 
 #[derive(Fields)]
 struct RwHummockSstable {
     #[primary_key]
-    sstable_id: i64,
-    object_id: i64,
-    compaction_group_id: i64,
+    sstable_id: HummockSstableId,
+    object_id: HummockSstableObjectId,
+    compaction_group_id: CompactionGroupId,
     level_id: i32,
     sub_level_id: Option<i64>,
     level_type: i32,
@@ -52,6 +57,8 @@ struct RwHummockSstable {
     uncompressed_file_size: i64,
     range_tombstone_count: i64,
     bloom_filter_kind: i32,
+    filter_type: i32,
+    filter_layout: i32,
     table_ids: JsonbVal,
     sst_size: i64,
 }
@@ -99,7 +106,7 @@ fn version_to_compaction_group_rows(version: &HummockVersion) -> Vec<RwHummockVe
         .levels
         .values()
         .map(|cg| RwHummockVersion {
-            version_id: version.id.to_u64() as _,
+            version_id: version.id,
             compaction_group: json!(cg.to_protobuf()).into(),
         })
         .collect()
@@ -112,9 +119,9 @@ fn version_to_sstable_rows(version: HummockVersion) -> Vec<RwHummockSstable> {
             for sst in level.table_infos {
                 let key_range = sst.key_range.clone();
                 sstables.push(RwHummockSstable {
-                    sstable_id: sst.sst_id.inner() as _,
-                    object_id: sst.object_id.inner() as _,
-                    compaction_group_id: cg.group_id as _,
+                    sstable_id: sst.sst_id,
+                    object_id: sst.object_id,
+                    compaction_group_id: cg.group_id,
                     level_id: level.level_idx as _,
                     sub_level_id: (level.level_idx == 0).then_some(level.sub_level_id as _),
                     level_type: level.level_type as _,
@@ -129,8 +136,22 @@ fn version_to_sstable_rows(version: HummockVersion) -> Vec<RwHummockSstable> {
                     max_epoch: sst.max_epoch as _,
                     uncompressed_file_size: sst.uncompressed_file_size as _,
                     range_tombstone_count: sst.range_tombstone_count as _,
-                    bloom_filter_kind: sst.bloom_filter_kind as _,
-                    table_ids: json!(sst.table_ids).into(),
+                    bloom_filter_kind: match sst.filter_layout {
+                        PbSstableFilterLayout::Unspecified | PbSstableFilterLayout::Auto => {
+                            PbBloomFilterType::BloomFilterUnspecified
+                        }
+                        PbSstableFilterLayout::Plain => PbBloomFilterType::Sstable,
+                        PbSstableFilterLayout::Blocked => PbBloomFilterType::Blocked,
+                    } as _,
+                    filter_type: sst.filter_type as _,
+                    filter_layout: sst.filter_layout as _,
+                    table_ids: json!(
+                        sst.table_ids
+                            .iter()
+                            .map(|table_id| table_id.as_raw_id())
+                            .collect_vec()
+                    )
+                    .into(),
                     sst_size: sst.sst_size as _,
                 });
             }
@@ -142,7 +163,7 @@ fn version_to_sstable_rows(version: HummockVersion) -> Vec<RwHummockSstable> {
 #[derive(Fields)]
 struct RwHummockTableWatermark {
     #[primary_key]
-    table_id: i32,
+    table_id: TableId,
     #[primary_key]
     vnode_id: i16,
     epoch: i64,
@@ -189,7 +210,7 @@ async fn read_hummock_table_watermarks(
             vnode_watermark_map
                 .into_iter()
                 .map(move |(vnode, (epoch, watermark))| RwHummockTableWatermark {
-                    table_id: table_id.table_id as _,
+                    table_id,
                     vnode_id: vnode as _,
                     epoch: epoch as _,
                     watermark,
@@ -202,7 +223,7 @@ async fn read_hummock_table_watermarks(
 #[derive(Fields)]
 struct RwHummockSnapshot {
     #[primary_key]
-    table_id: i32,
+    table_id: TableId,
     committed_epoch: i64,
 }
 
@@ -216,7 +237,7 @@ async fn read_hummock_snapshot_groups(
         .info()
         .iter()
         .map(|(table_id, info)| RwHummockSnapshot {
-            table_id: table_id.table_id as _,
+            table_id: *table_id,
             committed_epoch: info.committed_epoch as _,
         })
         .collect())
@@ -225,7 +246,7 @@ async fn read_hummock_snapshot_groups(
 #[derive(Fields)]
 struct RwHummockTableChangeLog {
     #[primary_key]
-    table_id: i32,
+    table_id: TableId,
     change_log: JsonbVal,
 }
 
@@ -235,12 +256,14 @@ async fn read_hummock_table_change_log(
 ) -> Result<
     Vec<crate::catalog::system_catalog::rw_catalog::rw_hummock_version::RwHummockTableChangeLog>,
 > {
-    let version = reader.meta_client.get_hummock_current_version().await?;
-    Ok(version
-        .table_change_log
+    let table_change_logs = reader
+        .meta_client
+        .get_hummock_table_change_log(None, None, None, false, None)
+        .await?;
+    Ok(table_change_logs
         .iter()
         .map(|(table_id, change_log)| RwHummockTableChangeLog {
-            table_id: table_id.table_id as i32,
+            table_id: *table_id,
             change_log: json!(change_log.to_protobuf()).into(),
         })
         .collect())

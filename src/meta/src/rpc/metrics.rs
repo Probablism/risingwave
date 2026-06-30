@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,42 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use prometheus::core::{AtomicF64, GenericGaugeVec};
 use prometheus::{
-    Histogram, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry, exponential_buckets,
-    histogram_opts, register_gauge_vec_with_registry, register_histogram_vec_with_registry,
-    register_histogram_with_registry, register_int_counter_vec_with_registry,
-    register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
+    GaugeVec, Histogram, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry,
+    exponential_buckets, histogram_opts, register_gauge_vec_with_registry,
+    register_histogram_vec_with_registry, register_histogram_with_registry,
+    register_int_counter_vec_with_registry, register_int_gauge_vec_with_registry,
+    register_int_gauge_with_registry,
 };
+use risingwave_common::catalog::{FragmentTypeFlag, TableId};
 use risingwave_common::metrics::{
     LabelGuardedHistogramVec, LabelGuardedIntCounterVec, LabelGuardedIntGaugeVec,
+    LabelGuardedUintGaugeVec,
 };
 use risingwave_common::monitor::GLOBAL_METRICS_REGISTRY;
+use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::util::stream_graph_visitor::{
+    visit_stream_node_source_backfill, visit_stream_node_stream_scan,
+};
 use risingwave_common::{
     register_guarded_histogram_vec_with_registry, register_guarded_int_counter_vec_with_registry,
-    register_guarded_int_gauge_vec_with_registry,
+    register_guarded_int_gauge_vec_with_registry, register_guarded_uint_gauge_vec_with_registry,
 };
 use risingwave_connector::source::monitor::EnumeratorMetrics as SourceEnumeratorMetrics;
-use risingwave_meta_model::WorkerId;
+use risingwave_meta_model::table::TableType;
+use risingwave_meta_model::{ObjectId, WorkerId};
 use risingwave_object_store::object::object_metrics::{
     GLOBAL_OBJECT_STORE_METRICS, ObjectStoreMetrics,
 };
 use risingwave_pb::common::WorkerType;
+use risingwave_pb::meta::FragmentDistribution;
 use thiserror_ext::AsReport;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
 
+use crate::barrier::BarrierManagerRef;
 use crate::controller::catalog::CatalogControllerRef;
 use crate::controller::cluster::ClusterControllerRef;
+use crate::controller::system_param::SystemParamsControllerRef;
 use crate::controller::utils::PartialFragmentStateTables;
 use crate::hummock::HummockManagerRef;
 use crate::manager::MetadataManager;
 use crate::rpc::ElectionClientRef;
+
+struct BackfillFragmentInfo {
+    job_id: u32,
+    fragment_id: u32,
+    backfill_state_table_id: u32,
+    backfill_target_relation_id: u32,
+    backfill_type: &'static str,
+    backfill_epoch: u64,
+}
 
 #[derive(Clone)]
 pub struct MetaMetrics {
@@ -76,12 +96,12 @@ pub struct MetaMetrics {
     pub in_flight_barrier_nums: LabelGuardedIntGaugeVec,
     /// The timestamp (UNIX epoch seconds) of the last committed barrier's epoch time.
     pub last_committed_barrier_time: IntGaugeVec,
+    /// The barrier interval of each database
+    pub barrier_interval_by_database: GaugeVec,
 
     // ********************************** Snapshot Backfill ***************************
     /// The barrier latency in second of `table_id` and snapshto backfill `barrier_type`
     pub snapshot_backfill_barrier_latency: LabelGuardedHistogramVec, // (table_id, barrier_type)
-    /// The latency of commit epoch of `table_id`
-    pub snapshot_backfill_wait_commit_latency: LabelGuardedHistogramVec, // (table_id, )
     /// The lags between the upstream epoch and the downstream epoch.
     pub snapshot_backfill_lag: LabelGuardedIntGaugeVec, // (table_id, )
     /// The number of inflight barriers of `table_id`
@@ -148,6 +168,8 @@ pub struct MetaMetrics {
     pub table_change_log_object_count: IntGaugeVec,
     /// Size of objects per table change log.
     pub table_change_log_object_size: IntGaugeVec,
+    /// Min epoch currently retained in table change log.
+    pub table_change_log_min_epoch: IntGaugeVec,
     /// The number of hummock version delta log.
     pub delta_log_count: IntGauge,
     /// latency of version checkpoint
@@ -176,6 +198,8 @@ pub struct MetaMetrics {
 
     pub compaction_event_consumed_latency: Histogram,
     pub compaction_event_loop_iteration_latency: Histogram,
+    pub time_travel_vacuum_metadata_latency: Histogram,
+    pub time_travel_write_metadata_latency: Histogram,
 
     // ********************************** Object Store ************************************
     // Object store related metrics (for backup/restore and version checkpoint)
@@ -195,6 +219,17 @@ pub struct MetaMetrics {
     pub sink_info: IntGaugeVec,
     /// A dummy gauge metrics with its label to be relation info
     pub relation_info: IntGaugeVec,
+    /// A dummy gauge metrics with its label to be the mapping from database id to database name
+    pub database_info: IntGaugeVec,
+    /// Backfill progress per fragment
+    pub backfill_fragment_progress: IntGaugeVec,
+    /// Max subscription retention configured for the table's changelog.
+    pub streaming_table_change_log_retention_seconds: IntGaugeVec,
+
+    // ********************************** System Params ************************************
+    /// A dummy gauge metric with labels carrying system parameter info.
+    /// Labels: (name, value)
+    pub system_param_info: IntGaugeVec,
 
     /// Write throughput of commit epoch for each stable
     pub table_write_throughput: IntCounterVec,
@@ -213,6 +248,12 @@ pub struct MetaMetrics {
     pub compaction_group_size: IntGaugeVec,
     pub compaction_group_file_count: IntGaugeVec,
     pub compaction_group_throughput: IntGaugeVec,
+
+    // ********************************** Refresh Manager ************************************
+    pub refresh_job_duration: LabelGuardedUintGaugeVec,
+    pub refresh_job_finish_cnt: LabelGuardedIntCounterVec,
+    pub refresh_cron_job_trigger_cnt: LabelGuardedIntCounterVec,
+    pub refresh_cron_job_miss_cnt: LabelGuardedIntCounterVec,
 }
 
 pub static GLOBAL_META_METRICS: LazyLock<MetaMetrics> =
@@ -253,6 +294,13 @@ impl MetaMetrics {
         let barrier_send_latency =
             register_guarded_histogram_vec_with_registry!(opts, &["database_id"], registry)
                 .unwrap();
+        let barrier_interval_by_database = register_gauge_vec_with_registry!(
+            "meta_barrier_interval_by_database",
+            "barrier interval of each database",
+            &["database_id"],
+            registry
+        )
+        .unwrap();
 
         let all_barrier_nums = register_guarded_int_gauge_vec_with_registry!(
             "all_barrier_nums",
@@ -288,13 +336,6 @@ impl MetaMetrics {
             registry
         )
         .unwrap();
-        let opts = histogram_opts!(
-            "meta_snapshot_backfill_barrier_wait_commit_duration_seconds",
-            "snapshot backfill barrier_wait_commit_latency",
-            exponential_buckets(0.1, 1.5, 20).unwrap() // max 221s
-        );
-        let snapshot_backfill_wait_commit_latency =
-            register_guarded_histogram_vec_with_registry!(opts, &["table_id"], registry).unwrap();
 
         let snapshot_backfill_lag = register_guarded_int_gauge_vec_with_registry!(
             "meta_snapshot_backfill_upstream_lag",
@@ -513,6 +554,14 @@ impl MetaMetrics {
         )
         .unwrap();
 
+        let table_change_log_min_epoch = register_int_gauge_vec_with_registry!(
+            "storage_table_change_log_min_epoch",
+            "min epoch currently retained in table change log",
+            &["table_id"],
+            registry
+        )
+        .unwrap();
+
         let time_travel_object_count = register_int_gauge_with_registry!(
             "storage_time_travel_object_count",
             "total number of objects that is referenced by time travel.",
@@ -534,21 +583,23 @@ impl MetaMetrics {
         );
         let version_checkpoint_latency = register_histogram_with_registry!(opts, registry).unwrap();
 
-        let hummock_manager_lock_time = register_histogram_vec_with_registry!(
+        let opts = histogram_opts!(
             "hummock_manager_lock_time",
             "latency for hummock manager to acquire the rwlock",
-            &["lock_name", "lock_type"],
-            registry
-        )
-        .unwrap();
+            exponential_buckets(0.02, 2.5, 10).unwrap() // max 76s
+        );
+        let hummock_manager_lock_time =
+            register_histogram_vec_with_registry!(opts, &["lock_name", "lock_type"], registry)
+                .unwrap();
 
-        let hummock_manager_real_process_time = register_histogram_vec_with_registry!(
+        let opts = histogram_opts!(
             "meta_hummock_manager_real_process_time",
             "latency for hummock manager to really process the request",
-            &["method"],
-            registry
-        )
-        .unwrap();
+            exponential_buckets(0.02, 2.5, 10).unwrap() // max 76s
+        );
+        let hummock_manager_real_process_time =
+            register_histogram_vec_with_registry!(opts, &["method", "lock_name"], registry)
+                .unwrap();
 
         let worker_num = register_int_gauge_vec_with_registry!(
             "worker_num",
@@ -589,6 +640,26 @@ impl MetaMetrics {
             registry
         )
         .unwrap();
+
+        let time_travel_vacuum_metadata_latency = register_histogram_with_registry!(
+            histogram_opts!(
+                "storage_time_travel_vacuum_metadata_latency",
+                "Latency of vacuuming metadata for time travel",
+                exponential_buckets(0.1, 1.5, 20).unwrap()
+            ),
+            registry
+        )
+        .unwrap();
+        let time_travel_write_metadata_latency = register_histogram_with_registry!(
+            histogram_opts!(
+                "storage_time_travel_write_metadata_latency",
+                "Latency of writing metadata for time travel",
+                exponential_buckets(0.1, 1.5, 20).unwrap()
+            ),
+            registry
+        )
+        .unwrap();
+
         let object_store_metric = Arc::new(GLOBAL_OBJECT_STORE_METRICS.clone());
 
         let recovery_failure_cnt = register_int_counter_vec_with_registry!(
@@ -676,8 +747,43 @@ impl MetaMetrics {
 
         let relation_info = register_int_gauge_vec_with_registry!(
             "relation_info",
-            "Information of the database relation (table/source/sink)",
+            "Information of the database relation (table/source/sink/materialized view/index/internal)",
             &["id", "database", "schema", "name", "resource_group", "type"],
+            registry
+        )
+        .unwrap();
+
+        let streaming_table_change_log_retention_seconds = register_int_gauge_vec_with_registry!(
+            "streaming_table_change_log_retention_seconds",
+            "Max subscription retention configured for the table change log in seconds",
+            &["table_id"],
+            registry
+        )
+        .unwrap();
+
+        let database_info = register_int_gauge_vec_with_registry!(
+            "database_info",
+            "Mapping from database id to database name",
+            &["database_id", "database_name"],
+            registry
+        )
+        .unwrap();
+
+        let backfill_fragment_progress = register_int_gauge_vec_with_registry!(
+            "backfill_fragment_progress",
+            "Backfill progress per fragment",
+            &[
+                "job_id",
+                "fragment_id",
+                "backfill_state_table_id",
+                "backfill_target_relation_id",
+                "backfill_target_relation_name",
+                "backfill_target_relation_type",
+                "backfill_type",
+                "backfill_epoch",
+                "upstream_type",
+                "backfill_progress",
+            ],
             registry
         )
         .unwrap();
@@ -686,6 +792,15 @@ impl MetaMetrics {
             "storage_l0_compact_level_count",
             "level_count of l0 compact task",
             &["group", "type"],
+            registry
+        )
+        .unwrap();
+
+        // System parameter info
+        let system_param_info = register_int_gauge_vec_with_registry!(
+            "system_param_info",
+            "Information of system parameters",
+            &["name", "value"],
             registry
         )
         .unwrap();
@@ -817,6 +932,35 @@ impl MetaMetrics {
         let compact_task_trivial_move_sst_count =
             register_histogram_vec_with_registry!(opts, &["group"], registry).unwrap();
 
+        let refresh_job_duration = register_guarded_uint_gauge_vec_with_registry!(
+            "meta_refresh_job_duration",
+            "The duration of refresh job",
+            &["table_id", "status"],
+            registry
+        )
+        .unwrap();
+        let refresh_job_finish_cnt = register_guarded_int_counter_vec_with_registry!(
+            "meta_refresh_job_finish_cnt",
+            "The number of finished refresh jobs",
+            &["table_id", "status"],
+            registry
+        )
+        .unwrap();
+        let refresh_cron_job_trigger_cnt = register_guarded_int_counter_vec_with_registry!(
+            "meta_refresh_cron_job_trigger_cnt",
+            "The number of cron refresh jobs triggered",
+            &["table_id"],
+            registry
+        )
+        .unwrap();
+        let refresh_cron_job_miss_cnt = register_guarded_int_counter_vec_with_registry!(
+            "meta_refresh_cron_job_miss_cnt",
+            "The number of cron refresh jobs missed",
+            &["table_id"],
+            registry
+        )
+        .unwrap();
+
         Self {
             grpc_latency,
             barrier_latency,
@@ -825,8 +969,8 @@ impl MetaMetrics {
             all_barrier_nums,
             in_flight_barrier_nums,
             last_committed_barrier_time,
+            barrier_interval_by_database,
             snapshot_backfill_barrier_latency,
-            snapshot_backfill_wait_commit_latency,
             snapshot_backfill_lag,
             snapshot_backfill_inflight_barrier_num,
             recovery_failure_cnt,
@@ -853,6 +997,7 @@ impl MetaMetrics {
             total_object_size,
             table_change_log_object_count,
             table_change_log_object_size,
+            table_change_log_min_epoch,
             delta_log_count,
             version_checkpoint_latency,
             current_version_id,
@@ -878,6 +1023,10 @@ impl MetaMetrics {
             table_info,
             sink_info,
             relation_info,
+            database_info,
+            backfill_fragment_progress,
+            streaming_table_change_log_retention_seconds,
+            system_param_info,
             l0_compact_level_count,
             compact_task_size,
             compact_task_file_count,
@@ -898,6 +1047,12 @@ impl MetaMetrics {
             compaction_group_size,
             compaction_group_file_count,
             compaction_group_throughput,
+            refresh_job_duration,
+            refresh_job_finish_cnt,
+            refresh_cron_job_trigger_cnt,
+            refresh_cron_job_miss_cnt,
+            time_travel_vacuum_metadata_latency,
+            time_travel_write_metadata_latency,
         }
     }
 
@@ -909,6 +1064,22 @@ impl MetaMetrics {
 impl Default for MetaMetrics {
     fn default() -> Self {
         GLOBAL_META_METRICS.clone()
+    }
+}
+
+/// Refresh `system_param_info` metrics by reading current system parameters.
+pub async fn refresh_system_param_info_metrics(
+    system_params_controller: &SystemParamsControllerRef,
+    meta_metrics: Arc<MetaMetrics>,
+) {
+    let params_info = system_params_controller.get_params().await.get_all();
+
+    meta_metrics.system_param_info.reset();
+    for info in params_info {
+        meta_metrics
+            .system_param_info
+            .with_label_values(&[info.name, &info.value])
+            .set(1);
     }
 }
 
@@ -986,7 +1157,7 @@ pub async fn refresh_fragment_info_metrics(
             return;
         }
     };
-    let actor_locations = match catalog_controller.list_actor_locations().await {
+    let actor_locations = match catalog_controller.list_actor_locations() {
         Ok(actor_locations) => actor_locations,
         Err(err) => {
             tracing::warn!(error=%err.as_report(), "fail to get actor locations");
@@ -1022,7 +1193,7 @@ pub async fn refresh_fragment_info_metrics(
                 Some(host) => format!("{}:{}", host.host, host.port),
                 None => "".to_owned(),
             };
-            (worker_node.id as WorkerId, addr)
+            (worker_node.id, addr)
         })
         .collect();
     let table_compaction_group_id_mapping = hummock_manager
@@ -1071,7 +1242,7 @@ pub async fn refresh_fragment_info_metrics(
                 .cloned()
                 .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
             let compaction_group_id = table_compaction_group_id_mapping
-                .get(&(table_id as u32))
+                .get(&table_id)
                 .map(|cg_id| cg_id.to_string())
                 .unwrap_or_else(|| "unknown".to_owned());
             meta_metrics
@@ -1116,10 +1287,26 @@ pub async fn refresh_relation_info_metrics(
             return;
         }
     };
+    let subscriptions = match catalog_controller.list_subscriptions().await {
+        Ok(subscriptions) => subscriptions,
+        Err(err) => {
+            tracing::warn!(error=%err.as_report(), "fail to get subscription objects");
+            return;
+        }
+    };
 
     meta_metrics.relation_info.reset();
+    meta_metrics
+        .streaming_table_change_log_retention_seconds
+        .reset();
 
-    for (id, db, schema, name, resource_group) in table_objects {
+    for (id, db, schema, name, resource_group, table_type) in table_objects {
+        let relation_type = match table_type {
+            TableType::Table => "table",
+            TableType::MaterializedView => "materialized_view",
+            TableType::Index | TableType::VectorIndex => "index",
+            TableType::Internal => "internal",
+        };
         meta_metrics
             .relation_info
             .with_label_values(&[
@@ -1128,7 +1315,7 @@ pub async fn refresh_relation_info_metrics(
                 &schema,
                 &name,
                 &resource_group,
-                &"table".to_owned(),
+                &relation_type.to_owned(),
             ])
             .set(1);
     }
@@ -1160,11 +1347,247 @@ pub async fn refresh_relation_info_metrics(
             ])
             .set(1);
     }
+
+    let mut max_retention_by_table = HashMap::new();
+    for subscription in subscriptions {
+        max_retention_by_table
+            .entry(subscription.dependent_table_id)
+            .and_modify(|retention: &mut u64| {
+                *retention = (*retention).max(subscription.retention_seconds);
+            })
+            .or_insert(subscription.retention_seconds);
+    }
+    for (table_id, retention_seconds) in max_retention_by_table {
+        meta_metrics
+            .streaming_table_change_log_retention_seconds
+            .with_label_values(&[&table_id.to_string()])
+            .set(retention_seconds as _);
+    }
 }
 
-pub fn start_fragment_info_monitor(
+pub async fn refresh_database_info_metrics(
+    catalog_controller: &CatalogControllerRef,
+    meta_metrics: Arc<MetaMetrics>,
+) {
+    let databases = match catalog_controller.list_databases().await {
+        Ok(databases) => databases,
+        Err(err) => {
+            tracing::warn!(error=%err.as_report(), "fail to get databases");
+            return;
+        }
+    };
+
+    meta_metrics.database_info.reset();
+
+    for db in databases {
+        meta_metrics
+            .database_info
+            .with_label_values(&[&db.id.to_string(), &db.name])
+            .set(1);
+    }
+}
+
+fn extract_backfill_fragment_info(
+    distribution: &FragmentDistribution,
+) -> Option<BackfillFragmentInfo> {
+    let backfill_type =
+        if distribution.fragment_type_mask & FragmentTypeFlag::SourceScan as u32 != 0 {
+            "SOURCE"
+        } else if distribution.fragment_type_mask
+            & (FragmentTypeFlag::SnapshotBackfillStreamScan as u32
+                | FragmentTypeFlag::CrossDbSnapshotBackfillStreamScan as u32)
+            != 0
+        {
+            "SNAPSHOT_BACKFILL"
+        } else if distribution.fragment_type_mask & FragmentTypeFlag::StreamScan as u32 != 0 {
+            "ARRANGEMENT_OR_NO_SHUFFLE"
+        } else {
+            return None;
+        };
+
+    let stream_node = distribution.node.as_ref()?;
+    let mut info = None;
+    match backfill_type {
+        "SOURCE" => {
+            visit_stream_node_source_backfill(stream_node, |node| {
+                info = Some(BackfillFragmentInfo {
+                    job_id: distribution.table_id.as_raw_id(),
+                    fragment_id: distribution.fragment_id.as_raw_id(),
+                    backfill_state_table_id: node
+                        .state_table
+                        .as_ref()
+                        .map(|table| table.id.as_raw_id())
+                        .unwrap_or_default(),
+                    backfill_target_relation_id: node.upstream_source_id.as_raw_id(),
+                    backfill_type,
+                    backfill_epoch: 0,
+                });
+            });
+        }
+        "SNAPSHOT_BACKFILL" | "ARRANGEMENT_OR_NO_SHUFFLE" => {
+            visit_stream_node_stream_scan(stream_node, |node| {
+                info = Some(BackfillFragmentInfo {
+                    job_id: distribution.table_id.as_raw_id(),
+                    fragment_id: distribution.fragment_id.as_raw_id(),
+                    backfill_state_table_id: node
+                        .state_table
+                        .as_ref()
+                        .map(|table| table.id.as_raw_id())
+                        .unwrap_or_default(),
+                    backfill_target_relation_id: node.table_id.as_raw_id(),
+                    backfill_type,
+                    backfill_epoch: node.snapshot_backfill_epoch.unwrap_or_default(),
+                });
+            });
+        }
+        _ => {}
+    }
+
+    info
+}
+
+pub async fn refresh_backfill_progress_metrics(
+    catalog_controller: &CatalogControllerRef,
+    hummock_manager: &HummockManagerRef,
+    barrier_manager: &BarrierManagerRef,
+    meta_metrics: Arc<MetaMetrics>,
+) {
+    let fragment_descs = match catalog_controller.list_fragment_descs_with_node(true).await {
+        Ok(fragment_descs) => fragment_descs,
+        Err(err) => {
+            tracing::warn!(error=%err.as_report(), "fail to list creating fragment descs");
+            return;
+        }
+    };
+
+    let backfill_infos: HashMap<(u32, u32), BackfillFragmentInfo> = fragment_descs
+        .iter()
+        .filter_map(|(distribution, _)| extract_backfill_fragment_info(distribution))
+        .map(|info| ((info.job_id, info.fragment_id), info))
+        .collect();
+
+    let fragment_progresses = match barrier_manager.get_fragment_backfill_progress().await {
+        Ok(progress) => progress,
+        Err(err) => {
+            tracing::warn!(error=%err.as_report(), "fail to get fragment backfill progress");
+            return;
+        }
+    };
+
+    let progress_by_fragment: HashMap<(u32, u32), _> = fragment_progresses
+        .into_iter()
+        .map(|progress| {
+            (
+                (
+                    progress.job_id.as_raw_id(),
+                    progress.fragment_id.as_raw_id(),
+                ),
+                progress,
+            )
+        })
+        .collect();
+
+    let version_stats = hummock_manager.get_version_stats().await;
+
+    let relation_ids: HashSet<_> = backfill_infos
+        .values()
+        .map(|info| ObjectId::new(info.backfill_target_relation_id))
+        .collect();
+    let relation_objects = match catalog_controller
+        .list_relation_objects_by_ids(&relation_ids)
+        .await
+    {
+        Ok(relation_objects) => relation_objects,
+        Err(err) => {
+            tracing::warn!(error=%err.as_report(), "fail to get relation objects");
+            return;
+        }
+    };
+
+    let mut relation_info = HashMap::new();
+    for (id, db, schema, name, rel_type) in relation_objects {
+        relation_info.insert(id.as_raw_id(), (db, schema, name, rel_type));
+    }
+
+    meta_metrics.backfill_fragment_progress.reset();
+
+    for info in backfill_infos.values() {
+        let progress = progress_by_fragment.get(&(info.job_id, info.fragment_id));
+        let (db, schema, name, rel_type) = relation_info
+            .get(&info.backfill_target_relation_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    "unknown".to_owned(),
+                    "unknown".to_owned(),
+                    "unknown".to_owned(),
+                    "unknown".to_owned(),
+                )
+            });
+
+        let job_id_str = info.job_id.to_string();
+        let fragment_id_str = info.fragment_id.to_string();
+        let backfill_state_table_id_str = info.backfill_state_table_id.to_string();
+        let backfill_target_relation_id_str = info.backfill_target_relation_id.to_string();
+        let backfill_target_relation_name_str = format!("{db}.{schema}.{name}");
+        let backfill_target_relation_type_str = rel_type;
+        let backfill_type_str = info.backfill_type.to_owned();
+        let backfill_epoch_str = info.backfill_epoch.to_string();
+        let total_key_count = version_stats
+            .table_stats
+            .get(&TableId::new(info.backfill_target_relation_id))
+            .map(|stats| stats.total_key_count as u64);
+
+        let progress_label = match (info.backfill_type, progress) {
+            ("SOURCE", Some(progress)) => format!("{} consumed rows", progress.consumed_rows),
+            ("SOURCE", None) => "0 consumed rows".to_owned(),
+            (_, Some(progress)) if progress.done => {
+                let total = total_key_count.unwrap_or(0);
+                format!("100.0000% ({}/{})", total, total)
+            }
+            (_, Some(progress)) => {
+                let total = total_key_count.unwrap_or(0);
+                if total == 0 {
+                    "100.0000% (0/0)".to_owned()
+                } else {
+                    let raw = (progress.consumed_rows as f64) / (total as f64) * 100.0;
+                    format!(
+                        "{:.4}% ({}/{})",
+                        raw.min(100.0),
+                        progress.consumed_rows,
+                        total
+                    )
+                }
+            }
+            (_, None) => "0.0000% (0/0)".to_owned(),
+        };
+        let upstream_type_str = progress
+            .map(|progress| progress.upstream_type.to_string())
+            .unwrap_or_else(|| "Unknown".to_owned());
+
+        meta_metrics
+            .backfill_fragment_progress
+            .with_label_values(&[
+                &job_id_str,
+                &fragment_id_str,
+                &backfill_state_table_id_str,
+                &backfill_target_relation_id_str,
+                &backfill_target_relation_name_str,
+                &backfill_target_relation_type_str,
+                &backfill_type_str,
+                &backfill_epoch_str,
+                &upstream_type_str,
+                &progress_label,
+            ])
+            .set(1);
+    }
+}
+
+pub fn start_info_monitor(
     metadata_manager: MetadataManager,
     hummock_manager: HummockManagerRef,
+    barrier_manager: BarrierManagerRef,
+    system_params_controller: SystemParamsControllerRef,
     meta_metrics: Arc<MetaMetrics>,
 ) -> (JoinHandle<()>, Sender<()>) {
     const COLLECT_INTERVAL_SECONDS: u64 = 60;
@@ -1180,11 +1603,12 @@ pub fn start_fragment_info_monitor(
                 _ = monitor_interval.tick() => {},
                 // Shutdown monitor
                 _ = &mut shutdown_rx => {
-                    tracing::info!("Fragment info monitor is stopped");
+                    tracing::info!("Meta info monitor is stopped");
                     return;
                 }
             }
 
+            // Fragment and relation info
             refresh_fragment_info_metrics(
                 &metadata_manager.catalog_controller,
                 &metadata_manager.cluster_controller,
@@ -1198,6 +1622,24 @@ pub fn start_fragment_info_monitor(
                 meta_metrics.clone(),
             )
             .await;
+
+            refresh_database_info_metrics(
+                &metadata_manager.catalog_controller,
+                meta_metrics.clone(),
+            )
+            .await;
+
+            refresh_backfill_progress_metrics(
+                &metadata_manager.catalog_controller,
+                &hummock_manager,
+                &barrier_manager,
+                meta_metrics.clone(),
+            )
+            .await;
+
+            // System parameter info
+            refresh_system_param_info_metrics(&system_params_controller, meta_metrics.clone())
+                .await;
         }
     });
 

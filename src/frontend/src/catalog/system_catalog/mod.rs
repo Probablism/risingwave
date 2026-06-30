@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,10 +26,14 @@ use risingwave_common::acl::AclMode;
 use risingwave_common::array::DataChunk;
 use risingwave_common::catalog::{
     ColumnCatalog, ColumnDesc, DEFAULT_SUPER_USER_ID, Field, MAX_SYS_CATALOG_NUM,
-    SYS_CATALOG_START_ID, SysCatalogReader, TableDesc, TableId,
+    SYS_CATALOG_START_ID, SysCatalogReader, TableId,
 };
 use risingwave_common::error::BoxedError;
+use risingwave_common::id::ObjectId;
+use risingwave_common::metrics_reader::MetricsReader;
 use risingwave_common::session_config::SessionConfig;
+use risingwave_common::system_param::AdaptiveParallelismStrategy;
+use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
 use risingwave_common::system_param::local_manager::SystemParamsReaderRef;
 use risingwave_common::types::DataType;
 use risingwave_pb::meta::list_streaming_job_states_response::StreamingJobState;
@@ -45,7 +49,7 @@ use crate::user::user_catalog::UserCatalog;
 use crate::user::user_privilege::available_prost_privilege;
 use crate::user::user_service::UserInfoReader;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct SystemTableCatalog {
     pub id: TableId,
 
@@ -58,7 +62,7 @@ pub struct SystemTableCatalog {
     pub pk: Vec<usize>,
 
     // owner of table, should always be default super user, keep it for compatibility.
-    pub owner: u32,
+    pub owner: UserId,
 
     /// description of table, set by `comment on`.
     pub description: Option<String>,
@@ -80,16 +84,6 @@ impl SystemTableCatalog {
         &self.columns
     }
 
-    /// Get a [`TableDesc`] of the system table.
-    pub fn table_desc(&self) -> TableDesc {
-        TableDesc {
-            table_id: self.id,
-            columns: self.columns.iter().map(|c| c.column_desc.clone()).collect(),
-            stream_key: self.pk.clone(),
-            ..Default::default()
-        }
-    }
-
     /// Get a reference to the system catalog's name.
     pub fn name(&self) -> &str {
         self.name.as_ref()
@@ -109,6 +103,8 @@ pub struct SysCatalogReaderImpl {
     config: Arc<RwLock<SessionConfig>>,
     // Read system params.
     system_params: SystemParamsReaderRef,
+    // Read metrics.
+    pub(super) metrics_reader: Arc<dyn MetricsReader>,
 }
 
 impl SysCatalogReaderImpl {
@@ -119,6 +115,7 @@ impl SysCatalogReaderImpl {
         auth_context: Arc<AuthContext>,
         config: Arc<RwLock<SessionConfig>>,
         system_params: SystemParamsReaderRef,
+        metrics_reader: Arc<dyn MetricsReader>,
     ) -> Self {
         Self {
             catalog_reader,
@@ -127,6 +124,7 @@ impl SysCatalogReaderImpl {
             auth_context,
             config,
             system_params,
+            metrics_reader,
         }
     }
 }
@@ -184,10 +182,10 @@ impl From<&BuiltinTable> for SystemTableCatalog {
 impl From<&BuiltinView> for ViewCatalog {
     fn from(val: &BuiltinView) -> Self {
         ViewCatalog {
-            id: 0,
+            id: 0.into(),
             name: val.name.to_owned(),
-            schema_id: 0,
-            database_id: 0,
+            schema_id: 0.into(),
+            database_id: 0.into(),
             columns: val
                 .columns
                 .iter()
@@ -196,6 +194,8 @@ impl From<&BuiltinView> for ViewCatalog {
             sql: val.sql.clone(),
             owner: DEFAULT_SUPER_USER_ID,
             properties: Default::default(),
+            created_at_epoch: None,
+            created_at_cluster_version: None,
         }
     }
 }
@@ -218,37 +218,58 @@ pub fn infer_dummy_view_sql(columns: &[SystemCatalogColumnsDef<'_>]) -> String {
     )
 }
 
+// Shared by `rw_streaming_jobs` and `rw_table_fragments` so both catalogs present the same
+// user-visible parallelism format.
 fn extract_parallelism_from_table_state(state: &StreamingJobState) -> String {
     match state
         .parallelism
         .as_ref()
         .and_then(|parallelism| parallelism.parallelism.as_ref())
     {
-        Some(PbParallelism::Auto(_)) | Some(PbParallelism::Adaptive(_)) => "adaptive".to_owned(),
-        Some(PbParallelism::Fixed(PbFixedParallelism { parallelism })) => {
-            format!("fixed({parallelism})")
-        }
-        Some(PbParallelism::Custom(_)) => "custom".to_owned(),
+        Some(PbParallelism::Fixed(PbFixedParallelism { parallelism })) => parallelism.to_string(),
+        Some(PbParallelism::Auto(_)) | Some(PbParallelism::Adaptive(_)) => state
+            .adaptive_parallelism_strategy
+            .as_deref()
+            .and_then(format_adaptive_parallelism_strategy)
+            .unwrap_or_else(|| "adaptive".to_owned()),
+        Some(PbParallelism::Custom(_)) => state
+            .adaptive_parallelism_strategy
+            .as_deref()
+            .and_then(format_adaptive_parallelism_strategy)
+            .unwrap_or_else(|| "custom".to_owned()),
         None => "unknown".to_owned(),
     }
 }
 
+fn format_adaptive_parallelism_strategy(strategy: &str) -> Option<String> {
+    parse_strategy(strategy)
+        .ok()
+        .map(|strategy| match strategy {
+            AdaptiveParallelismStrategy::Auto | AdaptiveParallelismStrategy::Full => {
+                "adaptive".to_owned()
+            }
+            AdaptiveParallelismStrategy::Bounded(n) => format!("bounded({n})"),
+            AdaptiveParallelismStrategy::Ratio(r) => format!("ratio({r})"),
+        })
+}
+
 /// get acl items of `object` in string, ignore public.
 fn get_acl_items(
-    object: &GrantObject,
+    object: impl Into<GrantObject>,
     for_dml_table: bool,
     users: &Vec<UserCatalog>,
     username_map: &HashMap<UserId, String>,
 ) -> Vec<String> {
+    let object = object.into();
     let mut res = vec![];
-    let super_privilege = available_prost_privilege(*object, for_dml_table);
+    let super_privilege = available_prost_privilege(object, for_dml_table);
     for user in users {
         let privileges = if user.is_super {
             vec![&super_privilege]
         } else {
             user.grant_privileges
                 .iter()
-                .filter(|&privilege| privilege.object.as_ref().unwrap() == object)
+                .filter(|&privilege| privilege.object.as_ref().unwrap() == &object)
                 .collect_vec()
         };
         if privileges.is_empty() {
@@ -308,16 +329,16 @@ pub fn get_sys_views_in_schema(schema_name: &str) -> Vec<ViewCatalog> {
         .iter()
         .enumerate()
         .filter_map(|(idx, c)| match c {
-            BuiltinCatalog::View(v) if v.schema == schema_name => {
-                Some(ViewCatalog::from(v).with_id(idx as u32 + SYS_CATALOG_START_ID as u32))
-            }
+            BuiltinCatalog::View(v) if v.schema == schema_name => Some(
+                ViewCatalog::from(v).with_id((idx as u32 + SYS_CATALOG_START_ID as u32).into()),
+            ),
             _ => None,
         })
         .collect()
 }
 
-pub fn is_system_catalog(oid: u32) -> bool {
-    oid >= SYS_CATALOG_START_ID as u32
+pub fn is_system_catalog(oid: ObjectId) -> bool {
+    oid.as_raw_id() >= SYS_CATALOG_START_ID as u32
 }
 
 /// The global registry of all builtin catalogs.
@@ -339,7 +360,7 @@ impl SysCatalogReader for SysCatalogReaderImpl {
     fn read_table(&self, table_id: TableId) -> BoxStream<'_, Result<DataChunk, BoxedError>> {
         let table_name = SYS_CATALOGS
             .catalogs
-            .get((table_id.table_id - SYS_CATALOG_START_ID as u32) as usize)
+            .get((table_id.as_raw_id() - SYS_CATALOG_START_ID as u32) as usize)
             .unwrap();
         match table_name {
             BuiltinCatalog::Table(t) => (t.function)(self),
@@ -350,6 +371,13 @@ impl SysCatalogReader for SysCatalogReaderImpl {
 
 #[cfg(test)]
 mod tests {
+    use risingwave_pb::meta::TableParallelism;
+    use risingwave_pb::meta::list_streaming_job_states_response::StreamingJobState;
+    use risingwave_pb::meta::table_parallelism::{
+        PbAdaptiveParallelism, PbFixedParallelism, PbParallelism,
+    };
+
+    use super::extract_parallelism_from_table_state;
     use crate::catalog::system_catalog::SYS_CATALOGS;
     use crate::test_utils::LocalFrontend;
 
@@ -363,5 +391,39 @@ mod tests {
         for sql in sqls {
             frontend.query_formatted_result(sql).await;
         }
+    }
+
+    #[test]
+    fn test_extract_parallelism_from_table_state_uses_unified_display() {
+        let fixed_state = StreamingJobState {
+            parallelism: Some(TableParallelism {
+                parallelism: Some(PbParallelism::Fixed(PbFixedParallelism { parallelism: 4 })),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_parallelism_from_table_state(&fixed_state), "4");
+
+        let adaptive_state = StreamingJobState {
+            parallelism: Some(TableParallelism {
+                parallelism: Some(PbParallelism::Adaptive(PbAdaptiveParallelism {})),
+            }),
+            adaptive_parallelism_strategy: Some("RATIO(0.5)".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_parallelism_from_table_state(&adaptive_state),
+            "ratio(0.5)"
+        );
+
+        let fallback_state = StreamingJobState {
+            parallelism: Some(TableParallelism {
+                parallelism: Some(PbParallelism::Adaptive(PbAdaptiveParallelism {})),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_parallelism_from_table_state(&fallback_state),
+            "adaptive"
+        );
     }
 }

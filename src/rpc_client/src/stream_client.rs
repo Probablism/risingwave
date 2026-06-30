@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,7 +44,7 @@ impl RpcClient for StreamClient {
 
 impl StreamClient {
     async fn new(host_addr: HostAddr, opts: &RpcClientConfig) -> Result<Self> {
-        let channel = Endpoint::from_shared(format!("http://{}", &host_addr))?
+        let channel = Endpoint::from_shared(format!("http://{}", host_addr))?
             .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
             .connect_timeout(Duration::from_secs(opts.connect_timeout_secs))
             .monitored_connect(
@@ -91,7 +91,7 @@ impl StreamClient {
                 init_request,
             )),
         };
-        let mut client = self.0.to_owned();
+        let mut client = self.0.clone();
         let (handle, first_rsp) =
             UnboundedBidiStreamHandle::initialize(first_request, |rx| async move {
                 client

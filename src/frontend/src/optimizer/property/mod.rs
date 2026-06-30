@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,3 +34,5 @@ mod monotonicity;
 pub use monotonicity::*;
 mod watermark_columns;
 pub use watermark_columns::*;
+mod stream_kind;
+pub use stream_kind::*;

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@ use risingwave_pb::plan_common::JoinType;
 
 use super::utils::{Distill, childless_record};
 use super::{
-    ColPrunable, ExprRewritable, Logical, LogicalFilter, LogicalJoin, LogicalPlanRef as PlanRef,
-    LogicalProject, PlanBase, PlanNodeType, PlanTreeNodeBinary, PlanTreeNodeUnary,
+    ColPrunable, ExprRewritable, Logical, LogicalFilter, LogicalJoin, LogicalPlanNodeType,
+    LogicalPlanRef as PlanRef, LogicalProject, PlanBase, PlanTreeNodeBinary, PlanTreeNodeUnary,
     PredicatePushdown, ToBatch, ToStream,
 };
 use crate::error::{ErrorCode, Result, RwError};
@@ -118,9 +118,9 @@ impl LogicalMultiJoinBuilder {
 
     pub fn new(plan: PlanRef) -> LogicalMultiJoinBuilder {
         match plan.node_type() {
-            PlanNodeType::LogicalJoin => Self::with_join(plan),
-            PlanNodeType::LogicalFilter => Self::with_filter(plan),
-            PlanNodeType::LogicalProject => Self::with_project(plan),
+            LogicalPlanNodeType::LogicalJoin => Self::with_join(plan),
+            LogicalPlanNodeType::LogicalFilter => Self::with_filter(plan),
+            LogicalPlanNodeType::LogicalProject => Self::with_project(plan),
             _ => Self::with_input(plan),
         }
     }
@@ -395,7 +395,7 @@ impl LogicalMultiJoin {
         output
     }
 
-    #[allow(clippy::doc_overindented_list_items)]
+    #[expect(clippy::doc_overindented_list_items)]
     /// Our heuristic join reordering algorithm will try to perform a left-deep join.
     /// It will try to do the following:
     ///
@@ -501,14 +501,13 @@ impl LogicalMultiJoin {
         Ok(join_ordering)
     }
 
-    #[allow(clippy::doc_overindented_list_items)]
     /// transform multijoin into bushy tree join.
     ///
     /// 1. First, use equivalent condition derivation to get derive join relation.
     /// 2. Second, for every isolated node will create connection to every other nodes.
     /// 3. Third, select and merge one node for a iteration, and use a bfs policy for which node the
     ///    selected node merged with.
-    ///    i. The select node mentioned above is the node with least number of relations and the lowerst join tree.
+    ///    i. The select node mentioned above is the node with least number of relations and the lowest join tree.
     ///    ii. nodes with a join tree higher than the temporal optimal join tree will be pruned.
     pub fn as_bushy_tree_join(&self) -> Result<PlanRef> {
         let (nodes, condition) = self.get_join_graph()?;
@@ -900,7 +899,7 @@ mod test {
         //
         // Output: [v0, v1, v4, v5]
         // FD: v0 --> v1, {} --> v0, {} --> v5, v4 --> v5, v5 --> v4
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let t1 = {
             let fields: Vec<Field> = vec![
                 Field::with_name(DataType::Int32, "v0"),

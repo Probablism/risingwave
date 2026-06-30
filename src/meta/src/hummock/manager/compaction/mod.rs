@@ -1,18 +1,4 @@
-// Copyright 2025 RisingWave Labs
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::DerefMut;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -40,45 +27,53 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use rand::rng as thread_rng;
 use rand::seq::SliceRandom;
+use risingwave_common::catalog::TableId;
 use risingwave_common::config::meta::default::compaction_config;
 use risingwave_common::util::epoch::Epoch;
-use risingwave_hummock_sdk::compact_task::{CompactTask, ReportTask};
+use risingwave_hummock_sdk::compact_task::{CompactTask, CompactTaskAssignment, ReportTask};
 use risingwave_hummock_sdk::compaction_group::StateTableId;
-use risingwave_hummock_sdk::key_range::KeyRange;
+use risingwave_hummock_sdk::compaction_group::hummock_version_ext::safe_epoch_table_watermarks_impl;
 use risingwave_hummock_sdk::level::Levels;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::table_stats::{
     PbTableStatsMap, add_prost_table_stats_map, purge_prost_table_stats,
 };
-use risingwave_hummock_sdk::table_watermark::WatermarkSerdeType;
+use risingwave_hummock_sdk::table_watermark::TableWatermarks;
 use risingwave_hummock_sdk::version::{GroupDelta, IntraLevelDelta};
 use risingwave_hummock_sdk::{
-    CompactionGroupId, HummockCompactionTaskId, HummockSstableId, HummockSstableObjectId,
-    HummockVersionId, compact_task_to_string, statistics_compact_task,
+    CompactionGroupId, HummockCompactionTaskId, HummockContextId, HummockSstableId,
+    HummockSstableObjectId, HummockVersionId, compact_task_to_string, statistics_compact_task,
 };
+use risingwave_meta_model::hummock_sequence::COMPACTION_TASK_ID;
 use risingwave_pb::hummock::compact_task::{TaskStatus, TaskType};
 use risingwave_pb::hummock::subscribe_compaction_event_response::Event as ResponseEvent;
 use risingwave_pb::hummock::{
-    CompactTaskAssignment, CompactionConfig, PbCompactStatus, PbCompactTaskAssignment,
-    SubscribeCompactionEventRequest, TableOption, TableSchema, compact_task,
+    CompactTaskAssignment as PbCompactTaskAssignment, CompactionConfig, PbCompactStatus,
+    SubscribeCompactionEventRequest, TableOption, compact_task,
 };
 use thiserror_ext::AsReport;
-use tokio::sync::RwLockWriteGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot::Sender;
+use tokio::sync::oneshot::{Receiver, Sender};
 use tokio::task::JoinHandle;
 use tonic::Streaming;
 use tracing::warn;
 
+use crate::hummock::compaction::in_progress_compaction::InProgressCompactionView;
 use crate::hummock::compaction::selector::level_selector::PickerInfo;
 use crate::hummock::compaction::selector::{
     DynamicLevelSelector, DynamicLevelSelectorCore, LocalSelectorStatistic, ManualCompactionOption,
     ManualCompactionSelector, SpaceReclaimCompactionSelector, TombstoneCompactionSelector,
     TtlCompactionSelector, VnodeWatermarkCompactionSelector,
 };
-use crate::hummock::compaction::{CompactStatus, CompactionDeveloperConfig, CompactionSelector};
+use crate::hummock::compaction::{
+    CompactStatus, CompactionDeveloperConfig, CompactionSelector,
+    CompactionTask as PickedCompactionTask,
+};
 use crate::hummock::error::{Error, Result};
+use crate::hummock::manager::CompactionTaskReportResult;
+use crate::hummock::manager::compaction::compact_task_builder::{
+    CompactTaskBuildContext, attach_compact_task_table_metadata, build_base_compact_task,
+};
 use crate::hummock::manager::transaction::{
     HummockVersionStatsTransaction, HummockVersionTransaction,
 };
@@ -88,11 +83,17 @@ use crate::hummock::metrics_utils::{
     trigger_local_table_stat,
 };
 use crate::hummock::model::CompactionGroup;
-use crate::hummock::sequence::next_compaction_task_id;
-use crate::hummock::{HummockManager, commit_multi_var, start_measure_real_process_timer};
+use crate::hummock::{HummockManager, commit_multi_var};
 use crate::manager::META_NODE_ID;
 use crate::model::BTreeMapTransaction;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualCompactionTriggerResult {
+    Submitted,
+    Retry,
+}
+
+mod compact_task_builder;
 pub mod compaction_event_loop;
 pub mod compaction_group_manager;
 pub mod compaction_group_schedule;
@@ -111,8 +112,6 @@ static CANCEL_STATUS_SET: LazyLock<HashSet<TaskStatus>> = LazyLock::new(|| {
     .into_iter()
     .collect()
 });
-
-type CompactionRequestChannelItem = (CompactionGroupId, compact_task::TaskType);
 
 fn init_selectors() -> HashMap<compact_task::TaskType, Box<dyn CompactionSelector>> {
     let mut compaction_selectors: HashMap<compact_task::TaskType, Box<dyn CompactionSelector>> =
@@ -138,6 +137,11 @@ fn init_selectors() -> HashMap<compact_task::TaskType, Box<dyn CompactionSelecto
         Box::<VnodeWatermarkCompactionSelector>::default(),
     );
     compaction_selectors
+}
+
+enum BuiltCompactTask {
+    MetaFinished(CompactTask),
+    PendingAssignment(CompactTask),
 }
 
 impl HummockVersionTransaction<'_> {
@@ -193,7 +197,7 @@ impl HummockVersionTransaction<'_> {
 #[derive(Default)]
 pub struct Compaction {
     /// Compaction task that is already assigned to a compactor
-    pub compact_task_assignment: BTreeMap<HummockCompactionTaskId, PbCompactTaskAssignment>,
+    pub compact_task_assignment: BTreeMap<HummockCompactionTaskId, CompactTaskAssignment>,
     /// `CompactStatus` of each compaction group
     pub compaction_statuses: BTreeMap<CompactionGroupId, CompactStatus>,
 
@@ -207,14 +211,28 @@ impl HummockManager {
 
     pub async fn list_compaction_status(
         &self,
-    ) -> (Vec<PbCompactStatus>, Vec<CompactTaskAssignment>) {
-        let compaction = self.compaction.read().await;
+    ) -> (Vec<PbCompactStatus>, Vec<PbCompactTaskAssignment>) {
+        let (compaction_statuses, compact_task_assignments) = {
+            let compaction = self.compaction.read().await;
+            (
+                compaction
+                    .compaction_statuses
+                    .values()
+                    .map_into()
+                    .collect_vec(),
+                compaction
+                    .compact_task_assignment
+                    .values()
+                    .cloned()
+                    .collect_vec(),
+            )
+        };
+
         (
-            compaction.compaction_statuses.values().map_into().collect(),
-            compaction
-                .compact_task_assignment
-                .values()
-                .cloned()
+            compaction_statuses,
+            compact_task_assignments
+                .into_iter()
+                .map(PbCompactTaskAssignment::from)
                 .collect(),
         )
     }
@@ -251,7 +269,7 @@ impl HummockManager {
     pub fn compaction_event_loop(
         hummock_manager: Arc<Self>,
         compactor_streams_change_rx: UnboundedReceiver<(
-            u32,
+            HummockContextId,
             Streaming<SubscribeCompactionEventRequest>,
         )>,
     ) -> Vec<(JoinHandle<()>, Sender<()>)> {
@@ -288,66 +306,47 @@ impl HummockManager {
 
     pub fn add_compactor_stream(
         &self,
-        context_id: u32,
+        context_id: HummockContextId,
         req_stream: Streaming<SubscribeCompactionEventRequest>,
     ) {
         self.compactor_streams_change_tx
             .send((context_id, req_stream))
             .unwrap();
     }
-
-    pub async fn auto_pick_compaction_group_and_type(
-        &self,
-    ) -> Option<(CompactionGroupId, compact_task::TaskType)> {
-        let mut compaction_group_ids = self.compaction_group_ids().await;
-        compaction_group_ids.shuffle(&mut thread_rng());
-
-        for cg_id in compaction_group_ids {
-            if let Some(pick_type) = self.compaction_state.auto_pick_type(cg_id) {
-                return Some((cg_id, pick_type));
-            }
-        }
-
-        None
-    }
-
-    /// This method will return all compaction group id in a random order and task type. If there are any group block by `write_limit`, it will return a single array with `TaskType::Emergency`.
-    /// If these groups get different task-type, it will return all group id with `TaskType::Dynamic` if the first group get `TaskType::Dynamic`, otherwise it will return the single group with other task type.
-    async fn auto_pick_compaction_groups_and_type(
-        &self,
-    ) -> (Vec<CompactionGroupId>, compact_task::TaskType) {
-        let mut compaction_group_ids = self.compaction_group_ids().await;
-        compaction_group_ids.shuffle(&mut thread_rng());
-
-        let mut normal_groups = vec![];
-        for cg_id in compaction_group_ids {
-            if let Some(pick_type) = self.compaction_state.auto_pick_type(cg_id) {
-                if pick_type == TaskType::Dynamic {
-                    normal_groups.push(cg_id);
-                } else if normal_groups.is_empty() {
-                    return (vec![cg_id], pick_type);
-                }
-            }
-        }
-        (normal_groups, TaskType::Dynamic)
-    }
 }
 
 impl HummockManager {
+    /// Gets one compaction task id with best-effort batching while ensuring concurrent callers
+    /// share the same refill instead of wasting an allocated range.
+    async fn next_compaction_task_id_with_prefetch(&self, refill_capacity: u32) -> Result<u64> {
+        self.prefetched_compaction_task_ids
+            .next(refill_capacity, |count| async move {
+                self.env
+                    .hummock_seq
+                    .next_interval(COMPACTION_TASK_ID, count)
+                    .await
+            })
+            .await
+    }
+
     pub async fn get_compact_tasks_impl(
         &self,
         compaction_groups: Vec<CompactionGroupId>,
         max_select_count: usize,
-        selector: &mut Box<dyn CompactionSelector>,
+        selector: &mut dyn CompactionSelector,
     ) -> Result<(Vec<CompactTask>, Vec<CompactionGroupId>)> {
         let deterministic_mode = self.env.opts.compaction_deterministic_test;
 
-        let mut compaction_guard = self.compaction.write().await;
+        let mut compaction_guard = self
+            .compaction
+            .write_with_process_name("get_compact_tasks_impl")
+            .await;
+        let mut versioning_guard = self
+            .versioning
+            .write_with_process_name("get_compact_tasks_impl")
+            .await;
         let compaction: &mut Compaction = &mut compaction_guard;
-        let mut versioning_guard = self.versioning.write().await;
         let versioning: &mut Versioning = &mut versioning_guard;
-
-        let _timer = start_measure_real_process_timer!(self, "get_compact_tasks_impl");
 
         let start_time = Instant::now();
         let mut compaction_statuses = BTreeMapTransaction::new(&mut compaction.compaction_statuses);
@@ -358,9 +357,12 @@ impl HummockManager {
         let mut version = HummockVersionTransaction::new(
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
+            &mut versioning.table_change_log,
             self.env.notification_manager(),
             None,
             &self.metrics,
+            &self.env.opts,
+            &self.version_stat_tx,
         );
         // Apply stats changes.
         let mut version_stats = HummockVersionStatsTransaction::new(
@@ -386,6 +388,10 @@ impl HummockManager {
         let developer_config = Arc::new(CompactionDeveloperConfig::new_from_meta_opts(
             &self.env.opts,
         ));
+        // Reuse prefetched task ids from previous loops.
+        // Each group consumes at most one task_id (trivial tasks share the same id with normal
+        // task). When prefetched ids are exhausted, refill in fixed-size chunks to avoid
+        // per-group SQL transactions while keeping the in-memory cache small.
         'outside: for compaction_group_id in compaction_groups {
             if pick_tasks.len() >= max_select_count {
                 break;
@@ -411,8 +417,12 @@ impl HummockManager {
                 }
             };
 
-            // StoredIdGenerator already implements ids pre-allocation by ID_PREALLOCATE_INTERVAL.
-            let task_id = next_compaction_task_id(&self.env).await?;
+            // Use prefetched task id if available; when exhausted, refill in chunks first.
+            let task_id = self
+                .next_compaction_task_id_with_prefetch(
+                    self.env.opts.compaction_task_id_refill_capacity,
+                )
+                .await?;
 
             if !compaction_statuses.contains_key(&compaction_group_id) {
                 // lazy initialize.
@@ -426,19 +436,16 @@ impl HummockManager {
             }
             let mut compact_status = compaction_statuses.get_mut(compaction_group_id).unwrap();
 
-            let can_trivial_move = matches!(selector.task_type(), TaskType::Dynamic)
-                || matches!(selector.task_type(), TaskType::Emergency);
-
             let mut stats = LocalSelectorStatistic::default();
             let member_table_ids: Vec<_> = version
                 .latest_version()
                 .state_table_info
                 .compaction_group_member_table_ids(compaction_group_id)
                 .iter()
-                .map(|table_id| table_id.table_id)
+                .copied()
                 .collect();
 
-            let mut table_id_to_option: HashMap<u32, _> = HashMap::default();
+            let mut table_id_to_option: HashMap<TableId, _> = HashMap::default();
 
             {
                 let guard = self.table_id_to_table_option.read();
@@ -449,7 +456,12 @@ impl HummockManager {
                 }
             }
 
-            while let Some(compact_task) = compact_status.get_compact_task(
+            let in_progress_compactions = InProgressCompactionView::for_group(
+                compact_task_assignment.tree_ref().values(),
+                compaction_group_id,
+            );
+
+            while let Some(picked_task) = compact_status.get_compact_task(
                 version
                     .latest_version()
                     .get_compaction_group_levels(compaction_group_id),
@@ -465,144 +477,78 @@ impl HummockManager {
                 developer_config.clone(),
                 &version.latest_version().table_watermarks,
                 &version.latest_version().state_table_info,
+                &in_progress_compactions,
             ) {
-                let target_level_id = compact_task.input.target_level as u32;
-                let compaction_group_version_id = version
+                let compaction_group_levels = version
                     .latest_version()
-                    .get_compaction_group_levels(compaction_group_id)
-                    .compaction_group_version_id;
-                let compression_algorithm = match compact_task.compression_algorithm.as_str() {
-                    "Lz4" => 1,
-                    "Zstd" => 2,
-                    _ => 0,
-                };
-                let vnode_partition_count = compact_task.input.vnode_partition_count;
-                let mut compact_task = CompactTask {
-                    input_ssts: compact_task.input.input_levels,
-                    splits: vec![KeyRange::inf()],
-                    sorted_output_ssts: vec![],
-                    task_id,
-                    target_level: target_level_id,
-                    // only gc delete keys in last level because there may be older version in more bottom
-                    // level.
-                    gc_delete_keys: version
-                        .latest_version()
-                        .get_compaction_group_levels(compaction_group_id)
-                        .is_last_level(target_level_id),
-                    base_level: compact_task.base_level as u32,
-                    task_status: TaskStatus::Pending,
-                    compaction_group_id: group_config.group_id,
-                    compaction_group_version_id,
-                    existing_table_ids: member_table_ids.clone(),
-                    compression_algorithm,
-                    target_file_size: compact_task.target_file_size,
-                    table_options: table_id_to_option
-                        .iter()
-                        .map(|(table_id, table_option)| {
-                            (*table_id, TableOption::from(table_option))
-                        })
-                        .collect(),
-                    current_epoch_time: Epoch::now().0,
-                    compaction_filter_mask: group_config.compaction_config.compaction_filter_mask,
-                    target_sub_level_id: compact_task.input.target_sub_level_id,
-                    task_type: compact_task.compaction_task_type,
-                    split_weight_by_vnode: vnode_partition_count,
-                    max_sub_compaction: group_config.compaction_config.max_sub_compaction,
-                    ..Default::default()
-                };
+                    .get_compaction_group_levels(compaction_group_id);
+                let target_level_id = picked_task.input.target_level as u32;
+                let is_target_level_last = compaction_group_levels.is_last_level(target_level_id);
+                let table_options = table_id_to_option
+                    .iter()
+                    .map(|(table_id, table_option)| (*table_id, TableOption::from(table_option)))
+                    .collect();
+                let built_compact_task = self.build_ready_compact_task(
+                    picked_task,
+                    CompactTaskBuildContext {
+                        task_id,
+                        compaction_group_id: group_config.group_id,
+                        compaction_group_version_id: compaction_group_levels
+                            .compaction_group_version_id,
+                        existing_table_ids: member_table_ids.clone(),
+                        table_options,
+                        is_target_level_last,
+                        compaction_config: group_config.compaction_config.clone(),
+                        current_epoch_time: Epoch::now().0,
+                    },
+                    &version.latest_version().table_watermarks,
+                    &all_versioned_table_schemas,
+                );
 
-                let is_trivial_reclaim = compact_task.is_trivial_reclaim();
-                let is_trivial_move = compact_task.is_trivial_move_task();
-                if is_trivial_reclaim || (is_trivial_move && can_trivial_move) {
-                    let log_label = if is_trivial_reclaim {
-                        "TrivialReclaim"
-                    } else {
-                        "TrivialMove"
-                    };
-                    let label = if is_trivial_reclaim {
-                        "trivial-space-reclaim"
-                    } else {
-                        "trivial-move"
-                    };
-
-                    tracing::debug!(
-                        "{} for compaction group {}: input: {:?}, cost time: {:?}",
-                        log_label,
-                        compact_task.compaction_group_id,
-                        compact_task.input_ssts,
-                        start_time.elapsed()
-                    );
-                    compact_task.task_status = TaskStatus::Success;
-                    compact_status.report_compact_task(&compact_task);
-                    if !is_trivial_reclaim {
-                        compact_task
-                            .sorted_output_ssts
-                            .clone_from(&compact_task.input_ssts[0].table_infos);
-                    }
-                    update_table_stats_for_vnode_watermark_trivial_reclaim(
-                        &mut version_stats.table_stats,
-                        &compact_task,
-                    );
-                    self.metrics
-                        .compact_frequency
-                        .with_label_values(&[
+                match built_compact_task {
+                    BuiltCompactTask::MetaFinished(compact_task) => {
+                        let label = compact_task.task_label();
+                        tracing::debug!(
+                            "{} for compaction group {}: input: {:?}, cost time: {:?}",
                             label,
-                            &compact_task.compaction_group_id.to_string(),
-                            selector.task_type().as_str_name(),
-                            "SUCCESS",
-                        ])
-                        .inc();
+                            compact_task.compaction_group_id,
+                            compact_task.input_ssts,
+                            start_time.elapsed()
+                        );
+                        compact_status.report_compact_task(&compact_task);
+                        update_table_stats_for_vnode_watermark_trivial_reclaim(
+                            &mut version_stats.table_stats,
+                            &compact_task,
+                        );
+                        self.metrics
+                            .compact_frequency
+                            .with_label_values(&[
+                                label,
+                                &compact_task.compaction_group_id.to_string(),
+                                selector.task_type().as_str_name(),
+                                "SUCCESS",
+                            ])
+                            .inc();
 
-                    version.apply_compact_task(&compact_task);
-                    trivial_tasks.push(compact_task);
-                    if trivial_tasks.len() >= self.env.opts.max_trivial_move_task_count_per_loop {
-                        break 'outside;
+                        version.apply_compact_task(&compact_task);
+                        trivial_tasks.push(compact_task);
+                        if trivial_tasks.len() >= self.env.opts.max_trivial_move_task_count_per_loop
+                        {
+                            break 'outside;
+                        }
                     }
-                } else {
-                    self.calculate_vnode_partition(
-                        &mut compact_task,
-                        group_config.compaction_config.as_ref(),
-                    );
-                    let (pk_prefix_table_watermarks, non_pk_prefix_table_watermarks) = version
-                        .latest_version()
-                        .safe_epoch_table_watermarks(&compact_task.existing_table_ids)
-                        .into_iter()
-                        .partition(|(_table_id, table_watermarke)| {
-                            matches!(
-                                table_watermarke.watermark_type,
-                                WatermarkSerdeType::PkPrefix
-                            )
-                        });
+                    BuiltCompactTask::PendingAssignment(compact_task) => {
+                        compact_task_assignment.insert(
+                            compact_task.task_id,
+                            CompactTaskAssignment {
+                                compact_task: compact_task.clone(),
+                                context_id: META_NODE_ID, // deprecated
+                            },
+                        );
 
-                    compact_task.pk_prefix_table_watermarks = pk_prefix_table_watermarks;
-                    compact_task.non_pk_prefix_table_watermarks = non_pk_prefix_table_watermarks;
-
-                    compact_task.table_schemas = compact_task
-                        .existing_table_ids
-                        .iter()
-                        .filter_map(|table_id| {
-                            let id = (*table_id).try_into().unwrap();
-                            all_versioned_table_schemas.get(&id).map(|column_ids| {
-                                (
-                                    *table_id,
-                                    TableSchema {
-                                        column_ids: column_ids.clone(),
-                                    },
-                                )
-                            })
-                        })
-                        .collect();
-
-                    compact_task_assignment.insert(
-                        compact_task.task_id,
-                        CompactTaskAssignment {
-                            compact_task: Some(compact_task.clone().into()),
-                            context_id: META_NODE_ID, // deprecated
-                        },
-                    );
-
-                    pick_tasks.push(compact_task);
-                    break;
+                        pick_tasks.push(compact_task);
+                        break;
+                    }
                 }
 
                 stats.report_to_metrics(compaction_group_id, self.metrics.as_ref());
@@ -766,7 +712,7 @@ impl HummockManager {
         &self,
         mut compaction_groups: Vec<CompactionGroupId>,
         max_select_count: usize,
-        selector: &mut Box<dyn CompactionSelector>,
+        selector: &mut dyn CompactionSelector,
     ) -> Result<(Vec<CompactTask>, Vec<CompactionGroupId>)> {
         fail_point!("fp_get_compact_task", |_| Err(Error::MetaStore(
             anyhow::anyhow!("failpoint metastore error")
@@ -789,7 +735,7 @@ impl HummockManager {
     pub async fn get_compact_task(
         &self,
         compaction_group_id: CompactionGroupId,
-        selector: &mut Box<dyn CompactionSelector>,
+        selector: &mut dyn CompactionSelector,
     ) -> Result<Option<CompactTask>> {
         fail_point!("fp_get_compact_task", |_| Err(Error::MetaStore(
             anyhow::anyhow!("failpoint metastore error")
@@ -812,10 +758,25 @@ impl HummockManager {
         compaction_group_id: CompactionGroupId,
         manual_compaction_option: ManualCompactionOption,
     ) -> Result<Option<CompactTask>> {
-        let mut selector: Box<dyn CompactionSelector> =
-            Box::new(ManualCompactionSelector::new(manual_compaction_option));
-        self.get_compact_task(compaction_group_id, &mut selector)
-            .await
+        let (task, _) = self
+            .manual_get_compact_task_with_info(compaction_group_id, manual_compaction_option)
+            .await?;
+        Ok(task)
+    }
+
+    pub async fn manual_get_compact_task_with_info(
+        &self,
+        compaction_group_id: CompactionGroupId,
+        manual_compaction_option: ManualCompactionOption,
+    ) -> Result<(Option<CompactTask>, bool)> {
+        let mut selector = ManualCompactionSelector::new(manual_compaction_option);
+        let task = self
+            .get_compact_task(compaction_group_id, &mut selector)
+            .await?;
+        if let Some(err) = selector.validation_error() {
+            return Err(Error::InvalidManualCompactionOption(err.to_owned()));
+        }
+        Ok((task, selector.blocked_by_pending()))
     }
 
     pub async fn report_compact_task(
@@ -839,8 +800,14 @@ impl HummockManager {
     }
 
     pub async fn report_compact_tasks(&self, report_tasks: Vec<ReportTask>) -> Result<Vec<bool>> {
-        let compaction_guard = self.compaction.write().await;
-        let versioning_guard = self.versioning.write().await;
+        let compaction_guard = self
+            .compaction
+            .write_with_process_name("report_compact_tasks")
+            .await;
+        let versioning_guard = self
+            .versioning
+            .write_with_process_name("report_compact_tasks")
+            .await;
 
         self.report_compact_tasks_impl(report_tasks, compaction_guard, versioning_guard)
             .await
@@ -856,8 +823,8 @@ impl HummockManager {
     pub async fn report_compact_tasks_impl(
         &self,
         report_tasks: Vec<ReportTask>,
-        mut compaction_guard: RwLockWriteGuard<'_, Compaction>,
-        mut versioning_guard: RwLockWriteGuard<'_, Versioning>,
+        mut compaction_guard: impl DerefMut<Target = Compaction>,
+        mut versioning_guard: impl DerefMut<Target = Versioning>,
     ) -> Result<Vec<bool>> {
         let deterministic_mode = self.env.opts.compaction_deterministic_test;
         let compaction: &mut Compaction = &mut compaction_guard;
@@ -869,7 +836,6 @@ impl HummockManager {
             BTreeMapTransaction::new(&mut compaction.compact_task_assignment);
         // The compaction task is finished.
         let versioning: &mut Versioning = &mut versioning_guard;
-        let _timer = start_measure_real_process_timer!(self, "report_compact_tasks");
 
         // purge stale compact_status
         for group_id in original_keys {
@@ -882,9 +848,12 @@ impl HummockManager {
         let mut version = HummockVersionTransaction::new(
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
+            &mut versioning.table_change_log,
             self.env.notification_manager(),
             None,
             &self.metrics,
+            &self.env.opts,
+            &self.version_stat_tx,
         );
 
         if deterministic_mode {
@@ -896,13 +865,21 @@ impl HummockManager {
             self.env.notification_manager(),
         );
         let mut success_count = 0;
+        let mut report_results = Vec::with_capacity(rets.len());
         for (idx, task) in report_tasks.into_iter().enumerate() {
             rets[idx] = true;
+            let task_id = task.task_id;
+            let mut task_status = task.task_status;
             let mut compact_task = match compact_task_assignment.remove(task.task_id) {
-                Some(compact_task) => CompactTask::from(compact_task.compact_task.unwrap()),
+                Some(compact_task_assignment) => compact_task_assignment.compact_task,
                 None => {
                     tracing::warn!("{}", format!("compact task {} not found", task.task_id));
                     rets[idx] = false;
+                    report_results.push(CompactionTaskReportResult {
+                        task_id,
+                        task_status,
+                        reported: false,
+                    });
                     continue;
                 }
             };
@@ -964,8 +941,11 @@ impl HummockManager {
             if is_success {
                 success_count += 1;
                 version.apply_compact_task(&compact_task);
-                if purge_prost_table_stats(&mut version_stats.table_stats, version.latest_version())
-                {
+                if purge_prost_table_stats(
+                    &mut version_stats.table_stats,
+                    version.latest_version(),
+                    &HashSet::default(),
+                ) {
                     self.metrics.version_stats.reset();
                     versioning.local_metrics.clear();
                 }
@@ -977,6 +957,12 @@ impl HummockManager {
                     &task.table_stats_change,
                 );
             }
+            task_status = compact_task.task_status;
+            report_results.push(CompactionTaskReportResult {
+                task_id,
+                task_status,
+                reported: rets[idx],
+            });
             tasks.push(compact_task);
         }
         if success_count > 0 {
@@ -1000,6 +986,8 @@ impl HummockManager {
                 compact_task_assignment
             )?;
         }
+
+        self.notify_compaction_task_report_waiters(report_results);
 
         let mut success_groups = vec![];
         for compact_task in &tasks {
@@ -1069,8 +1057,9 @@ impl HummockManager {
         &self,
         compaction_group: CompactionGroupId,
         manual_compaction_option: ManualCompactionOption,
-    ) -> Result<()> {
+    ) -> Result<ManualCompactionTriggerResult> {
         let start_time = Instant::now();
+        let exclusive = manual_compaction_option.exclusive;
 
         // 1. Get idle compactor.
         let compactor = match self.compactor_manager.next_compactor() {
@@ -1087,20 +1076,15 @@ impl HummockManager {
 
         // 2. Get manual compaction task.
         let compact_task = self
-            .manual_get_compact_task(compaction_group, manual_compaction_option)
+            .manual_get_compact_task_with_info(compaction_group, manual_compaction_option)
             .await;
-        let compact_task = match compact_task {
-            Ok(Some(compact_task)) => compact_task,
-            Ok(None) => {
-                // No compaction task available.
-                return Err(anyhow::anyhow!(
-                    "trigger_manual_compaction No compaction_task is available. compaction_group {}",
-                    compaction_group
-                )
-                    .into());
-            }
+        let (compact_task, blocked_by_pending) = match compact_task {
+            Ok((compact_task, blocked_by_pending)) => (compact_task, blocked_by_pending),
             Err(err) => {
                 tracing::warn!(error = %err.as_report(), "Failed to get compaction task");
+                if matches!(err, Error::InvalidManualCompactionOption(_)) {
+                    return Err(err);
+                }
 
                 return Err(anyhow::anyhow!(err)
                     .context(format!(
@@ -1110,133 +1094,267 @@ impl HummockManager {
                     .into());
             }
         };
+        let compact_task = match compact_task {
+            Some(compact_task) => compact_task,
+            None => {
+                if exclusive && blocked_by_pending {
+                    return Ok(ManualCompactionTriggerResult::Retry);
+                }
+                // No compaction task available.
+                return Err(anyhow::anyhow!(
+                    "trigger_manual_compaction No compaction_task is available. compaction_group {}",
+                    compaction_group
+                )
+                .into());
+            }
+        };
 
         // 3. send task to compactor
+        let task_id = compact_task.task_id;
         let compact_task_string = compact_task_to_string(&compact_task);
-        // TODO: shall we need to cancel on meta ?
-        compactor
+        tracing::info!(
+            compact_task_string,
+            duration = ?start_time.elapsed(),
+            "Triggered manual compaction task."
+        );
+
+        let report_rx = self.register_compaction_task_report_waiter(task_id);
+        if let Err(err) = compactor
             .send_event(ResponseEvent::CompactTask(compact_task.into()))
             .with_context(|| {
                 format!(
                     "Failed to trigger compaction task for compaction_group {}",
                     compaction_group,
                 )
-            })?;
+            })
+        {
+            self.remove_compaction_task_report_waiter(task_id);
+            return Err(err.into());
+        }
+
+        let report_result = match report_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                self.remove_compaction_task_report_waiter(task_id);
+                return Err(anyhow::anyhow!(
+                    "trigger_manual_compaction wait report failed. compaction_group {}",
+                    compaction_group
+                )
+                .into());
+            }
+        };
+        if !report_result.reported {
+            return Err(anyhow::anyhow!(
+                "trigger_manual_compaction report not accepted. task_id {}",
+                report_result.task_id
+            )
+            .into());
+        }
+
+        if report_result.task_status == TaskStatus::NoAvailCpuResourceCanceled
+            || report_result.task_status == TaskStatus::NoAvailMemoryResourceCanceled
+        {
+            return Ok(ManualCompactionTriggerResult::Retry);
+        }
 
         tracing::info!(
-            "Trigger manual compaction task. {}. cost time: {:?}",
-            &compact_task_string,
-            start_time.elapsed(),
+            ?report_result,
+            duration = ?start_time.elapsed(),
+            "Completed manual compaction task."
         );
 
-        Ok(())
+        Ok(ManualCompactionTriggerResult::Submitted)
     }
 
-    /// Sends a compaction request.
+    /// Sends a compaction request for new data (clears cooldown).
     pub fn try_send_compaction_request(
         &self,
         compaction_group: CompactionGroupId,
         task_type: compact_task::TaskType,
     ) -> bool {
-        match self
-            .compaction_state
-            .try_sched_compaction(compaction_group, task_type)
-        {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::error!(
-                    error = %e.as_report(),
-                    "failed to send compaction request for compaction group {}",
-                    compaction_group,
-                );
-                false
+        self.compaction_state.try_sched_compaction(
+            compaction_group,
+            task_type,
+            ScheduleTrigger::NewData,
+        )
+    }
+
+    /// Apply `split_weight_by_vnode` based partition strategy.
+    /// This handles dynamic partitioning based on table size and write throughput.
+    fn apply_split_weight_by_vnode_partition(
+        &self,
+        compact_task: &mut CompactTask,
+        compaction_config: &CompactionConfig,
+        compact_table_ids: &[TableId],
+    ) {
+        if compaction_config.split_weight_by_vnode > 0 {
+            for table_id in compact_table_ids {
+                compact_task
+                    .table_vnode_partition
+                    .insert(*table_id, compact_task.split_weight_by_vnode);
+            }
+
+            return;
+        }
+
+        // Calculate per-table size from normalized input SSTs.
+        let mut table_size_info: HashMap<TableId, u64> = HashMap::default();
+        for input_ssts in &compact_task.input_ssts {
+            for sst in &input_ssts.table_infos {
+                for table_id in &sst.table_ids {
+                    *table_size_info.entry(*table_id).or_default() +=
+                        sst.sst_size / (sst.table_ids.len() as u64);
+                }
             }
         }
+
+        let hybrid_vnode_count = self.env.opts.hybrid_partition_node_count;
+        let default_partition_count = self.env.opts.partition_vnode_count;
+        let compact_task_table_size_partition_threshold_low = self
+            .env
+            .opts
+            .compact_task_table_size_partition_threshold_low;
+        let compact_task_table_size_partition_threshold_high = self
+            .env
+            .opts
+            .compact_task_table_size_partition_threshold_high;
+
+        // Check latest write throughput
+        let table_write_throughput_statistic_manager =
+            self.table_write_throughput_statistic_manager.read();
+        let timestamp = chrono::Utc::now().timestamp();
+
+        for (table_id, compact_table_size) in table_size_info {
+            let write_throughput = table_write_throughput_statistic_manager
+                .get_table_throughput_descending(table_id, timestamp)
+                .peekable()
+                .peek()
+                .map(|item| item.throughput)
+                .unwrap_or(0);
+
+            if compact_table_size > compact_task_table_size_partition_threshold_high
+                && default_partition_count > 0
+            {
+                compact_task
+                    .table_vnode_partition
+                    .insert(table_id, default_partition_count);
+            } else if (compact_table_size > compact_task_table_size_partition_threshold_low
+                || (write_throughput > self.env.opts.table_high_write_throughput_threshold
+                    && compact_table_size > compaction_config.target_file_size_base))
+                && hybrid_vnode_count > 0
+            {
+                compact_task
+                    .table_vnode_partition
+                    .insert(table_id, hybrid_vnode_count);
+            } else if compact_table_size > compaction_config.target_file_size_base {
+                compact_task.table_vnode_partition.insert(table_id, 1);
+            }
+        }
+
+        compact_task
+            .table_vnode_partition
+            .retain(|table_id, _| compact_table_ids.contains(table_id));
     }
 
     pub(crate) fn calculate_vnode_partition(
         &self,
         compact_task: &mut CompactTask,
         compaction_config: &CompactionConfig,
+        compact_table_ids: &[TableId],
     ) {
-        // do not split sst by vnode partition when target_level > base_level
-        // The purpose of data alignment is mainly to improve the parallelism of base level compaction and reduce write amplification.
-        // However, at high level, the size of the sst file is often larger and only contains the data of a single table_id, so there is no need to cut it.
+        // Do not split sst by vnode partition when target_level > base_level
+        // The purpose of data alignment is mainly to improve the parallelism of base level compaction
+        // and reduce write amplification. However, at high level, the size of the sst file is often
+        // larger and only contains the data of a single table_id, so there is no need to cut it.
         if compact_task.target_level > compact_task.base_level {
             return;
         }
-        if compaction_config.split_weight_by_vnode > 0 {
-            for table_id in &compact_task.existing_table_ids {
-                compact_task
-                    .table_vnode_partition
-                    .insert(*table_id, compact_task.split_weight_by_vnode);
-            }
-        } else {
-            let mut table_size_info: HashMap<u32, u64> = HashMap::default();
-            let mut existing_table_ids: HashSet<u32> = HashSet::default();
-            for input_ssts in &compact_task.input_ssts {
-                for sst in &input_ssts.table_infos {
-                    existing_table_ids.extend(sst.table_ids.iter());
-                    for table_id in &sst.table_ids {
-                        *table_size_info.entry(*table_id).or_default() +=
-                            sst.sst_size / (sst.table_ids.len() as u64);
-                    }
-                }
-            }
-            compact_task
-                .existing_table_ids
-                .retain(|table_id| existing_table_ids.contains(table_id));
 
-            let hybrid_vnode_count = self.env.opts.hybrid_partition_node_count;
-            let default_partition_count = self.env.opts.partition_vnode_count;
-            // We must ensure the partition threshold large enough to avoid too many small files.
-            let compact_task_table_size_partition_threshold_low = self
-                .env
-                .opts
-                .compact_task_table_size_partition_threshold_low;
-            let compact_task_table_size_partition_threshold_high = self
-                .env
-                .opts
-                .compact_task_table_size_partition_threshold_high;
-            // check latest write throughput
-            let table_write_throughput_statistic_manager =
-                self.table_write_throughput_statistic_manager.read();
-            let timestamp = chrono::Utc::now().timestamp();
-            for (table_id, compact_table_size) in table_size_info {
-                let write_throughput = table_write_throughput_statistic_manager
-                    .get_table_throughput_descending(table_id, timestamp)
-                    .peekable()
-                    .peek()
-                    .map(|item| item.throughput)
-                    .unwrap_or(0);
-                if compact_table_size > compact_task_table_size_partition_threshold_high
-                    && default_partition_count > 0
-                {
-                    compact_task
-                        .table_vnode_partition
-                        .insert(table_id, default_partition_count);
-                } else if (compact_table_size > compact_task_table_size_partition_threshold_low
-                    || (write_throughput > self.env.opts.table_high_write_throughput_threshold
-                        && compact_table_size > compaction_config.target_file_size_base))
-                    && hybrid_vnode_count > 0
-                {
-                    // partition for large write throughput table. But we also need to make sure that it can not be too small.
-                    compact_task
-                        .table_vnode_partition
-                        .insert(table_id, hybrid_vnode_count);
-                } else if compact_table_size > compaction_config.target_file_size_base {
-                    // partition for small table
-                    compact_task.table_vnode_partition.insert(table_id, 1);
-                }
-            }
-            compact_task
-                .table_vnode_partition
-                .retain(|table_id, _| compact_task.existing_table_ids.contains(table_id));
+        // Apply split_weight_by_vnode based partition strategy
+        self.apply_split_weight_by_vnode_partition(
+            compact_task,
+            compaction_config,
+            compact_table_ids,
+        );
+    }
+
+    fn build_ready_compact_task(
+        &self,
+        picked_task: PickedCompactionTask,
+        context: CompactTaskBuildContext,
+        table_watermarks: &HashMap<TableId, Arc<TableWatermarks>>,
+        all_versioned_table_schemas: &HashMap<TableId, Vec<i32>>,
+    ) -> BuiltCompactTask {
+        let compaction_config = context.compaction_config.clone();
+        let (mut compact_task, compact_table_ids) = build_base_compact_task(picked_task, context);
+
+        if compact_task.is_trivial_reclaim() {
+            compact_task.task_status = TaskStatus::Success;
+            compact_task.sorted_output_ssts.clear();
+            return BuiltCompactTask::MetaFinished(compact_task);
         }
+
+        if compact_task.is_trivial_move_task() {
+            compact_task.task_status = TaskStatus::Success;
+            compact_task.sorted_output_ssts = compact_task.input_ssts[0]
+                .read_sstable_infos()
+                .cloned()
+                .collect();
+            return BuiltCompactTask::MetaFinished(compact_task);
+        }
+
+        self.prepare_compact_task_for_assignment(
+            &mut compact_task,
+            compaction_config.as_ref(),
+            &compact_table_ids,
+            safe_epoch_table_watermarks_impl(table_watermarks, &compact_table_ids),
+            all_versioned_table_schemas,
+        );
+
+        BuiltCompactTask::PendingAssignment(compact_task)
+    }
+
+    fn prepare_compact_task_for_assignment(
+        &self,
+        compact_task: &mut CompactTask,
+        compaction_config: &CompactionConfig,
+        compact_table_ids: &[TableId],
+        table_watermarks: BTreeMap<TableId, TableWatermarks>,
+        all_versioned_table_schemas: &HashMap<TableId, Vec<i32>>,
+    ) {
+        self.calculate_vnode_partition(compact_task, compaction_config, compact_table_ids);
+        attach_compact_task_table_metadata(
+            compact_task,
+            compact_table_ids,
+            table_watermarks,
+            all_versioned_table_schemas,
+        );
     }
 
     pub fn compactor_manager_ref(&self) -> crate::hummock::CompactorManagerRef {
         self.compactor_manager.clone()
+    }
+
+    fn register_compaction_task_report_waiter(
+        &self,
+        task_id: HummockCompactionTaskId,
+    ) -> Receiver<CompactionTaskReportResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.compaction_task_report_notifiers
+            .lock()
+            .register(task_id, tx);
+        rx
+    }
+
+    fn remove_compaction_task_report_waiter(&self, task_id: HummockCompactionTaskId) {
+        self.compaction_task_report_notifiers.lock().remove(task_id);
+    }
+
+    fn notify_compaction_task_report_waiters(&self, results: Vec<CompactionTaskReportResult>) {
+        let mut guard = self.compaction_task_report_notifiers.lock();
+        for result in results {
+            guard.notify(result);
+        }
     }
 }
 
@@ -1264,8 +1382,8 @@ impl HummockManager {
             guard.compact_task_assignment.insert(
                 task_id,
                 CompactTaskAssignment {
-                    compact_task: Some(task.into()),
-                    context_id: 0,
+                    compact_task: task,
+                    context_id: 0.into(),
                 },
             );
         }
@@ -1284,56 +1402,168 @@ impl HummockManager {
     }
 }
 
+/// What triggered the compaction schedule request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleTrigger {
+    /// New data arrived (e.g., `commit_epoch`). Clears cooldown.
+    NewData,
+    /// Periodic timer. Respects cooldown for Dynamic type.
+    Periodic,
+}
+
+/// A point-in-time snapshot of the compaction schedule state.
+///
+/// `snapshot_time` is used by `unschedule()` to detect whether new data arrived
+/// after the snapshot was taken, preventing incorrect cooldown.
+pub struct CompactionScheduleSnapshot {
+    scheduled: HashSet<(CompactionGroupId, compact_task::TaskType)>,
+    snapshot_time: Instant,
+}
+
+impl CompactionScheduleSnapshot {
+    /// Task type priority order for scheduling (checked first = higher priority).
+    const TASK_TYPE_PRIORITY: &[TaskType] = &[
+        TaskType::Dynamic,
+        TaskType::SpaceReclaim,
+        TaskType::Ttl,
+        TaskType::Tombstone,
+        TaskType::VnodeWatermark,
+    ];
+
+    pub fn snapshot_time(&self) -> Instant {
+        self.snapshot_time
+    }
+
+    /// Pick compaction groups and task type from this snapshot.
+    ///
+    /// Returns groups in shuffled order. Non-Dynamic types have higher priority
+    /// and return a single group; Dynamic groups are batched together.
+    pub fn pick_compaction_groups_and_type(&self) -> Option<(Vec<CompactionGroupId>, TaskType)> {
+        let group_ids = self.group_ids_shuffled();
+        let mut normal_groups = vec![];
+        for cg_id in group_ids {
+            if let Some(pick_type) = self.pick_type(cg_id) {
+                if pick_type == TaskType::Dynamic {
+                    normal_groups.push(cg_id);
+                } else if normal_groups.is_empty() {
+                    return Some((vec![cg_id], pick_type));
+                }
+            }
+        }
+        if normal_groups.is_empty() {
+            None
+        } else {
+            Some((normal_groups, TaskType::Dynamic))
+        }
+    }
+
+    fn group_ids_shuffled(&self) -> Vec<CompactionGroupId> {
+        let mut group_ids: Vec<_> = self.scheduled.iter().map(|(g, _)| *g).unique().collect();
+        group_ids.shuffle(&mut thread_rng());
+        group_ids
+    }
+
+    fn pick_type(&self, group: CompactionGroupId) -> Option<TaskType> {
+        Self::TASK_TYPE_PRIORITY
+            .iter()
+            .find(|t| self.scheduled.contains(&(group, **t)))
+            .copied()
+    }
+}
+
+/// Tracks which (`compaction_group`, `task_type`) pairs are scheduled for compaction.
+///
+/// For `Dynamic` type, includes a cooldown mechanism: groups with no compaction work
+/// are skipped by periodic triggers until new data arrives via `commit_epoch`.
 #[derive(Debug, Default)]
 pub struct CompactionState {
-    scheduled: Mutex<HashSet<(CompactionGroupId, compact_task::TaskType)>>,
+    inner: Mutex<CompactionStateInner>,
+}
+
+#[derive(Debug, Default)]
+struct CompactionStateInner {
+    scheduled: HashSet<(CompactionGroupId, compact_task::TaskType)>,
+    /// Groups skipped by periodic Dynamic trigger until new data arrives.
+    dynamic_cooldown: HashSet<CompactionGroupId>,
+    /// Tracks new-data arrival time per group for cooldown race detection.
+    last_new_data_time: HashMap<CompactionGroupId, Instant>,
 }
 
 impl CompactionState {
     pub fn new() -> Self {
         Self {
-            scheduled: Default::default(),
+            inner: Default::default(),
         }
     }
 
-    /// Enqueues only if the target is not yet in queue.
+    /// Enqueues a compaction request. Returns `true` if newly scheduled.
+    ///
+    /// `trigger` only affects `Dynamic` type — see [`ScheduleTrigger`].
     pub fn try_sched_compaction(
         &self,
         compaction_group: CompactionGroupId,
         task_type: TaskType,
-    ) -> std::result::Result<bool, SendError<CompactionRequestChannelItem>> {
-        let mut guard = self.scheduled.lock();
-        let key = (compaction_group, task_type);
-        if guard.contains(&key) {
-            return Ok(false);
+        trigger: ScheduleTrigger,
+    ) -> bool {
+        let mut guard = self.inner.lock();
+        if task_type == TaskType::Dynamic {
+            match trigger {
+                ScheduleTrigger::NewData => {
+                    guard.dynamic_cooldown.remove(&compaction_group);
+                    guard
+                        .last_new_data_time
+                        .insert(compaction_group, Instant::now());
+                }
+                ScheduleTrigger::Periodic => {
+                    if guard.dynamic_cooldown.contains(&compaction_group) {
+                        return false;
+                    }
+                }
+            }
         }
-        guard.insert(key);
-        Ok(true)
+        guard.scheduled.insert((compaction_group, task_type))
     }
 
+    /// Removes a scheduled entry. For Dynamic type, adds to cooldown unless
+    /// new data arrived after `snapshot_time`.
     pub fn unschedule(
         &self,
         compaction_group: CompactionGroupId,
         task_type: compact_task::TaskType,
+        snapshot_time: Instant,
     ) {
-        self.scheduled.lock().remove(&(compaction_group, task_type));
+        let mut guard = self.inner.lock();
+        guard.scheduled.remove(&(compaction_group, task_type));
+        if task_type == TaskType::Dynamic {
+            let has_new_data = guard
+                .last_new_data_time
+                .get(&compaction_group)
+                .is_some_and(|t| *t > snapshot_time);
+            if !has_new_data {
+                guard.dynamic_cooldown.insert(compaction_group);
+            }
+        }
     }
 
-    pub fn auto_pick_type(&self, group: CompactionGroupId) -> Option<TaskType> {
-        let guard = self.scheduled.lock();
-        if guard.contains(&(group, compact_task::TaskType::Dynamic)) {
-            Some(compact_task::TaskType::Dynamic)
-        } else if guard.contains(&(group, compact_task::TaskType::SpaceReclaim)) {
-            Some(compact_task::TaskType::SpaceReclaim)
-        } else if guard.contains(&(group, compact_task::TaskType::Ttl)) {
-            Some(compact_task::TaskType::Ttl)
-        } else if guard.contains(&(group, compact_task::TaskType::Tombstone)) {
-            Some(compact_task::TaskType::Tombstone)
-        } else if guard.contains(&(group, compact_task::TaskType::VnodeWatermark)) {
-            Some(compact_task::TaskType::VnodeWatermark)
-        } else {
-            None
+    /// Takes a snapshot of the current schedule state.
+    pub fn snapshot(&self) -> CompactionScheduleSnapshot {
+        let guard = self.inner.lock();
+        // Record time after lock to ensure accurate ordering vs. try_sched_compaction
+        let snapshot_time = Instant::now();
+        CompactionScheduleSnapshot {
+            scheduled: guard.scheduled.clone(),
+            snapshot_time,
         }
+    }
+
+    /// Removes all schedule state for a deleted or merged group.
+    pub fn remove_compaction_group(&self, compaction_group: CompactionGroupId) {
+        let mut guard = self.inner.lock();
+        guard
+            .scheduled
+            .retain(|(group, _)| *group != compaction_group);
+        guard.dynamic_cooldown.remove(&compaction_group);
+        guard.last_new_data_time.remove(&compaction_group);
     }
 }
 
@@ -1343,17 +1573,10 @@ impl Compaction {
         compaction_group_id: CompactionGroupId,
     ) -> Vec<CompactTaskAssignment> {
         self.compact_task_assignment
-            .iter()
-            .filter_map(|(_, assignment)| {
-                if assignment
-                    .compact_task
-                    .as_ref()
-                    .is_some_and(|task| task.compaction_group_id == compaction_group_id)
-                {
-                    Some(CompactTaskAssignment {
-                        compact_task: assignment.compact_task.clone(),
-                        context_id: assignment.context_id,
-                    })
+            .values()
+            .filter_map(|assignment| {
+                if assignment.compact_task.compaction_group_id == compaction_group_id {
+                    Some(assignment.clone())
                 } else {
                     None
                 }
@@ -1378,7 +1601,7 @@ fn update_table_stats_for_vnode_watermark_trivial_reclaim(
     if task.task_type != TaskType::VnodeWatermark {
         return;
     }
-    let mut deleted_table_keys: HashMap<u32, u64> = HashMap::default();
+    let mut deleted_table_keys: HashMap<TableId, u64> = HashMap::default();
     for s in task.input_ssts.iter().flat_map(|l| l.table_infos.iter()) {
         assert_eq!(s.table_ids.len(), 1);
         let e = deleted_table_keys.entry(s.table_ids[0]).or_insert(0);
@@ -1590,5 +1813,277 @@ impl GroupStateValidator {
         }
 
         Self::check_single_group_emergency(levels, compaction_config)
+    }
+}
+
+#[cfg(test)]
+mod prefetched_task_id_tests {
+    use crate::manager::MetaOpts;
+
+    #[test]
+    fn test_compaction_task_id_refill_capacity_default() {
+        assert_eq!(MetaOpts::test(false).compaction_task_id_refill_capacity, 64);
+    }
+}
+
+#[cfg(test)]
+mod compaction_state_tests {
+    use risingwave_pb::hummock::compact_task::TaskType;
+
+    use super::*;
+
+    #[test]
+    fn test_basic_schedule_and_unschedule() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // First schedule should succeed
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        // Duplicate schedule should fail
+        assert!(!state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        // Different task type should succeed
+        assert!(state.try_sched_compaction(group_id, TaskType::Ttl, ScheduleTrigger::Periodic));
+
+        // Snapshot should contain both
+        let snapshot = state.snapshot();
+        assert!(snapshot.scheduled.contains(&(group_id, TaskType::Dynamic)));
+        assert!(snapshot.scheduled.contains(&(group_id, TaskType::Ttl)));
+
+        // Unschedule removes from scheduled set
+        state.unschedule(group_id, TaskType::Dynamic, snapshot.snapshot_time());
+        let snapshot2 = state.snapshot();
+        assert!(!snapshot2.scheduled.contains(&(group_id, TaskType::Dynamic)));
+        assert!(snapshot2.scheduled.contains(&(group_id, TaskType::Ttl)));
+    }
+
+    #[test]
+    fn test_cooldown_blocks_periodic_trigger() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // Schedule then unschedule - should add to cooldown
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        let snapshot = state.snapshot();
+        state.unschedule(group_id, TaskType::Dynamic, snapshot.snapshot_time());
+
+        // Verify in cooldown
+        assert!(state.inner.lock().dynamic_cooldown.contains(&group_id));
+
+        // Periodic trigger should be blocked
+        assert!(!state.try_sched_compaction(
+            group_id,
+            TaskType::Dynamic,
+            ScheduleTrigger::Periodic
+        ));
+    }
+
+    #[test]
+    fn test_new_data_clears_cooldown() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // Put group in cooldown
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        let snapshot = state.snapshot();
+        state.unschedule(group_id, TaskType::Dynamic, snapshot.snapshot_time());
+        assert!(state.inner.lock().dynamic_cooldown.contains(&group_id));
+
+        // NewData trigger should clear cooldown and schedule
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        assert!(!state.inner.lock().dynamic_cooldown.contains(&group_id));
+    }
+
+    #[test]
+    fn test_cooldown_only_affects_dynamic_type() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // Put group in cooldown for Dynamic
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        let snapshot = state.snapshot();
+        state.unschedule(group_id, TaskType::Dynamic, snapshot.snapshot_time());
+
+        // Ttl unschedule should NOT add to cooldown
+        let group_id_2: CompactionGroupId = 2.into();
+        assert!(state.try_sched_compaction(group_id_2, TaskType::Ttl, ScheduleTrigger::Periodic));
+        let snapshot2 = state.snapshot();
+        state.unschedule(group_id_2, TaskType::Ttl, snapshot2.snapshot_time());
+        assert!(!state.inner.lock().dynamic_cooldown.contains(&group_id_2));
+
+        // Other task types should work regardless of cooldown
+        assert!(state.try_sched_compaction(group_id, TaskType::Ttl, ScheduleTrigger::Periodic));
+        assert!(state.try_sched_compaction(
+            group_id,
+            TaskType::SpaceReclaim,
+            ScheduleTrigger::Periodic
+        ));
+    }
+
+    #[test]
+    fn test_race_condition_new_data_after_snapshot() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        let snapshot = state.snapshot();
+
+        // Simulate new data arriving AFTER snapshot
+        {
+            let mut guard = state.inner.lock();
+            guard.last_new_data_time.insert(group_id, Instant::now());
+        }
+
+        // Unschedule should NOT add to cooldown (new data arrived after snapshot)
+        state.unschedule(group_id, TaskType::Dynamic, snapshot.snapshot_time());
+        assert!(
+            !state.inner.lock().dynamic_cooldown.contains(&group_id),
+            "Should skip cooldown when new data arrived after snapshot"
+        );
+    }
+
+    #[test]
+    fn test_remove_compaction_group_cleans_all_state() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // Set up state
+        assert!(state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData));
+        assert!(state.try_sched_compaction(group_id, TaskType::Ttl, ScheduleTrigger::Periodic));
+        state.inner.lock().dynamic_cooldown.insert(group_id);
+
+        // Remove group
+        state.remove_compaction_group(group_id);
+
+        // Verify all state cleaned up
+        let guard = state.inner.lock();
+        assert!(!guard.scheduled.contains(&(group_id, TaskType::Dynamic)));
+        assert!(!guard.scheduled.contains(&(group_id, TaskType::Ttl)));
+        assert!(!guard.dynamic_cooldown.contains(&group_id));
+        assert!(!guard.last_new_data_time.contains_key(&group_id));
+    }
+
+    #[test]
+    fn test_snapshot_pick_type_priority() {
+        let state = CompactionState::new();
+        let group_id: CompactionGroupId = 1.into();
+
+        // Empty group returns None
+        assert_eq!(state.snapshot().pick_type(group_id), None);
+
+        // Priority order: Dynamic > SpaceReclaim > Ttl > Tombstone > VnodeWatermark
+        state.try_sched_compaction(
+            group_id,
+            TaskType::VnodeWatermark,
+            ScheduleTrigger::Periodic,
+        );
+        assert_eq!(
+            state.snapshot().pick_type(group_id),
+            Some(TaskType::VnodeWatermark)
+        );
+
+        state.try_sched_compaction(group_id, TaskType::Tombstone, ScheduleTrigger::Periodic);
+        assert_eq!(
+            state.snapshot().pick_type(group_id),
+            Some(TaskType::Tombstone)
+        );
+
+        state.try_sched_compaction(group_id, TaskType::Ttl, ScheduleTrigger::Periodic);
+        assert_eq!(state.snapshot().pick_type(group_id), Some(TaskType::Ttl));
+
+        state.try_sched_compaction(group_id, TaskType::SpaceReclaim, ScheduleTrigger::Periodic);
+        assert_eq!(
+            state.snapshot().pick_type(group_id),
+            Some(TaskType::SpaceReclaim)
+        );
+
+        state.try_sched_compaction(group_id, TaskType::Dynamic, ScheduleTrigger::NewData);
+        assert_eq!(
+            state.snapshot().pick_type(group_id),
+            Some(TaskType::Dynamic)
+        );
+    }
+
+    #[test]
+    fn test_multiple_groups_independent_cooldown() {
+        let state = CompactionState::new();
+        let g1: CompactionGroupId = 1.into();
+        let g2: CompactionGroupId = 2.into();
+
+        state.try_sched_compaction(g1, TaskType::Dynamic, ScheduleTrigger::NewData);
+        state.try_sched_compaction(g2, TaskType::Dynamic, ScheduleTrigger::NewData);
+        let snapshot = state.snapshot();
+
+        // Only unschedule g1
+        state.unschedule(g1, TaskType::Dynamic, snapshot.snapshot_time());
+
+        let guard = state.inner.lock();
+        assert!(guard.dynamic_cooldown.contains(&g1));
+        assert!(!guard.dynamic_cooldown.contains(&g2));
+    }
+
+    #[test]
+    fn test_pick_compaction_groups_empty() {
+        let state = CompactionState::new();
+        let snapshot = state.snapshot();
+        // No scheduled groups → returns None
+        assert!(snapshot.pick_compaction_groups_and_type().is_none());
+    }
+
+    #[test]
+    fn test_pick_compaction_groups_mixed_types() {
+        let state = CompactionState::new();
+        let g1: CompactionGroupId = 1.into();
+        let g2: CompactionGroupId = 2.into();
+        let g3: CompactionGroupId = 3.into();
+
+        // g1: Dynamic, g2: Ttl, g3: Dynamic
+        state.try_sched_compaction(g1, TaskType::Dynamic, ScheduleTrigger::NewData);
+        state.try_sched_compaction(g2, TaskType::Ttl, ScheduleTrigger::Periodic);
+        state.try_sched_compaction(g3, TaskType::Dynamic, ScheduleTrigger::NewData);
+
+        let snapshot = state.snapshot();
+        let (groups, task_type) = snapshot.pick_compaction_groups_and_type().unwrap();
+
+        // Due to shuffle, either:
+        // - Ttl group is encountered first → returns (vec![g2], Ttl)
+        // - Dynamic group is encountered first → collects all Dynamic, skips Ttl
+        //   → returns ([g1, g3] in some order, Dynamic)
+        if task_type == TaskType::Dynamic {
+            assert!(groups.contains(&g1));
+            assert!(groups.contains(&g3));
+            assert!(!groups.contains(&g2)); // Ttl group excluded from Dynamic result
+        } else {
+            assert_eq!(task_type, TaskType::Ttl);
+            assert_eq!(groups, vec![g2]);
+        }
+    }
+
+    #[test]
+    fn test_pick_compaction_groups_all_dynamic() {
+        let state = CompactionState::new();
+        let g1: CompactionGroupId = 1.into();
+        let g2: CompactionGroupId = 2.into();
+
+        state.try_sched_compaction(g1, TaskType::Dynamic, ScheduleTrigger::NewData);
+        state.try_sched_compaction(g2, TaskType::Dynamic, ScheduleTrigger::NewData);
+
+        let snapshot = state.snapshot();
+        let (groups, task_type) = snapshot.pick_compaction_groups_and_type().unwrap();
+        assert_eq!(task_type, TaskType::Dynamic);
+        assert!(groups.contains(&g1));
+        assert!(groups.contains(&g2));
+    }
+
+    #[test]
+    fn test_pick_compaction_groups_single_non_dynamic() {
+        let state = CompactionState::new();
+        let g1: CompactionGroupId = 1.into();
+
+        state.try_sched_compaction(g1, TaskType::SpaceReclaim, ScheduleTrigger::Periodic);
+
+        let snapshot = state.snapshot();
+        let (groups, task_type) = snapshot.pick_compaction_groups_and_type().unwrap();
+        assert_eq!(task_type, TaskType::SpaceReclaim);
+        assert_eq!(groups, vec![g1]);
     }
 }

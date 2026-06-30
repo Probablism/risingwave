@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use anyhow::Context;
 use either::Either;
 use iceberg::arrow::type_to_arrow_type;
 use iceberg::spec::Transform;
@@ -25,55 +26,65 @@ use risingwave_common::array::arrow::IcebergArrowConvert;
 use risingwave_common::array::arrow::arrow_schema_iceberg::DataType as ArrowDataType;
 use risingwave_common::bail;
 use risingwave_common::catalog::{
-    ColumnCatalog, ConnectionId, DatabaseId, ObjectId, Schema, SchemaId, UserId,
+    ColumnCatalog, ICEBERG_SINK_PREFIX, ObjectId, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME,
+    Schema,
 };
 use risingwave_common::license::Feature;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::system_param::reader::SystemParamsRead;
-use risingwave_common::types::DataType;
+use risingwave_common::types::{DataType, Timestamptz};
+use risingwave_common::util::epoch::Epoch;
 use risingwave_connector::sink::catalog::{SinkCatalog, SinkFormatDesc};
+use risingwave_connector::sink::file_sink::s3::SnowflakeSink;
 use risingwave_connector::sink::iceberg::{ICEBERG_SINK, IcebergConfig};
 use risingwave_connector::sink::kafka::KAFKA_SINK;
+use risingwave_connector::sink::snowflake_redshift::redshift::RedshiftSink;
+use risingwave_connector::sink::snowflake_redshift::snowflake::SnowflakeV2Sink;
 use risingwave_connector::sink::{
     CONNECTOR_TYPE_KEY, SINK_SNAPSHOT_OPTION, SINK_TYPE_OPTION, SINK_USER_FORCE_APPEND_ONLY_OPTION,
-    enforce_secret_sink,
+    SINK_USER_IGNORE_DELETE_OPTION, Sink, enforce_secret_sink,
 };
-use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithPropertiesExt};
-use risingwave_pb::catalog::PbSink;
+use risingwave_connector::{
+    AUTO_SCHEMA_CHANGE_KEY, SINK_CREATE_TABLE_IF_NOT_EXISTS_KEY, SINK_INTERMEDIATE_TABLE_NAME,
+    SINK_TARGET_TABLE_NAME, WithPropertiesExt,
+};
 use risingwave_pb::catalog::connection_params::PbConnectionType;
-use risingwave_pb::ddl_service::{ReplaceJobPlan, TableJobType, replace_job_plan};
-use risingwave_pb::stream_plan::stream_node::{NodeBody, PbNodeBody};
-use risingwave_pb::stream_plan::{MergeNode, StreamFragmentGraph, StreamNode};
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
 use risingwave_sqlparser::ast::{
     CreateSink, CreateSinkStatement, EmitMode, Encode, ExplainOptions, Format, FormatEncodeOptions,
     ObjectName, Query, Statement,
 };
+use risingwave_sqlparser::parser::Parser;
 
 use super::RwPgResponse;
 use super::create_mv::get_column_names;
-use super::create_source::{SqlColumnStrategy, UPSTREAM_SOURCE_KEY};
+use super::create_source::UPSTREAM_SOURCE_KEY;
 use super::util::gen_query_from_table_name;
 use crate::binder::{Binder, Relation};
-use crate::catalog::SinkId;
-use crate::catalog::source_catalog::SourceCatalog;
 use crate::catalog::table_catalog::TableType;
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{ExprImpl, InputRef, rewrite_now_to_proctime};
 use crate::handler::HandlerArgs;
 use crate::handler::alter_table_column::fetch_table_catalog_for_alter;
-use crate::handler::create_mv::parse_column_names;
-use crate::handler::create_table::{ColumnIdGenerator, generate_stream_graph_for_replace_table};
-use crate::handler::util::{check_connector_match_connection_type, ensure_connection_type_allowed};
+use crate::handler::create_mv::{
+    extract_streaming_job_resource_options, parse_column_names, resolve_streaming_job_resource_type,
+};
+use crate::handler::util::{
+    LongRunningNotificationAction, check_connector_match_connection_type,
+    ensure_connection_type_allowed, ensure_local_fs_connector_allowed,
+    execute_with_long_running_notification, get_table_catalog_by_table_name,
+    reject_internal_table_dependencies,
+};
+use crate::optimizer::backfill_order_strategy::plan_backfill_order;
 use crate::optimizer::plan_node::{
     IcebergPartitionInfo, LogicalSource, PartitionComputeInfo, StreamPlanRef as PlanRef,
-    StreamProject, generic,
+    StreamProject, ensure_sync_log_store_fragment_root, generic,
 };
 use crate::optimizer::{OptimizerContext, RelationCollectorVisitor};
 use crate::scheduler::streaming_manager::CreatingStreamingJobInfo;
 use crate::session::SessionImpl;
 use crate::session::current::notice_to_user;
-use crate::stream_fragmenter::{GraphJobType, build_graph};
+use crate::stream_fragmenter::{GraphJobType, build_graph_with_strategy};
 use crate::utils::{resolve_connection_ref_and_secret_ref, resolve_privatelink_in_with_option};
 use crate::{Explain, Planner, TableCatalog, WithOptions, WithOptionsSecResolved};
 
@@ -95,6 +106,8 @@ static SINK_ALLOWED_CONNECTION_SCHEMA_REGISTRY: LazyLock<HashSet<PbConnectionTyp
         }
     });
 
+const SINK_SINCE_TIMESTAMP_OPTION: &str = "since_timestamp";
+
 // used to store result of `gen_sink_plan`
 pub struct SinkPlanContext {
     pub query: Box<Query>,
@@ -102,6 +115,7 @@ pub struct SinkPlanContext {
     pub sink_catalog: SinkCatalog,
     pub target_table_catalog: Option<Arc<TableCatalog>>,
     pub dependencies: HashSet<ObjectId>,
+    pub since_timestamp_epoch: Option<u64>,
 }
 
 pub async fn gen_sink_plan(
@@ -118,6 +132,9 @@ pub async fn gen_sink_plan(
         Binder::resolve_schema_qualified_name(db_name, &stmt.sink_name)?;
 
     let mut with_options = handler_args.with_options.clone();
+    // These are frontend-level streaming job options. They must not be passed to connector
+    // property validation.
+    extract_streaming_job_resource_options(&mut with_options);
 
     if session
         .env()
@@ -137,6 +154,25 @@ pub async fn gen_sink_plan(
             session,
             Some(TelemetryDatabaseObject::Sink),
         )?;
+
+    let since_timestamp_epoch = resolved_with_options
+        .remove(SINK_SINCE_TIMESTAMP_OPTION)
+        .map(|value| {
+            let timestamp = value.parse::<Timestamptz>().map_err(|err| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "invalid value {value:?} of '{SINK_SINCE_TIMESTAMP_OPTION}' option: {err}; \
+                     expected a timestamptz string with an explicit time zone, \
+                     for example '2024-01-01 00:00:00Z'"
+                ))
+            })?;
+            let timestamp_millis = u64::try_from(timestamp.timestamp_millis()).unwrap_or(0);
+            Ok::<_, RwError>(Epoch::from_unix_millis_or_earliest(timestamp_millis).0)
+        })
+        .transpose()?;
+    if since_timestamp_epoch.is_some() {
+        Feature::SinkSinceTimestamp.check_available()?;
+    }
+
     ensure_connection_type_allowed(connection_type, &SINK_ALLOWED_CONNECTION_CONNECTOR)?;
 
     // if not using connection, we don't need to check connector match connection type
@@ -172,24 +208,67 @@ pub async fn gen_sink_plan(
         .unwrap_or(false);
 
     if is_auto_schema_change {
-        Feature::SinkAutoSchemaChange
-            .check_available()
-            .map_err(|e| anyhow::anyhow!(e))?;
+        Feature::SinkAutoSchemaChange.check_available()?;
     }
+
+    let sink_into_table_name = stmt.into_table_name.as_ref().map(|name| name.real_value());
+    if sink_into_table_name.is_some() {
+        let prev = resolved_with_options.insert(CONNECTOR_TYPE_KEY.to_owned(), "table".to_owned());
+
+        if prev.is_some() {
+            return Err(RwError::from(ErrorCode::BindError(
+                "In the case of sinking into table, the 'connector' parameter should not be provided.".to_owned(),
+            )));
+        }
+    }
+    let connector = resolved_with_options
+        .get(CONNECTOR_TYPE_KEY)
+        .cloned()
+        .ok_or_else(|| ErrorCode::BindError(format!("missing field '{CONNECTOR_TYPE_KEY}'")))?;
+    ensure_local_fs_connector_allowed(session, &connector)?;
 
     // Used for debezium's table name
     let sink_from_table_name;
     // `true` means that sink statement has the form: `CREATE SINK s1 FROM ...`
     // `false` means that sink statement has the form: `CREATE SINK s1 AS <query>`
     let direct_sink_from_name: Option<(ObjectName, bool)>;
-    let query = match stmt.sink_from {
+    let mut query = match stmt.sink_from {
         CreateSink::From(from_name) => {
             sink_from_table_name = from_name.0.last().unwrap().real_value();
             direct_sink_from_name = Some((from_name.clone(), is_auto_schema_change));
-            if is_auto_schema_change && stmt.into_table_name.is_some() {
+            if is_auto_schema_change && sink_into_table_name.is_some() {
                 return Err(RwError::from(ErrorCode::InvalidInputSyntax(
                     "auto schema change not supported for sink-into-table".to_owned(),
                 )));
+            }
+            if resolved_with_options
+                .value_eq_ignore_case(SINK_CREATE_TABLE_IF_NOT_EXISTS_KEY, "true")
+                && connector == RedshiftSink::SINK_NAME
+                || connector == SnowflakeV2Sink::SINK_NAME
+            {
+                if let Some(table_name) = resolved_with_options.get(SINK_TARGET_TABLE_NAME) {
+                    // auto fill intermediate table name if target table name is specified
+                    if resolved_with_options
+                        .get(SINK_INTERMEDIATE_TABLE_NAME)
+                        .is_none()
+                    {
+                        // generate the intermediate table name with random value appended to the target table name
+                        let intermediate_table_name = format!(
+                            "rw_{}_{}_{}",
+                            sink_table_name,
+                            table_name,
+                            uuid::Uuid::new_v4()
+                        );
+                        resolved_with_options.insert(
+                            SINK_INTERMEDIATE_TABLE_NAME.to_owned(),
+                            intermediate_table_name,
+                        );
+                    }
+                } else {
+                    return Err(RwError::from(ErrorCode::BindError(
+                        "'table.name' option must be specified.".to_owned(),
+                    )));
+                }
             }
             Box::new(gen_query_from_table_name(from_name))
         }
@@ -205,12 +284,61 @@ pub async fn gen_sink_plan(
         }
     };
 
-    let sink_into_table_name = stmt.into_table_name.as_ref().map(|name| name.real_value());
+    if is_iceberg_engine_internal && let Some((from_name, _)) = &direct_sink_from_name {
+        let (table, _) = get_table_catalog_by_table_name(session, from_name)?;
+        let pk_names = table.pk_column_names();
+        if pk_names.len() == 1 && pk_names[0].eq(ROW_ID_COLUMN_NAME) {
+            let [stmt]: [_; 1] = Parser::parse_sql(&format!(
+                "select {} as {}, * from {}",
+                ROW_ID_COLUMN_NAME, RISINGWAVE_ICEBERG_ROW_ID, from_name
+            ))
+            .context("unable to parse query")?
+            .try_into()
+            .unwrap();
+            let Statement::Query(parsed_query) = stmt else {
+                panic!("unexpected statement: {:?}", stmt);
+            };
+            query = parsed_query;
+        }
+    }
 
     let (sink_database_id, sink_schema_id) =
         session.get_database_and_schema_id_for_create(sink_schema_name.clone())?;
 
-    let (dependent_relations, dependent_udfs, bound, auto_refresh_schema_from_table) = {
+    if since_timestamp_epoch.is_some() {
+        if sink_into_table_name.is_some() {
+            return Err(ErrorCode::BindError(format!(
+                "`{SINK_SINCE_TIMESTAMP_OPTION}` does not support `CREATE SINK INTO TABLE`"
+            ))
+            .into());
+        }
+        if is_iceberg_engine_internal {
+            return Err(ErrorCode::BindError(format!(
+                "`{SINK_SINCE_TIMESTAMP_OPTION}` does not support iceberg engine internal sinks"
+            ))
+            .into());
+        }
+        if let Some((from_name, _)) = &direct_sink_from_name {
+            let (table, _) = get_table_catalog_by_table_name(session, from_name)?;
+            if table.database_id != sink_database_id {
+                return Err(ErrorCode::NotSupported(
+                    format!(
+                        "`{SINK_SINCE_TIMESTAMP_OPTION}` does not support cross-database sinks"
+                    ),
+                    "Please create the sink in the same database as the upstream table.".to_owned(),
+                )
+                .into());
+            }
+        }
+    }
+
+    let (
+        dependent_relations,
+        dependent_udfs,
+        dependent_secrets,
+        bound,
+        auto_refresh_schema_from_table,
+    ) = {
         let mut binder = Binder::new_for_stream(session);
         let auto_refresh_schema_from_table = if let Some((from_name, true)) = &direct_sink_from_name
         {
@@ -244,15 +372,19 @@ pub async fn gen_sink_plan(
         } else {
             None
         };
+
         let bound = binder.bind_query(&query)?;
 
         (
             binder.included_relations().clone(),
             binder.included_udfs().clone(),
+            binder.included_secrets().clone(),
             bound,
             auto_refresh_schema_from_table,
         )
     };
+
+    reject_internal_table_dependencies(session, &dependent_relations, "CREATE SINK")?;
 
     let col_names = if sink_into_table_name.is_some() {
         parse_column_names(&stmt.columns)
@@ -261,25 +393,10 @@ pub async fn gen_sink_plan(
         get_column_names(&bound, stmt.columns)?
     };
 
-    if sink_into_table_name.is_some() {
-        let prev = resolved_with_options.insert(CONNECTOR_TYPE_KEY.to_owned(), "table".to_owned());
-
-        if prev.is_some() {
-            return Err(RwError::from(ErrorCode::BindError(
-                "In the case of sinking into table, the 'connector' parameter should not be provided.".to_owned(),
-            )));
-        }
-    }
-
     let emit_on_window_close = stmt.emit_mode == Some(EmitMode::OnWindowClose);
     if emit_on_window_close {
         context.warn_to_user("EMIT ON WINDOW CLOSE is currently an experimental feature. Please use it with caution.");
     }
-
-    let connector = resolved_with_options
-        .get(CONNECTOR_TYPE_KEY)
-        .cloned()
-        .ok_or_else(|| ErrorCode::BindError(format!("missing field '{CONNECTOR_TYPE_KEY}'")))?;
 
     let format_desc = match stmt.sink_schema {
         // Case A: new syntax `format ... encode ...`
@@ -293,6 +410,9 @@ pub async fn gen_sink_plan(
                 session.notice_to_user("Consider using the newer syntax `FORMAT ... ENCODE ...` instead of `type = '...'`.");
                 if let Some(v) = resolved_with_options.get(SINK_USER_FORCE_APPEND_ONLY_OPTION) {
                     f.options.insert(SINK_USER_FORCE_APPEND_ONLY_OPTION.into(), v.into());
+                }
+                if let Some(v) = resolved_with_options.get(SINK_USER_IGNORE_DELETE_OPTION) {
+                    f.options.insert(SINK_USER_IGNORE_DELETE_OPTION.into(), v.into());
                 }
                 f
             }),
@@ -311,24 +431,22 @@ pub async fn gen_sink_plan(
         plan_root.set_out_names(col_names.clone())?;
     };
 
-    let without_backfill = match resolved_with_options.remove(SINK_SNAPSHOT_OPTION) {
-        Some(flag) if flag.eq_ignore_ascii_case("false") => {
-            if direct_sink_from_name.is_some() || is_iceberg_engine_internal {
-                true
-            } else {
-                return Err(ErrorCode::BindError(
-                    "`snapshot = false` only support `CREATE SINK FROM MV or TABLE`".to_owned(),
-                )
-                .into());
-            }
-        }
-        _ => false,
-    };
+    let without_snapshot = matches!(
+        resolved_with_options.remove(SINK_SNAPSHOT_OPTION),
+        Some(flag) if flag.eq_ignore_ascii_case("false")
+    );
+
+    if since_timestamp_epoch.is_some() && !without_snapshot {
+        return Err(ErrorCode::BindError(format!(
+            "`{SINK_SINCE_TIMESTAMP_OPTION}` requires `snapshot = false`"
+        ))
+        .into());
+    }
 
     let target_table_catalog = stmt
         .into_table_name
         .as_ref()
-        .map(|table_name| fetch_table_catalog_for_alter(session, table_name))
+        .map(|table_name| fetch_table_catalog_for_alter(session, table_name).map(|t| t.0))
         .transpose()?;
 
     if let Some(target_table_catalog) = &target_table_catalog {
@@ -368,7 +486,9 @@ pub async fn gen_sink_plan(
         db_name.to_owned(),
         sink_from_table_name,
         format_desc,
-        without_backfill,
+        without_snapshot,
+        since_timestamp_epoch.is_some(),
+        is_iceberg_engine_internal,
         target_table_catalog.clone(),
         partition_info,
         user_specified_columns,
@@ -377,7 +497,8 @@ pub async fn gen_sink_plan(
 
     let sink_desc = sink_plan.sink_desc().clone();
 
-    let mut sink_plan: PlanRef = sink_plan.into();
+    let mut sink_plan: PlanRef = sink_plan.into_stream_plan()?;
+    sink_plan = ensure_sync_log_store_fragment_root(sink_plan);
 
     let ctx = sink_plan.ctx();
     let explain_trace = ctx.is_explain_trace();
@@ -392,19 +513,20 @@ pub async fn gen_sink_plan(
     let dependencies =
         RelationCollectorVisitor::collect_with(dependent_relations, sink_plan.clone())
             .into_iter()
-            .map(|id| id.table_id() as ObjectId)
+            .chain(dependent_udfs.iter().copied().map_into())
             .chain(
-                dependent_udfs
-                    .into_iter()
-                    .map(|id| id.function_id() as ObjectId),
+                dependent_secrets
+                    .iter()
+                    .copied()
+                    .map(|id| id.as_object_id()),
             )
             .collect();
 
     let sink_catalog = sink_desc.into_catalog(
-        SchemaId::new(sink_schema_id),
-        DatabaseId::new(sink_database_id),
-        UserId::new(session.user_id()),
-        connector_conn_ref.map(ConnectionId::from),
+        sink_schema_id,
+        sink_database_id,
+        session.user_id(),
+        connector_conn_ref,
     );
 
     if let Some(table_catalog) = &target_table_catalog {
@@ -444,6 +566,7 @@ pub async fn gen_sink_plan(
         sink_catalog,
         target_table_catalog,
         dependencies,
+        since_timestamp_epoch,
     })
 }
 
@@ -468,7 +591,6 @@ pub async fn get_partition_compute_info(
     }
 }
 
-#[allow(clippy::unused_async)]
 async fn get_partition_compute_info_for_iceberg(
     _iceberg_config: &IcebergConfig,
 ) -> Result<Option<PartitionComputeInfo>> {
@@ -537,7 +659,7 @@ async fn get_partition_compute_info_for_iceberg(
 }
 
 pub async fn handle_create_sink(
-    handle_args: HandlerArgs,
+    mut handle_args: HandlerArgs,
     stmt: CreateSinkStatement,
     is_iceberg_engine_internal: bool,
 ) -> Result<RwPgResponse> {
@@ -554,13 +676,27 @@ pub async fn handle_create_sink(
         return Ok(resp);
     }
 
-    let (mut sink, graph, target_table_catalog, dependencies) = {
+    if stmt.sink_name.base_name().starts_with(ICEBERG_SINK_PREFIX) {
+        return Err(RwError::from(ErrorCode::InvalidInputSyntax(format!(
+            "Sink name cannot start with reserved prefix '{}'",
+            ICEBERG_SINK_PREFIX
+        ))));
+    }
+
+    let resource_type =
+        resolve_streaming_job_resource_type(session.as_ref(), &mut handle_args.with_options)
+            .await?;
+
+    let (mut sink, graph, target_table_catalog, dependencies, since_timestamp_epoch) = {
+        let backfill_order_strategy = handle_args.with_options.backfill_order_strategy();
+
         let SinkPlanContext {
             query,
             sink_plan: plan,
             sink_catalog: sink,
             target_table_catalog,
             dependencies,
+            since_timestamp_epoch,
         } = gen_sink_plan(handle_args, stmt, None, is_iceberg_engine_internal).await?;
 
         let has_order_by = !query.order_by.is_empty();
@@ -571,50 +707,23 @@ pub async fn handle_create_sink(
             );
         }
 
-        let graph = build_graph(plan, Some(GraphJobType::Sink))?;
+        let backfill_order =
+            plan_backfill_order(session.as_ref(), backfill_order_strategy, plan.clone())?;
 
-        (sink, graph, target_table_catalog, dependencies)
+        let graph =
+            build_graph_with_strategy(plan, Some(GraphJobType::Sink), Some(backfill_order))?;
+
+        (
+            sink,
+            graph,
+            target_table_catalog,
+            dependencies,
+            since_timestamp_epoch,
+        )
     };
 
-    let mut target_table_replace_plan = None;
     if let Some(table_catalog) = target_table_catalog {
-        use crate::handler::alter_table_column::hijack_merger_for_target_table;
-
-        let (mut graph, mut table, source, target_job_type) =
-            reparse_table_for_sink(&session, &table_catalog).await?;
-
-        sink.original_target_columns = table.columns.clone();
-
-        table
-            .incoming_sinks
-            .clone_from(&table_catalog.incoming_sinks);
-
-        let incoming_sink_ids: HashSet<_> = table_catalog.incoming_sinks.iter().copied().collect();
-        let incoming_sinks = fetch_incoming_sinks(&session, &incoming_sink_ids)?;
-
-        let columns_without_rw_timestamp = table_catalog.columns_without_rw_timestamp();
-        for existing_sink in incoming_sinks {
-            hijack_merger_for_target_table(
-                &mut graph,
-                &columns_without_rw_timestamp,
-                &existing_sink,
-                Some(&existing_sink.unique_identity()),
-            )?;
-        }
-
-        // for new creating sink, we don't have a unique identity because the sink id is not generated yet.
-        hijack_merger_for_target_table(&mut graph, &columns_without_rw_timestamp, &sink, None)?;
-
-        target_table_replace_plan = Some(ReplaceJobPlan {
-            replace_job: Some(replace_job_plan::ReplaceJob::ReplaceTable(
-                replace_job_plan::ReplaceTable {
-                    table: Some(table.to_prost()),
-                    source: source.map(|x| x.to_prost()),
-                    job_type: target_job_type as _,
-                },
-            )),
-            fragment_graph: Some(graph),
-        });
+        sink.original_target_columns = table_catalog.columns_without_rw_timestamp();
     }
 
     let _job_guard =
@@ -623,105 +732,49 @@ pub async fn handle_create_sink(
             .creating_streaming_job_tracker()
             .guard(CreatingStreamingJobInfo::new(
                 session.session_id(),
-                sink.database_id.database_id,
-                sink.schema_id.schema_id,
+                sink.database_id,
+                sink.schema_id,
                 sink.name.clone(),
             ));
 
     let catalog_writer = session.catalog_writer()?;
-    catalog_writer
-        .create_sink(
+    execute_with_long_running_notification(
+        catalog_writer.create_sink(
             sink.to_proto(),
             graph,
-            target_table_replace_plan,
             dependencies,
+            resource_type,
             if_not_exists,
-        )
-        .await?;
+            since_timestamp_epoch,
+        ),
+        &session,
+        "CREATE SINK",
+        LongRunningNotificationAction::MonitorBackfillJob,
+    )
+    .await?;
 
     Ok(PgResponse::empty_result(StatementType::CREATE_SINK))
 }
 
 pub fn fetch_incoming_sinks(
     session: &Arc<SessionImpl>,
-    incoming_sink_ids: &HashSet<SinkId>,
+    table: &TableCatalog,
 ) -> Result<Vec<Arc<SinkCatalog>>> {
     let reader = session.env().catalog_reader().read_guard();
-    let mut sinks = Vec::with_capacity(incoming_sink_ids.len());
-    let db_name = &session.database();
-    for schema in reader.iter_schemas(db_name)? {
-        for sink in schema.iter_sink() {
-            if incoming_sink_ids.contains(&sink.id.sink_id) {
-                sinks.push(sink.clone());
-            }
-        }
-    }
-
-    Ok(sinks)
-}
-
-pub(crate) async fn reparse_table_for_sink(
-    session: &Arc<SessionImpl>,
-    table_catalog: &Arc<TableCatalog>,
-) -> Result<(
-    StreamFragmentGraph,
-    TableCatalog,
-    Option<SourceCatalog>,
-    TableJobType,
-)> {
-    // Retrieve the original table definition and parse it to AST.
-    let definition = table_catalog.create_sql_ast_purified()?;
-    let Statement::CreateTable { name, .. } = &definition else {
-        panic!("unexpected statement: {:?}", definition);
+    let schema = reader.get_schema_by_id(table.database_id, table.schema_id)?;
+    let Some(incoming_sinks) = schema.table_incoming_sinks(table.id) else {
+        return Ok(vec![]);
     };
-    let table_name = name.clone();
-
-    // Create handler args as if we're creating a new table with the altered definition.
-    let handler_args = HandlerArgs::new(session.clone(), &definition, Arc::from(""))?;
-    let col_id_gen = ColumnIdGenerator::new_alter(table_catalog);
-
-    let (graph, table, source, job_type) = generate_stream_graph_for_replace_table(
-        session,
-        table_name,
-        table_catalog,
-        handler_args,
-        definition,
-        col_id_gen,
-        SqlColumnStrategy::FollowUnchecked,
-    )
-    .await?;
-
-    Ok((graph, table, source, job_type))
-}
-
-pub(crate) fn insert_merger_to_union_with_project(
-    node: &mut StreamNode,
-    project_node: &PbNodeBody,
-    uniq_identity: Option<&str>,
-) {
-    if let Some(NodeBody::Union(_union_node)) = &mut node.node_body {
-        // TODO: MergeNode is used as a placeholder, see issue #17658
-        node.input.push(StreamNode {
-            input: vec![StreamNode {
-                node_body: Some(NodeBody::Merge(Box::new(MergeNode {
-                    ..Default::default()
-                }))),
-                ..Default::default()
-            }],
-            identity: uniq_identity
-                .unwrap_or(PbSink::UNIQUE_IDENTITY_FOR_CREATING_TABLE_SINK)
-                .to_owned(),
-            fields: node.fields.clone(),
-            node_body: Some(project_node.clone()),
-            ..Default::default()
-        });
-
-        return;
+    let mut sinks = vec![];
+    for sink_id in incoming_sinks {
+        sinks.push(
+            schema
+                .get_sink_by_id(*sink_id)
+                .expect("should exist")
+                .clone(),
+        );
     }
-
-    for input in &mut node.input {
-        insert_merger_to_union_with_project(input, project_node, uniq_identity);
-    }
+    Ok(sinks)
 }
 
 fn derive_sink_to_table_expr(
@@ -731,7 +784,7 @@ fn derive_sink_to_table_expr(
 ) -> Result<ExprImpl> {
     let input_type = &sink_schema.fields()[idx].data_type;
 
-    if target_type != input_type {
+    if !target_type.equals_datatype(input_type) {
         bail!(
             "column type mismatch: {:?} vs {:?}, column name: {:?}",
             target_type,
@@ -786,7 +839,6 @@ pub(crate) fn derive_default_column_project_for_sink(
         // If users specified the columns to be inserted e.g. `CREATE SINK s INTO t(a, b)`, the expressions of `Project` will be generated accordingly.
         // The missing columns will be filled with default value (`null` if not explicitly defined).
         // Otherwise, e.g. `CREATE SINK s INTO t`, the columns will be matched by their order in `select` query and the target table.
-        #[allow(clippy::collapsible_else_if)]
         if user_specified_columns {
             if let Some(idx) = sink_visible_col_idxes_by_name.get(column.name()) {
                 exprs.push(sink_col_expr(*idx)?);
@@ -829,7 +881,8 @@ fn bind_sink_format_desc(
         E::Avro => SinkEncode::Avro,
         E::Template => SinkEncode::Template,
         E::Parquet => SinkEncode::Parquet,
-        e @ (E::Native | E::Csv | E::Bytes | E::None | E::Text) => {
+        E::Bytes => SinkEncode::Bytes,
+        e @ (E::Native | E::Csv | E::None | E::Text) => {
             return Err(ErrorCode::BindError(format!("sink encode unsupported: {e}")).into());
         }
     };
@@ -881,7 +934,7 @@ static CONNECTORS_COMPATIBLE_FORMATS: LazyLock<HashMap<String, HashMap<Format, V
         use risingwave_connector::sink::file_sink::fs::FsSink;
         use risingwave_connector::sink::file_sink::gcs::GcsSink;
         use risingwave_connector::sink::file_sink::opendal_sink::FileSink;
-        use risingwave_connector::sink::file_sink::s3::{S3Sink, SnowflakeSink};
+        use risingwave_connector::sink::file_sink::s3::S3Sink;
         use risingwave_connector::sink::file_sink::webhdfs::WebhdfsSink;
         use risingwave_connector::sink::google_pubsub::GooglePubSubSink;
         use risingwave_connector::sink::kafka::KafkaSink;
@@ -895,7 +948,7 @@ static CONNECTORS_COMPATIBLE_FORMATS: LazyLock<HashMap<String, HashMap<Format, V
                     Format::Plain => vec![Encode::Json],
                 ),
                 KafkaSink::SINK_NAME => hashmap!(
-                    Format::Plain => vec![Encode::Json, Encode::Avro, Encode::Protobuf],
+                    Format::Plain => vec![Encode::Json, Encode::Avro, Encode::Protobuf, Encode::Bytes],
                     Format::Upsert => vec![Encode::Json, Encode::Avro, Encode::Protobuf],
                     Format::Debezium => vec![Encode::Json],
                 ),
@@ -978,6 +1031,7 @@ pub fn validate_compatibility(connector: &str, format_desc: &FormatEncodeOptions
 #[cfg(test)]
 pub mod tests {
     use risingwave_common::catalog::{DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME};
+    use risingwave_common::config::FrontendConfig;
 
     use crate::catalog::root_catalog::SchemaPath;
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
@@ -1024,5 +1078,42 @@ pub mod tests {
             .get_created_sink_by_name(DEFAULT_DATABASE_NAME, SchemaPath::Name(schema_name), "snk1")
             .unwrap();
         assert_eq!(sink.name, "snk1");
+    }
+
+    #[tokio::test]
+    async fn test_create_fs_sink_requires_frontend_config() {
+        let frontend = LocalFrontend::with_frontend_config(
+            Default::default(),
+            FrontendConfig {
+                unsafe_enable_local_fs_connector: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        frontend.run_sql("CREATE TABLE t(v int);").await.unwrap();
+        frontend
+            .run_sql("CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;")
+            .await
+            .unwrap();
+
+        let err = frontend
+            .run_sql(
+                r#"CREATE SINK local_sink FROM mv
+                    WITH (
+                        connector = 'fs',
+                        fs.path = '/tmp/rw-local-sink',
+                        type = 'append-only',
+                        force_append_only = 'true'
+                    ) FORMAT PLAIN ENCODE JSON (force_append_only = 'true');"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("frontend.unsafe_enable_local_fs_connector = true"),
+            "{err:?}"
+        );
     }
 }

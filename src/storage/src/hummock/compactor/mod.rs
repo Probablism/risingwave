@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,8 +15,7 @@
 mod compaction_executor;
 mod compaction_filter;
 pub mod compaction_utils;
-use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+mod iceberg_compaction;
 use risingwave_hummock_sdk::compact_task::{CompactTask, ValidationTask};
 use risingwave_pb::compactor::{DispatchCompactionTaskRequest, dispatch_compaction_task_request};
 use risingwave_pb::hummock::PbCompactTask;
@@ -40,7 +39,8 @@ mod iterator;
 mod shared_buffer_compact;
 pub(super) mod task_progress;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,13 +49,19 @@ use std::time::{Duration, SystemTime};
 use await_tree::{InstrumentAwait, SpanExt};
 pub use compaction_executor::CompactionExecutor;
 pub use compaction_filter::{
-    CompactionFilter, DummyCompactionFilter, MultiCompactionFilter, StateCleanUpCompactionFilter,
-    TtlCompactionFilter,
+    CompactionFilter, DummyCompactionFilter, MultiCompactionFilter, TtlCompactionFilter,
 };
 pub use context::{
     CompactionAwaitTreeRegRef, CompactorContext, await_tree_key, new_compaction_await_tree_reg_ref,
 };
 use futures::{StreamExt, pin_mut};
+// Import iceberg compactor runner types from the local `iceberg_compaction` module.
+use iceberg_compaction::iceberg_compactor_runner::IcebergCompactorRunnerConfigBuilder;
+use iceberg_compaction::{
+    IcebergPlanCompletion, IcebergTaskQueue, IcebergTaskReport, IcebergTaskTracker, PushResult,
+    ReportSendResult, build_iceberg_task_report, create_task_execution,
+    flush_pending_iceberg_task_reports, send_or_buffer_iceberg_task_report,
+};
 pub use iterator::{ConcatSstableIterator, SstableStreamIterator};
 use more_asserts::assert_ge;
 use risingwave_hummock_sdk::table_stats::{TableStatsMap, to_prost_table_stats_map};
@@ -68,11 +74,11 @@ use risingwave_pb::hummock::subscribe_compaction_event_request::{
 };
 use risingwave_pb::hummock::subscribe_compaction_event_response::Event as ResponseEvent;
 use risingwave_pb::hummock::{
-    CompactTaskProgress, ReportCompactionTaskRequest, SubscribeCompactionEventRequest,
-    SubscribeCompactionEventResponse,
+    CompactTaskProgress, PbSstableFilterLayout, PbSstableFilterType, ReportCompactionTaskRequest,
+    SubscribeCompactionEventRequest, SubscribeCompactionEventResponse,
 };
 use risingwave_rpc_client::HummockMetaClient;
-pub use shared_buffer_compact::{compact, merge_imms_in_memory};
+pub use shared_buffer_compact::compact;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -84,22 +90,72 @@ pub use self::compaction_utils::{
 pub use self::task_progress::TaskProgress;
 use super::multi_builder::CapacitySplitTableBuilder;
 use super::{
-    GetObjectId, HummockResult, ObjectIdManager, SstableBuilderOptions, Xor16FilterBuilder,
+    GetObjectId, HummockError, HummockErrorInner, HummockResult, ObjectIdManager,
+    SstableBuilderOptions, Xor8FilterBuilder, Xor16FilterBuilder,
 };
 use crate::compaction_catalog_manager::{
     CompactionCatalogAgentRef, CompactionCatalogManager, CompactionCatalogManagerRef,
 };
 use crate::hummock::compactor::compaction_utils::calculate_task_parallelism;
 use crate::hummock::compactor::compactor_runner::{compact_and_build_sst, compact_done};
-use crate::hummock::iceberg_compactor_runner::{
-    IcebergCompactorRunner, IcebergCompactorRunnerConfigBuilder, RunnerContext,
-};
+use crate::hummock::compactor::iceberg_compaction::TaskKey;
 use crate::hummock::iterator::{Forward, HummockIterator};
 use crate::hummock::{
-    BlockedXor16FilterBuilder, FilterBuilder, SharedComapctorObjectIdManager, SstableWriterFactory,
-    UnifiedSstableWriterFactory, validate_ssts,
+    BlockedXor8FilterBuilder, BlockedXor16FilterBuilder, FilterBuilder, NoneFilterBuilder,
+    SharedComapctorObjectIdManager, SstableWriterFactory, UnifiedSstableWriterFactory,
+    validate_ssts,
 };
 use crate::monitor::CompactorMetrics;
+
+/// Heartbeat logging interval for compaction tasks
+const COMPACTION_HEARTBEAT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Represents the compaction task state for logging purposes
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactionLogState {
+    running_parallelism: u32,
+    pull_task_ack: bool,
+    pending_pull_task_count: u32,
+}
+
+/// Represents the iceberg compaction task state for logging purposes
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IcebergCompactionLogState {
+    running_parallelism: u32,
+    waiting_parallelism: u32,
+    available_parallelism: u32,
+    pull_task_ack: bool,
+    pending_pull_task_count: u32,
+}
+
+/// Controls periodic logging with state change detection
+struct LogThrottler<T: PartialEq> {
+    last_logged_state: Option<T>,
+    last_heartbeat: Instant,
+    heartbeat_interval: Duration,
+}
+
+impl<T: PartialEq> LogThrottler<T> {
+    fn new(heartbeat_interval: Duration) -> Self {
+        Self {
+            last_logged_state: None,
+            last_heartbeat: Instant::now(),
+            heartbeat_interval,
+        }
+    }
+
+    /// Returns true if logging should occur (state changed or heartbeat interval elapsed)
+    fn should_log(&self, current_state: &T) -> bool {
+        self.last_logged_state.as_ref() != Some(current_state)
+            || self.last_heartbeat.elapsed() >= self.heartbeat_interval
+    }
+
+    /// Updates the state and heartbeat timestamp after logging
+    fn update(&mut self, current_state: T) {
+        self.last_logged_state = Some(current_state);
+        self.last_heartbeat = Instant::now();
+    }
+}
 
 /// Implementation of Hummock compaction.
 pub struct Compactor {
@@ -158,28 +214,76 @@ impl Compactor {
 
         let (split_table_outputs, table_stats_map) = {
             let factory = UnifiedSstableWriterFactory::new(self.context.sstable_store.clone());
-            if self.task_config.use_block_based_filter {
-                self.compact_key_range_impl::<_, BlockedXor16FilterBuilder>(
-                    factory,
-                    iter,
-                    compaction_filter,
-                    compaction_catalog_agent_ref,
-                    task_progress.clone(),
-                    self.object_id_getter.clone(),
-                )
-                .instrument_await("compact".verbose())
-                .await?
-            } else {
-                self.compact_key_range_impl::<_, Xor16FilterBuilder>(
-                    factory,
-                    iter,
-                    compaction_filter,
-                    compaction_catalog_agent_ref,
-                    task_progress.clone(),
-                    self.object_id_getter.clone(),
-                )
-                .instrument_await("compact".verbose())
-                .await?
+            match (
+                self.task_config.sstable_filter_type,
+                self.task_config.sstable_filter_layout,
+            ) {
+                (PbSstableFilterType::SstableFilterNone, _) => {
+                    self.compact_key_range_impl::<_, NoneFilterBuilder>(
+                        factory,
+                        iter,
+                        compaction_filter,
+                        compaction_catalog_agent_ref,
+                        task_progress.clone(),
+                        self.object_id_getter.clone(),
+                    )
+                    .instrument_await("compact".verbose())
+                    .await?
+                }
+                (PbSstableFilterType::SstableFilterXor8, PbSstableFilterLayout::Blocked) => {
+                    self.compact_key_range_impl::<_, BlockedXor8FilterBuilder>(
+                        factory,
+                        iter,
+                        compaction_filter,
+                        compaction_catalog_agent_ref,
+                        task_progress.clone(),
+                        self.object_id_getter.clone(),
+                    )
+                    .instrument_await("compact".verbose())
+                    .await?
+                }
+                (PbSstableFilterType::SstableFilterXor8, PbSstableFilterLayout::Plain) => {
+                    self.compact_key_range_impl::<_, Xor8FilterBuilder>(
+                        factory,
+                        iter,
+                        compaction_filter,
+                        compaction_catalog_agent_ref,
+                        task_progress.clone(),
+                        self.object_id_getter.clone(),
+                    )
+                    .instrument_await("compact".verbose())
+                    .await?
+                }
+                (PbSstableFilterType::SstableFilterXor16, PbSstableFilterLayout::Blocked) => {
+                    self.compact_key_range_impl::<_, BlockedXor16FilterBuilder>(
+                        factory,
+                        iter,
+                        compaction_filter,
+                        compaction_catalog_agent_ref,
+                        task_progress.clone(),
+                        self.object_id_getter.clone(),
+                    )
+                    .instrument_await("compact".verbose())
+                    .await?
+                }
+                (PbSstableFilterType::SstableFilterXor16, PbSstableFilterLayout::Plain) => {
+                    self.compact_key_range_impl::<_, Xor16FilterBuilder>(
+                        factory,
+                        iter,
+                        compaction_filter,
+                        compaction_catalog_agent_ref,
+                        task_progress.clone(),
+                        self.object_id_getter.clone(),
+                    )
+                    .instrument_await("compact".verbose())
+                    .await?
+                }
+                (filter_type, layout) => {
+                    return Err(HummockError::compaction_executor(format!(
+                        "unresolved SST filter layout in task config: {:?}, {:?}",
+                        filter_type, layout
+                    )));
+                }
             }
         };
 
@@ -293,13 +397,16 @@ pub fn start_iceberg_compactor(
 ) -> (JoinHandle<()>, Sender<()>) {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let stream_retry_interval = Duration::from_secs(30);
-    let periodic_event_update_interval = Duration::from_millis(1000);
+    let periodic_event_update_interval = Duration::from_millis(
+        compactor_context
+            .storage_opts
+            .iceberg_compaction_pull_interval_ms,
+    );
     let worker_num = compactor_context.compaction_executor.worker_num();
 
     let max_task_parallelism: u32 = (worker_num as f32
         * compactor_context.storage_opts.compactor_max_task_multiplier)
         .ceil() as u32;
-    let running_task_parallelism = Arc::new(AtomicU32::new(0));
 
     const MAX_PULL_TASK_COUNT: u32 = 4;
     let max_pull_task_count = std::cmp::min(max_task_parallelism, MAX_PULL_TASK_COUNT);
@@ -310,11 +417,32 @@ pub fn start_iceberg_compactor(
     );
 
     let join_handle = tokio::spawn(async move {
-        // TODO: It's a workaround to use HashSet for filtering out duplicate tasks.
-        let iceberg_compaction_running_task_tracker =
-            Arc::new(Mutex::new((HashMap::new(), HashSet::new())));
+        // Initialize task queue with event-driven scheduling
+        let pending_parallelism_budget = (max_task_parallelism as f32
+            * compactor_context
+                .storage_opts
+                .iceberg_compaction_pending_parallelism_budget_multiplier)
+            .ceil() as u32;
+        let mut task_queue =
+            IcebergTaskQueue::new(max_task_parallelism, pending_parallelism_budget);
+
+        // Shutdown tracking for running tasks (task_key -> shutdown_sender)
+        let shutdown_map = Arc::new(Mutex::new(HashMap::<TaskKey, Sender<()>>::new()));
+
+        // Channel for task completion notifications
+        let (task_completion_tx, mut task_completion_rx) =
+            tokio::sync::mpsc::unbounded_channel::<IcebergPlanCompletion>();
+        let mut task_trackers = HashMap::<u64, IcebergTaskTracker>::new();
+        // Buffers task reports that failed to send on the current stream.
+        // The queue is flushed in FIFO order after the stream reconnects.
+        let mut pending_task_reports = VecDeque::<IcebergTaskReport>::new();
+
         let mut min_interval = tokio::time::interval(stream_retry_interval);
         let mut periodic_event_interval = tokio::time::interval(periodic_event_update_interval);
+
+        // Track last logged state to avoid duplicate logs
+        let mut log_throttler =
+            LogThrottler::<IcebergCompactionLogState>::new(COMPACTION_HEARTBEAT_LOG_INTERVAL);
 
         // This outer loop is to recreate stream.
         'start_stream: loop {
@@ -349,9 +477,16 @@ pub fn start_iceberg_compactor(
                 }
             };
 
+            if matches!(
+                flush_pending_iceberg_task_reports(&request_sender, &mut pending_task_reports),
+                ReportSendResult::RestartStream
+            ) {
+                continue 'start_stream;
+            }
+
             pin_mut!(response_event_stream);
 
-            let executor = compactor_context.compaction_executor.clone();
+            let _executor = compactor_context.compaction_executor.clone();
 
             // This inner loop is to consume stream or report task progress.
             let mut event_loop_iteration_now = Instant::now();
@@ -365,43 +500,70 @@ pub fn start_iceberg_compactor(
                     event_loop_iteration_now = Instant::now();
                 }
 
-                let running_task_parallelism = running_task_parallelism.clone();
                 let request_sender = request_sender.clone();
                 let event: Option<Result<SubscribeIcebergCompactionEventResponse, _>> = tokio::select! {
-                    _ = periodic_event_interval.tick() => {
-                        let mut pending_pull_task_count = 0;
-                        if pull_task_ack {
-                            // TODO: Compute parallelism on meta side
-                            pending_pull_task_count = (max_task_parallelism - running_task_parallelism.load(Ordering::SeqCst)).min(max_pull_task_count);
+                    // Handle task completion notifications
+                    Some(plan_completion) = task_completion_rx.recv() => {
+                        let task_key = plan_completion.task_key;
+                        let error_message = plan_completion.error_message;
+                        tracing::debug!(
+                            task_id = task_key.0,
+                            plan_index = task_key.1,
+                            success = error_message.is_none(),
+                            "Plan completed, updating queue state"
+                        );
+                        task_queue.finish_running(task_key);
 
-                            if pending_pull_task_count > 0 {
-                                if let Err(e) = request_sender.send(SubscribeIcebergCompactionEventRequest {
-                                    event: Some(subscribe_iceberg_compaction_event_request::Event::PullTask(
-                                        subscribe_iceberg_compaction_event_request::PullTask {
-                                            pull_task_count: pending_pull_task_count,
-                                        }
-                                    )),
-                                    create_at: SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .expect("Clock may have gone backwards")
-                                        .as_millis() as u64,
-                                }) {
-                                    tracing::warn!(error = %e.as_report(), "Failed to pull task");
-
-                                    // re subscribe stream
-                                    continue 'start_stream;
-                                } else {
-                                    pull_task_ack = false;
-                                }
-                            }
+                        let completed_task_id = task_key.0;
+                        let Entry::Occupied(mut tracker_entry) =
+                            task_trackers.entry(completed_task_id)
+                        else {
+                            continue 'consume_stream;
+                        };
+                        tracker_entry.get_mut().record_completion(error_message);
+                        if !tracker_entry.get().is_finished() {
+                            continue 'consume_stream;
                         }
 
-                        tracing::info!(
-                            running_parallelism_count = %running_task_parallelism.load(Ordering::SeqCst),
-                            pull_task_ack = %pull_task_ack,
-                            pending_pull_task_count = %pending_pull_task_count
+                        let report = tracker_entry.remove().into_report(completed_task_id);
+                        if matches!(
+                            send_or_buffer_iceberg_task_report(
+                                &request_sender,
+                                &mut pending_task_reports,
+                                report,
+                            ),
+                            ReportSendResult::RestartStream
+                        ) {
+                            continue 'start_stream;
+                        }
+                        continue 'consume_stream;
+                    }
+
+                    // Event-driven task scheduling - wait for tasks to become schedulable
+                    _ = task_queue.wait_schedulable() => {
+                        schedule_queued_tasks(
+                            &mut task_queue,
+                            &compactor_context,
+                            &shutdown_map,
+                            &task_completion_tx,
+                        );
+                        continue 'consume_stream;
+                    }
+
+                    _ = periodic_event_interval.tick() => {
+                        // Only handle meta task pulling in periodic tick
+                        let should_restart_stream = handle_meta_task_pulling(
+                            &mut pull_task_ack,
+                            &task_queue,
+                            max_task_parallelism,
+                            max_pull_task_count,
+                            &request_sender,
+                            &mut log_throttler,
                         );
 
+                        if should_restart_stream {
+                            continue 'start_stream;
+                        }
                         continue;
                     }
                     event = response_event_stream.next() => {
@@ -424,116 +586,208 @@ pub fn start_iceberg_compactor(
                             None => continue 'consume_stream,
                         };
 
-                        let iceberg_running_task_tracker =
-                            iceberg_compaction_running_task_tracker.clone();
                         match event {
                             risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event::CompactTask(iceberg_compaction_task) => {
                                 let task_id = iceberg_compaction_task.task_id;
-                                 let write_parquet_properties = WriterProperties::builder()
-                                        .set_created_by(concat!(
-                                            "risingwave version ",
-                                            env!("CARGO_PKG_VERSION")
-                                        )
-                                        .to_owned())
-                                        .set_max_row_group_size(
-                                            compactor_context.storage_opts.iceberg_compaction_write_parquet_max_row_group_rows
-                                        )
-                                        .set_compression(Compression::SNAPPY) // TODO: make it configurable
-                                        .build();
-
+                                let sink_id = iceberg_compaction_task.sink_id;
+                                // Note: write_parquet_properties is now built from sink config (IcebergConfig) in create_task_execution
                                 let compactor_runner_config = match IcebergCompactorRunnerConfigBuilder::default()
                                     .max_parallelism((worker_num as f32 * compactor_context.storage_opts.iceberg_compaction_task_parallelism_ratio) as u32)
                                     .min_size_per_partition(compactor_context.storage_opts.iceberg_compaction_min_size_per_partition_mb as u64 * 1024 * 1024)
                                     .max_file_count_per_partition(compactor_context.storage_opts.iceberg_compaction_max_file_count_per_partition)
-                                    .target_file_size_bytes(compactor_context.storage_opts.iceberg_compaction_target_file_size_mb as u64 * 1024 * 1024)
                                     .enable_validate_compaction(compactor_context.storage_opts.iceberg_compaction_enable_validate)
                                     .max_record_batch_rows(compactor_context.storage_opts.iceberg_compaction_max_record_batch_rows)
-                                    .write_parquet_properties(write_parquet_properties)
-                                    .small_file_threshold(compactor_context.storage_opts.iceberg_compaction_small_file_threshold_mb as u64 * 1024 * 1024)
-                                    .max_task_total_size(
-                                        compactor_context.storage_opts.iceberg_compaction_max_task_total_size_mb as u64 * 1024 * 1024,
-                                    )
                                     .enable_heuristic_output_parallelism(compactor_context.storage_opts.iceberg_compaction_enable_heuristic_output_parallelism)
                                     .max_concurrent_closes(compactor_context.storage_opts.iceberg_compaction_max_concurrent_closes)
-                                    .enable_dynamic_size_estimation(compactor_context.storage_opts.iceberg_compaction_enable_dynamic_size_estimation)
-                                    .size_estimation_smoothing_factor(compactor_context.storage_opts.iceberg_compaction_size_estimation_smoothing_factor)
+                                    .enable_prefetch(compactor_context.storage_opts.iceberg_compaction_enable_prefetch)
+                                    .target_binpack_group_size_mb(
+                                        compactor_context.storage_opts.iceberg_compaction_target_binpack_group_size_mb
+                                    )
+                                    .min_group_size_mb(
+                                        compactor_context.storage_opts.iceberg_compaction_min_group_size_mb
+                                    )
+                                    .min_group_file_count(
+                                        compactor_context.storage_opts.iceberg_compaction_min_group_file_count
+                                    )
                                     .build() {
                                     Ok(config) => config,
                                     Err(e) => {
                                         tracing::warn!(error = %e.as_report(), "Failed to build iceberg compactor runner config {}", task_id);
+                                        let report = build_iceberg_task_report(
+                                            task_id,
+                                            sink_id,
+                                            Some(format!(
+                                                "Failed to build iceberg compactor runner config: {}",
+                                                e.as_report()
+                                            )),
+                                        );
+                                        if matches!(
+                                            send_or_buffer_iceberg_task_report(
+                                                &request_sender,
+                                                &mut pending_task_reports,
+                                                report,
+                                            ),
+                                            ReportSendResult::RestartStream
+                                        ) {
+                                            continue 'start_stream;
+                                        }
                                         continue 'consume_stream;
                                     }
                                 };
 
-
-                                let iceberg_runner = match IcebergCompactorRunner::new(
+                                // Create task execution context and plan runners from the task
+                                let task_execution = match create_task_execution(
                                     iceberg_compaction_task,
                                     compactor_runner_config,
                                     compactor_context.compactor_metrics.clone(),
                                 ).await {
-                                    Ok(runner) => runner,
+                                    Ok(task_execution) => task_execution,
                                     Err(e) => {
-                                        tracing::warn!(error = %e.as_report(), "Failed to create iceberg compactor runner {}", task_id);
+                                        tracing::warn!(error = %e.as_report(), task_id, "Failed to create plan runners");
+                                        let report = build_iceberg_task_report(
+                                            task_id,
+                                            sink_id,
+                                            Some(format!(
+                                                "Failed to create iceberg compaction task execution: {}",
+                                                e.as_report()
+                                            )),
+                                        );
+                                        if matches!(
+                                            send_or_buffer_iceberg_task_report(
+                                                &request_sender,
+                                                &mut pending_task_reports,
+                                                report,
+                                            ),
+                                            ReportSendResult::RestartStream
+                                        ) {
+                                            continue 'start_stream;
+                                        }
                                         continue 'consume_stream;
                                     }
                                 };
 
-                                let task_unique_ident = format!(
-                                    "{}-{:?}",
-                                    iceberg_runner.iceberg_config.catalog_name(),
-                                    iceberg_runner.table_ident
-                                );
+                                let sink_id = task_execution.sink_id;
+                                let plan_runners = task_execution.plan_runners;
 
-                                {
-                                    let running_task_tracker_guard = iceberg_compaction_running_task_tracker
-                                        .lock()
-                                        .unwrap();
+                                if plan_runners.is_empty() {
+                                    tracing::info!(task_id, sink_id, "No plans to execute");
+                                    let report = build_iceberg_task_report(task_id, sink_id, None);
+                                    if matches!(
+                                        send_or_buffer_iceberg_task_report(
+                                            &request_sender,
+                                            &mut pending_task_reports,
+                                            report,
+                                        ),
+                                        ReportSendResult::RestartStream
+                                    ) {
+                                        continue 'start_stream;
+                                    }
+                                    continue 'consume_stream;
+                                }
 
-                                    if running_task_tracker_guard.1.contains(&task_unique_ident) {
-                                        tracing::warn!(
-                                            task_id = %task_id,
-                                            task_unique_ident = %task_unique_ident,
-                                            "Iceberg compaction task already running, skip",
-                                        );
-                                        continue 'consume_stream;
+                                // Enqueue each plan runner independently
+                                let total_plans = plan_runners.len();
+                                let mut enqueued_count = 0;
+
+                                for runner in plan_runners {
+                                    let meta = runner.to_meta();
+                                    let plan_index = meta.plan_index;
+                                    let required_parallelism = runner.required_parallelism();
+                                    let push_result = task_queue.push(meta, Some(runner));
+
+                                    match push_result {
+                                        PushResult::Added => {
+                                            enqueued_count += 1;
+                                            tracing::debug!(
+                                                task_id = task_id,
+                                                plan_index = plan_index,
+                                                required_parallelism = required_parallelism,
+                                                "Iceberg plan runner added to queue"
+                                            );
+                                        },
+                                        PushResult::RejectedCapacity => {
+                                            tracing::warn!(
+                                                task_id = task_id,
+                                                required_parallelism = required_parallelism,
+                                                pending_budget = pending_parallelism_budget,
+                                                enqueued_count = enqueued_count,
+                                                total_plans = total_plans,
+                                                "Iceberg plan runner rejected - queue capacity exceeded"
+                                            );
+                                            // Stop enqueuing remaining plans
+                                            break;
+                                        },
+                                        PushResult::RejectedTooLarge => {
+                                            tracing::error!(
+                                                task_id = task_id,
+                                                required_parallelism = required_parallelism,
+                                                max_parallelism = max_task_parallelism,
+                                                "Iceberg plan runner rejected - parallelism exceeds max"
+                                            );
+                                        },
+                                        PushResult::RejectedInvalidParallelism => {
+                                            tracing::error!(
+                                                task_id = task_id,
+                                                required_parallelism = required_parallelism,
+                                                "Iceberg plan runner rejected - invalid parallelism"
+                                            );
+                                        },
+                                        PushResult::RejectedDuplicate => {
+                                            tracing::error!(
+                                                task_id = task_id,
+                                                plan_index = plan_index,
+                                                "Iceberg plan runner rejected - duplicate (task_id, plan_index)"
+                                            );
+                                        }
                                     }
                                 }
 
-                                executor.spawn(async move {
-                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                    {
-                                        let mut running_task_tracker_guard =
-                                            iceberg_running_task_tracker.lock().unwrap();
-                                        running_task_tracker_guard.0.insert(task_id, tx);
-                                        running_task_tracker_guard.1.insert(task_unique_ident.clone());
-                                    }
-
-                                    let _release_guard = scopeguard::guard(
-                                        iceberg_running_task_tracker.clone(),
-                                        move |tracker| {
-                                            let mut running_task_tracker_guard = tracker.lock().unwrap();
-                                            running_task_tracker_guard.0.remove(&task_id);
-                                            running_task_tracker_guard.1.remove(&task_unique_ident);
-                                        },
+                                if enqueued_count == 0 {
+                                    let report = build_iceberg_task_report(
+                                        task_id,
+                                        sink_id,
+                                        Some("Failed to enqueue all iceberg compaction plans".to_owned()),
                                     );
-
-                                    if let Err(e) = iceberg_runner.compact(
-                                        RunnerContext::new(
-                                            max_task_parallelism,
-                                            running_task_parallelism.clone(),
+                                    if matches!(
+                                        send_or_buffer_iceberg_task_report(
+                                            &request_sender,
+                                            &mut pending_task_reports,
+                                            report,
                                         ),
-                                        rx,
-                                    )
-                                    .await {
-                                        tracing::warn!(error = %e.as_report(), "Failed to compact iceberg runner {}", task_id);
+                                        ReportSendResult::RestartStream
+                                    ) {
+                                        continue 'start_stream;
                                     }
-                                });
+                                } else {
+                                    task_trackers.insert(
+                                        task_id,
+                                        IcebergTaskTracker::new(sink_id, enqueued_count),
+                                    );
+                                }
+
+                                tracing::info!(
+                                    task_id = task_id,
+                                    sink_id = sink_id,
+                                    total_plans = total_plans,
+                                    enqueued_count = enqueued_count,
+                                    "Enqueued {} of {} Iceberg plan runners",
+                                    enqueued_count,
+                                    total_plans
+                                );
                             },
                             risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event::PullTaskAck(_) => {
                                 // set flag
                                 pull_task_ack = true;
                             },
-                    }
+                            risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event::CancelCompactTask(cancel_compact_task) => {
+                                cancel_iceberg_task(
+                                    cancel_compact_task.task_id,
+                                    &mut task_queue,
+                                    &shutdown_map,
+                                    &mut task_trackers,
+                                );
+                            },
+                        }
                     }
                     Some(Err(e)) => {
                         tracing::warn!("Failed to consume stream. {}", e.message());
@@ -583,6 +837,10 @@ pub fn start_compactor(
         let shutdown_map = CompactionShutdownMap::default();
         let mut min_interval = tokio::time::interval(stream_retry_interval);
         let mut periodic_event_interval = tokio::time::interval(periodic_event_update_interval);
+
+        // Track last logged state to avoid duplicate logs
+        let mut log_throttler =
+            LogThrottler::<CompactionLogState>::new(COMPACTION_HEARTBEAT_LOG_INTERVAL);
 
         // This outer loop is to recreate stream.
         'start_stream: loop {
@@ -682,11 +940,22 @@ pub fn start_compactor(
                             }
                         }
 
-                        tracing::info!(
-                            running_parallelism_count = %running_task_parallelism.load(Ordering::SeqCst),
-                            pull_task_ack = %pull_task_ack,
-                            pending_pull_task_count = %pending_pull_task_count
-                        );
+                        let running_count = running_task_parallelism.load(Ordering::SeqCst);
+                        let current_state = CompactionLogState {
+                            running_parallelism: running_count,
+                            pull_task_ack,
+                            pending_pull_task_count,
+                        };
+
+                        // Log only when state changes or periodically as heartbeat
+                        if log_throttler.should_log(&current_state) {
+                            tracing::info!(
+                                running_parallelism_count = %current_state.running_parallelism,
+                                pull_task_ack = %current_state.pull_task_ack,
+                                pending_pull_task_count = %current_state.pending_pull_task_count
+                            );
+                            log_throttler.update(current_state);
+                        }
 
                         continue;
                     }
@@ -716,10 +985,7 @@ pub fn start_compactor(
                                 .map(|sst| sst.into())
                                 .collect(),
                             table_stats_change: to_prost_table_stats_map(table_stats),
-                            object_timestamps: object_timestamps
-                                .into_iter()
-                                .map(|(object_id, timestamp)| (object_id.inner(), timestamp))
-                                .collect(),
+                            object_timestamps,
                         })),
                         create_at: SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -796,7 +1062,10 @@ pub fn start_compactor(
                                     let task_id = compact_task.task_id;
                                     shutdown.lock().unwrap().insert(task_id, tx);
 
-                                    let ((compact_task, table_stats, object_timestamps), _memory_tracker)= compactor_runner::compact(
+                                    let (
+                                        (compact_task, table_stats, object_timestamps),
+                                        _memory_tracker,
+                                    ) = compactor_runner::compact(
                                         context.clone(),
                                         compact_task,
                                         rx,
@@ -806,7 +1075,8 @@ pub fn start_compactor(
                                     .await;
 
                                     shutdown.lock().unwrap().remove(&task_id);
-                                    running_task_parallelism.fetch_sub(parallelism as u32, Ordering::SeqCst);
+                                    running_task_parallelism
+                                        .fetch_sub(parallelism as u32, Ordering::SeqCst);
 
                                     send_report_task_event(
                                         &compact_task,
@@ -816,12 +1086,16 @@ pub fn start_compactor(
                                     );
 
                                     let enable_check_compaction_result =
-                                    context.storage_opts.check_compaction_result;
-                                    let need_check_task = !compact_task.sorted_output_ssts.is_empty() && compact_task.task_status == TaskStatus::Success;
+                                        context.storage_opts.check_compaction_result;
+                                    let need_check_task =
+                                        !compact_task.sorted_output_ssts.is_empty()
+                                            && compact_task.task_status == TaskStatus::Success;
 
                                     if enable_check_compaction_result && need_check_task {
-                                        let compact_table_ids = compact_task.build_compact_table_ids();
-                                        match compaction_catalog_manager_ref.acquire(compact_table_ids).await {
+                                        let read_table_ids = compact_task
+                                            .get_table_ids_from_input_ssts()
+                                            .collect::<Vec<_>>();
+                                        match compaction_catalog_manager_ref.acquire(read_table_ids).await {
                                             Ok(compaction_catalog_agent_ref) =>  {
                                                 match check_compaction_result(&compact_task, context.clone(), compaction_catalog_agent_ref).await
                                                 {
@@ -841,12 +1115,15 @@ pub fn start_compactor(
                                     }
                                 });
                             }
+                            #[expect(deprecated)]
                             ResponseEvent::VacuumTask(_) => {
                                 unreachable!("unexpected vacuum task");
                             }
+                            #[expect(deprecated)]
                             ResponseEvent::FullScanTask(_) => {
                                 unreachable!("unexpected scan task");
                             }
+                            #[expect(deprecated)]
                             ResponseEvent::ValidationTask(validation_task) => {
                                 let validation_task = ValidationTask::from(validation_task);
                                 executor.spawn(async move {
@@ -972,13 +1249,16 @@ pub fn start_shared_compactor(
                                     let task_id = compact_task.task_id;
                                     shutdown.lock().unwrap().insert(task_id, tx);
 
-                                    let compaction_catalog_agent_ref = CompactionCatalogManager::build_compaction_catalog_agent(table_id_to_catalog);
-                                    let ((compact_task, table_stats, object_timestamps), _memory_tracker)= compactor_runner::compact_with_agent(
+                                    let compaction_catalog_manager_ref =
+                                        Arc::new(CompactionCatalogManager::new_preloaded(
+                                            table_id_to_catalog,
+                                        ));
+                                    let ((compact_task, table_stats, object_timestamps), _memory_tracker)= compactor_runner::compact(
                                         context.clone(),
                                         compact_task,
                                         rx,
                                         shared_compactor_object_id_manager,
-                                        compaction_catalog_agent_ref.clone(),
+                                        compaction_catalog_manager_ref.clone(),
                                     )
                                     .await;
                                     shutdown.lock().unwrap().remove(&task_id);
@@ -986,10 +1266,7 @@ pub fn start_shared_compactor(
                                         event: Some(ReportCompactionTaskEvent::ReportTask(ReportSharedTask {
                                             compact_task: Some(PbCompactTask::from(&compact_task)),
                                             table_stats_change: to_prost_table_stats_map(table_stats),
-                                            object_timestamps: object_timestamps
-                                            .into_iter()
-                                            .map(|(object_id, timestamp)| (object_id.inner(), timestamp))
-                                            .collect(),
+                                            object_timestamps,
                                     })),
                                     };
 
@@ -999,16 +1276,31 @@ pub fn start_shared_compactor(
                                     {
                                         Ok(_) => {
                                             // TODO: remove this method after we have running risingwave cluster with fast compact algorithm stably for a long time.
-                                            let enable_check_compaction_result = context.storage_opts.check_compaction_result;
-                                            let need_check_task = !compact_task.sorted_output_ssts.is_empty() && compact_task.task_status == TaskStatus::Success;
+                                            let enable_check_compaction_result =
+                                                context.storage_opts.check_compaction_result;
+                                            let need_check_task =
+                                                !compact_task.sorted_output_ssts.is_empty()
+                                                    && compact_task.task_status
+                                                        == TaskStatus::Success;
                                             if enable_check_compaction_result && need_check_task {
-                                                match check_compaction_result(&compact_task, context.clone(),compaction_catalog_agent_ref).await {
+                                                let read_table_ids = compact_task
+                                                    .get_table_ids_from_input_ssts()
+                                                    .collect::<Vec<_>>();
+                                                match compaction_catalog_manager_ref.acquire(read_table_ids).await {
+                                                    Ok(compaction_catalog_agent_ref) => {
+                                                        match check_compaction_result(&compact_task, context.clone(), compaction_catalog_agent_ref).await
+                                                        {
+                                                            Err(e) => {
+                                                                tracing::warn!(error = %e.as_report(), "Failed to check compaction task {}", task_id);
+                                                            }
+                                                            Ok(true) => (),
+                                                            Ok(false) => {
+                                                                panic!("Failed to pass consistency check for result of compaction task:\n{:?}", compact_task_to_string(&compact_task));
+                                                            }
+                                                        }
+                                                    }
                                                     Err(e) => {
-                                                        tracing::warn!(error = %e.as_report(), "Failed to check compaction task {}", task_id);
-                                                    },
-                                                    Ok(true) => (),
-                                                    Ok(false) => {
-                                                        panic!("Failed to pass consistency check for result of compaction task:\n{:?}", compact_task_to_string(&compact_task));
+                                                        tracing::warn!(error = %e.as_report(), "failed to acquire compaction catalog agent");
                                                     }
                                                 }
                                             }
@@ -1066,4 +1358,365 @@ fn get_task_progress(
         progress_list.push(progress.snapshot(task_id));
     }
     progress_list
+}
+
+/// Schedule queued tasks if we have capacity
+fn schedule_queued_tasks(
+    task_queue: &mut IcebergTaskQueue,
+    compactor_context: &CompactorContext,
+    shutdown_map: &Arc<Mutex<HashMap<TaskKey, Sender<()>>>>,
+    task_completion_tx: &tokio::sync::mpsc::UnboundedSender<IcebergPlanCompletion>,
+) {
+    while let Some(popped_task) = task_queue.pop() {
+        let task_id = popped_task.meta.task_id;
+        let plan_index = popped_task.meta.plan_index;
+        let task_key = (task_id, plan_index);
+
+        // Get unique_ident before moving runner
+        let unique_ident = popped_task.runner.as_ref().map(|r| r.unique_ident());
+
+        let Some(runner) = popped_task.runner else {
+            tracing::error!(
+                task_id = task_id,
+                plan_index = plan_index,
+                "Popped task missing runner - this should not happen"
+            );
+            task_queue.finish_running(task_key);
+            continue;
+        };
+
+        let executor = compactor_context.compaction_executor.clone();
+        let shutdown_map_clone = shutdown_map.clone();
+        let completion_tx_clone = task_completion_tx.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        {
+            let mut shutdown_guard = shutdown_map.lock().unwrap();
+            shutdown_guard.insert(task_key, tx);
+        }
+
+        tracing::info!(
+            task_id = task_id,
+            plan_index = plan_index,
+            unique_ident = ?unique_ident,
+            required_parallelism = popped_task.meta.required_parallelism,
+            "Starting iceberg compaction task from queue"
+        );
+
+        executor.spawn(async move {
+            let _cleanup_guard = scopeguard::guard(shutdown_map_clone, move |shutdown_map| {
+                let mut shutdown_guard = shutdown_map.lock().unwrap();
+                shutdown_guard.remove(&task_key);
+            });
+
+            let result = Box::pin(runner.compact(rx)).await;
+
+            let completion = match result {
+                Ok(_) => IcebergPlanCompletion {
+                    task_key,
+                    error_message: None,
+                },
+                Err(e) => {
+                    if is_cancelled_iceberg_compaction_error(&e) {
+                        tracing::info!(
+                            task_id = task_key.0,
+                            plan_index = task_key.1,
+                            "Iceberg compaction plan cancelled"
+                        );
+                    } else {
+                        tracing::warn!(
+                            error = %e.as_report(),
+                            task_id = task_key.0,
+                            plan_index = task_key.1,
+                            "Failed to compact iceberg runner"
+                        );
+                    }
+                    IcebergPlanCompletion {
+                        task_key,
+                        error_message: Some(e.to_report_string()),
+                    }
+                }
+            };
+
+            if completion_tx_clone.send(completion).is_err() {
+                tracing::warn!(
+                    task_id = task_key.0,
+                    plan_index = task_key.1,
+                    "Failed to notify task completion - main loop may have shut down"
+                );
+            }
+        });
+    }
+}
+
+fn is_cancelled_iceberg_compaction_error(error: &crate::hummock::HummockError) -> bool {
+    matches!(
+        error.inner(),
+        HummockErrorInner::CompactionExecutor(message) if message == "Plan cancelled"
+    )
+}
+
+fn cancel_iceberg_task(
+    task_id: u64,
+    task_queue: &mut IcebergTaskQueue,
+    shutdown_map: &Arc<Mutex<HashMap<TaskKey, Sender<()>>>>,
+    task_trackers: &mut HashMap<u64, IcebergTaskTracker>,
+) {
+    // Meta assigns one task id to an Iceberg compact task, but the compactor
+    // splits it into multiple plan runners tracked by `(task_id, plan_index)`.
+    // A cancel event only carries `task_id`, so it must cancel all waiting and
+    // running plan runners that belong to that task.
+    let cancelled_waiting = task_queue.cancel_waiting_task(task_id);
+    let removed_tracker = task_trackers.remove(&task_id).is_some();
+
+    let cancelled_running = {
+        let mut shutdown_guard = shutdown_map.lock().unwrap();
+        let task_keys: Vec<_> = shutdown_guard
+            .keys()
+            .filter(|(running_task_id, _)| *running_task_id == task_id)
+            .copied()
+            .collect();
+
+        for task_key in &task_keys {
+            if let Some(tx) = shutdown_guard.remove(task_key)
+                && tx.send(()).is_err()
+            {
+                tracing::debug!(
+                    task_id = task_key.0,
+                    plan_index = task_key.1,
+                    "Iceberg compaction plan shutdown receiver already closed during cancellation"
+                );
+            }
+        }
+
+        task_keys.len()
+    };
+
+    if cancelled_waiting == 0 && cancelled_running == 0 && !removed_tracker {
+        tracing::warn!(
+            task_id = task_id,
+            "Attempting to cancel non-existent iceberg compaction task"
+        );
+    } else {
+        tracing::info!(
+            task_id = task_id,
+            cancelled_waiting = cancelled_waiting,
+            cancelled_running = cancelled_running,
+            removed_tracker = removed_tracker,
+            "Cancelled iceberg compaction task"
+        );
+    }
+}
+
+/// Handle pulling new tasks from meta service
+/// Returns true if the stream should be restarted
+fn handle_meta_task_pulling(
+    pull_task_ack: &mut bool,
+    task_queue: &IcebergTaskQueue,
+    max_task_parallelism: u32,
+    max_pull_task_count: u32,
+    request_sender: &mpsc::UnboundedSender<SubscribeIcebergCompactionEventRequest>,
+    log_throttler: &mut LogThrottler<IcebergCompactionLogState>,
+) -> bool {
+    let mut pending_pull_task_count = 0;
+    if *pull_task_ack {
+        // Use queue's running parallelism for pull decision
+        let current_running_parallelism = task_queue.running_parallelism_sum();
+        pending_pull_task_count =
+            (max_task_parallelism - current_running_parallelism).min(max_pull_task_count);
+
+        if pending_pull_task_count > 0 {
+            if let Err(e) = request_sender.send(SubscribeIcebergCompactionEventRequest {
+                event: Some(subscribe_iceberg_compaction_event_request::Event::PullTask(
+                    subscribe_iceberg_compaction_event_request::PullTask {
+                        pull_task_count: pending_pull_task_count,
+                    },
+                )),
+                create_at: SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("Clock may have gone backwards")
+                    .as_millis() as u64,
+            }) {
+                tracing::warn!(error = %e.as_report(), "Failed to pull task - will retry on stream restart");
+                return true; // Signal to restart stream
+            } else {
+                *pull_task_ack = false;
+            }
+        }
+    }
+
+    let running_count = task_queue.running_parallelism_sum();
+    let waiting_count = task_queue.waiting_parallelism_sum();
+    let available_count = max_task_parallelism.saturating_sub(running_count);
+    let current_state = IcebergCompactionLogState {
+        running_parallelism: running_count,
+        waiting_parallelism: waiting_count,
+        available_parallelism: available_count,
+        pull_task_ack: *pull_task_ack,
+        pending_pull_task_count,
+    };
+
+    // Log only when state changes or periodically as heartbeat
+    if log_throttler.should_log(&current_state) {
+        tracing::info!(
+            running_parallelism_count = %current_state.running_parallelism,
+            waiting_parallelism_count = %current_state.waiting_parallelism,
+            available_parallelism = %current_state.available_parallelism,
+            pull_task_ack = %current_state.pull_task_ack,
+            pending_pull_task_count = %current_state.pending_pull_task_count
+        );
+        log_throttler.update(current_state);
+    }
+
+    false // No need to restart stream
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cancel_iceberg_task_removes_waiting_plans_and_tracker() {
+        let task_id = 42;
+        let mut task_queue = IcebergTaskQueue::new(10, 30);
+        assert_eq!(
+            task_queue.push(
+                iceberg_compaction::IcebergTaskMeta {
+                    task_id,
+                    plan_index: 0,
+                    required_parallelism: 3,
+                },
+                None,
+            ),
+            PushResult::Added
+        );
+        assert_eq!(
+            task_queue.push(
+                iceberg_compaction::IcebergTaskMeta {
+                    task_id,
+                    plan_index: 1,
+                    required_parallelism: 4,
+                },
+                None,
+            ),
+            PushResult::Added
+        );
+        assert_eq!(task_queue.waiting_parallelism_sum(), 7);
+
+        let shutdown_map = Arc::new(Mutex::new(HashMap::new()));
+        let mut task_trackers = HashMap::from([(task_id, IcebergTaskTracker::new(10, 2))]);
+
+        cancel_iceberg_task(task_id, &mut task_queue, &shutdown_map, &mut task_trackers);
+
+        assert_eq!(task_queue.waiting_parallelism_sum(), 0);
+        assert!(!task_trackers.contains_key(&task_id));
+    }
+
+    #[test]
+    fn test_cancel_iceberg_task_shuts_down_running_plans_and_tracker() {
+        let task_id = 43;
+        let task_key = (task_id, 0);
+        let mut task_queue = IcebergTaskQueue::new(10, 30);
+        let shutdown_map = Arc::new(Mutex::new(HashMap::new()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        shutdown_map.lock().unwrap().insert(task_key, shutdown_tx);
+        let mut task_trackers = HashMap::from([(task_id, IcebergTaskTracker::new(10, 1))]);
+
+        cancel_iceberg_task(task_id, &mut task_queue, &shutdown_map, &mut task_trackers);
+
+        assert!(shutdown_rx.try_recv().is_ok());
+        assert!(shutdown_map.lock().unwrap().is_empty());
+        assert!(!task_trackers.contains_key(&task_id));
+    }
+
+    #[test]
+    fn test_log_state_equality() {
+        // Test CompactionLogState
+        let state1 = CompactionLogState {
+            running_parallelism: 10,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        let state2 = CompactionLogState {
+            running_parallelism: 10,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        let state3 = CompactionLogState {
+            running_parallelism: 11,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        assert_eq!(state1, state2);
+        assert_ne!(state1, state3);
+
+        // Test IcebergCompactionLogState
+        let ice_state1 = IcebergCompactionLogState {
+            running_parallelism: 10,
+            waiting_parallelism: 5,
+            available_parallelism: 15,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        let ice_state2 = IcebergCompactionLogState {
+            running_parallelism: 10,
+            waiting_parallelism: 6,
+            available_parallelism: 15,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        assert_ne!(ice_state1, ice_state2);
+    }
+
+    #[test]
+    fn test_log_throttler_state_change_detection() {
+        let mut throttler = LogThrottler::<CompactionLogState>::new(Duration::from_secs(60));
+        let state1 = CompactionLogState {
+            running_parallelism: 10,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+        let state2 = CompactionLogState {
+            running_parallelism: 11,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+
+        // First call should always log
+        assert!(throttler.should_log(&state1));
+        throttler.update(state1.clone());
+
+        // Same state should not log
+        assert!(!throttler.should_log(&state1));
+
+        // Changed state should log
+        assert!(throttler.should_log(&state2));
+        throttler.update(state2.clone());
+
+        // Same state again should not log
+        assert!(!throttler.should_log(&state2));
+    }
+
+    #[test]
+    fn test_log_throttler_heartbeat() {
+        let mut throttler = LogThrottler::<CompactionLogState>::new(Duration::from_millis(10));
+        let state = CompactionLogState {
+            running_parallelism: 10,
+            pull_task_ack: true,
+            pending_pull_task_count: 2,
+        };
+
+        // First call should log
+        assert!(throttler.should_log(&state));
+        throttler.update(state.clone());
+
+        // Same state immediately should not log
+        assert!(!throttler.should_log(&state));
+
+        // Wait for heartbeat interval to pass
+        std::thread::sleep(Duration::from_millis(15));
+
+        // Same state after interval should log (heartbeat)
+        assert!(throttler.should_log(&state));
+    }
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,18 +14,12 @@
 
 #![allow(clippy::derive_partial_eq_without_eq)]
 #![feature(map_try_insert)]
-#![feature(negative_impls)]
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(trait_alias)]
-#![feature(if_let_guard)]
-#![feature(let_chains)]
-#![feature(assert_matches)]
 #![feature(box_patterns)]
-#![feature(macro_metavar_expr)]
 #![feature(min_specialization)]
 #![feature(extend_one)]
-#![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(error_generic_member_access)]
 #![feature(iterator_try_collect)]
@@ -66,9 +60,16 @@ use risingwave_common::util::resource_util::memory::system_memory_available_byte
 use risingwave_common::util::tokio_util::sync::CancellationToken;
 pub use stream_fragmenter::build_graph;
 mod utils;
+pub use utils::data_type::DataTypeToAst;
 pub use utils::{WithOptions, WithOptionsSecResolved, explain_stream_graph};
 pub(crate) mod error;
 mod meta_client;
+pub mod metrics_reader;
+pub use metrics_reader::MetricsReaderImpl;
+
+#[cfg(feature = "datafusion")]
+pub mod datafusion;
+
 pub mod test_utils;
 mod user;
 pub mod webhook;
@@ -183,6 +184,17 @@ pub struct FrontendOpts {
     /// Feature disabled by default.
     #[clap(long, env = "RW_SBC_ADDR", default_value = "")]
     pub serverless_backfill_controller_addr: String,
+
+    /// Prometheus endpoint URL for querying metrics.
+    /// Optional, used for querying Prometheus metrics from the frontend.
+    #[clap(long, env = "RW_PROMETHEUS_ENDPOINT")]
+    pub prometheus_endpoint: Option<String>,
+
+    /// The additional selector used when querying Prometheus.
+    ///
+    /// The format is same as `PromQL`. Example: `instance="foo",namespace="bar"`
+    #[clap(long, env = "RW_PROMETHEUS_SELECTOR")]
+    pub prometheus_selector: Option<String>,
 }
 
 impl risingwave_common::opts::Opts for FrontendOpts {
@@ -221,6 +233,7 @@ pub fn start(
         let webhook_listen_addr = opts.webhook_listen_addr.parse().unwrap();
         let tcp_keepalive =
             TcpKeepalive::new().with_time(Duration::from_secs(opts.tcp_keepalive_idle_secs as _));
+        let tls_config = TlsConfig::new_default().unwrap();
 
         let session_mgr = Arc::new(SessionManagerImpl::new(opts).await.unwrap());
         SESSION_MANAGER.get_or_init(|| session_mgr.clone());
@@ -240,14 +253,15 @@ pub fn start(
             frontend_config.max_single_query_size_bytes,
         ));
 
-        let webhook_service = crate::webhook::WebhookService::new(webhook_listen_addr);
+        let webhook_service =
+            crate::webhook::WebhookService::new(webhook_listen_addr, tls_config.clone());
         let _task = tokio::spawn(webhook_service.serve());
         pg_serve(
             &listen_addr,
             tcp_keepalive,
             session_mgr.clone(),
             ConnectionContext {
-                tls_config: TlsConfig::new_default(),
+                tls_config,
                 redact_sql_option_keywords: Some(redact_sql_option_keywords),
                 message_memory_manager,
             },

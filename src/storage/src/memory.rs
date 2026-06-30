@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,9 +22,13 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use itertools::Itertools;
 use parking_lot::RwLock;
+use risingwave_common::array::VectorRef;
 use risingwave_common::bitmap::{Bitmap, BitmapBuilder};
-use risingwave_common::catalog::{TableId, TableOption};
+use risingwave_common::catalog::TableId;
+use risingwave_common::dispatch_distance_measurement;
 use risingwave_common::hash::{VirtualNode, VnodeBitmapExt};
+use risingwave_common::id::FragmentId;
+use risingwave_common::types::ScalarRef;
 use risingwave_common::util::epoch::{EpochPair, MAX_EPOCH};
 use risingwave_hummock_sdk::key::{
     FullKey, TableKey, TableKeyRange, UserKey, prefixed_range_with_vnode,
@@ -35,7 +39,6 @@ use thiserror_ext::AsReport;
 use tokio::task::yield_now;
 use tracing::error;
 
-use crate::dispatch_measurement;
 use crate::error::StorageResult;
 use crate::hummock::HummockError;
 use crate::hummock::utils::{
@@ -50,7 +53,6 @@ use crate::vector::{MeasureDistanceBuilder, NearestBuilder};
 pub type BytesFullKey = FullKey<Bytes>;
 pub type BytesFullKeyRange = (Bound<BytesFullKey>, Bound<BytesFullKey>);
 
-#[allow(clippy::type_complexity)]
 pub trait RangeKv: Clone + Send + Sync + 'static {
     fn range(
         &self,
@@ -146,7 +148,7 @@ pub mod sled {
             create_dir_all("./.risingwave/sled").expect("should create");
             let path = tempfile::TempDir::new_in("./.risingwave/sled")
                 .expect("find temp dir")
-                .into_path();
+                .keep();
             Self::new(path)
         }
     }
@@ -287,7 +289,7 @@ pub mod sled {
 
         #[test]
         fn test_filter_variable_key_length_false_positive() {
-            let table_id = TableId { table_id: 233 };
+            let table_id = TableId::new(233);
             let epoch = u64::MAX - u64::from_be_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
             let excluded_short_table_key = [0, 1, 0, 0];
             let included_long_table_key = [0, 1, 0, 0, 1, 2];
@@ -431,7 +433,6 @@ mod batched_iter {
     }
 
     impl<R: RangeKv> Iter<R> {
-        #[allow(clippy::type_complexity)]
         pub fn next(&mut self) -> StorageResult<Option<(BytesFullKey, Option<Bytes>)>> {
             match self.current.next() {
                 Some((key, value)) => Ok(Some((key, value))),
@@ -468,7 +469,7 @@ mod batched_iter {
             let num_to_bytes = |k: i32| Bytes::from(format!("{:06}", k).as_bytes().to_vec());
             let num_to_full_key =
                 |k: i32| FullKey::new(TableId::default(), TableKey(num_to_bytes(k)), 0);
-            #[allow(clippy::mutable_key_type)]
+
             map.ingest_batch(key_range.clone().map(|k| {
                 let key = num_to_full_key(k);
                 let b = key.user_key.table_key.0.clone();
@@ -618,7 +619,7 @@ where
             HummockEpoch::MAX,
         )),
         Unbounded => {
-            if let Some(next_table_id) = table_id.table_id().checked_add(1) {
+            if let Some(next_table_id) = table_id.as_raw_id().checked_add(1) {
                 Excluded(FullKey::new(
                     next_table_id.into(),
                     TableKey(Bytes::from(b"".to_vec())),
@@ -687,11 +688,11 @@ pub struct RangeKvStateStoreReadSnapshot<R: RangeKv> {
 }
 
 impl<R: RangeKv> StateStoreGet for RangeKvStateStoreReadSnapshot<R> {
-    async fn on_key_value<O: Send + 'static>(
-        &self,
+    async fn on_key_value<'a, O: Send + 'a>(
+        &'a self,
         key: TableKey<Bytes>,
         _read_options: ReadOptions,
-        on_key_value_fn: impl KeyValueFn<O>,
+        on_key_value_fn: impl KeyValueFn<'a, O>,
     ) -> StorageResult<Option<O>> {
         self.inner
             .get_keyed_row_impl(key, self.epoch, self.table_id)
@@ -728,21 +729,21 @@ impl<R: RangeKv> StateStoreRead for RangeKvStateStoreReadSnapshot<R> {
 }
 
 impl<R: RangeKv> StateStoreReadVector for RangeKvStateStoreReadSnapshot<R> {
-    async fn nearest<O: Send + 'static>(
-        &self,
-        vec: Vector,
+    async fn nearest<'a, O: Send + 'a>(
+        &'a self,
+        vec: VectorRef<'a>,
         options: VectorNearestOptions,
-        on_nearest_item_fn: impl OnNearestItemFn<O>,
+        on_nearest_item_fn: impl OnNearestItemFn<'a, O>,
     ) -> StorageResult<Vec<O>> {
-        fn nearest_impl<M: MeasureDistanceBuilder, O>(
-            store: &InMemVectorStore,
+        fn nearest_impl<'a, M: MeasureDistanceBuilder, O>(
+            store: &'a InMemVectorStore,
             epoch: u64,
             table_id: TableId,
-            vec: Vector,
+            vec: VectorRef<'a>,
             options: VectorNearestOptions,
-            on_nearest_item_fn: impl OnNearestItemFn<O>,
+            on_nearest_item_fn: impl OnNearestItemFn<'a, O>,
         ) -> Vec<O> {
-            let mut builder = NearestBuilder::<'_, O, M>::new(vec.to_ref(), options.top_n);
+            let mut builder = NearestBuilder::<'_, O, M>::new(vec, options.top_n);
             builder.add(
                 store
                     .read()
@@ -756,7 +757,7 @@ impl<R: RangeKv> StateStoreReadVector for RangeKvStateStoreReadSnapshot<R> {
             );
             builder.finish()
         }
-        dispatch_measurement!(options.measure, MeasurementType, {
+        dispatch_distance_measurement!(options.measure, MeasurementType, {
             Ok(nearest_impl::<MeasurementType, O>(
                 &self.inner.vectors,
                 self.epoch,
@@ -964,6 +965,7 @@ impl<R: RangeKv> StateStore for RangeKvStateStore<R> {
             self.clone(),
             NewLocalOptions {
                 table_id: options.table_id,
+                fragment_id: FragmentId::default(),
                 op_consistency_level: Default::default(),
                 table_option: Default::default(),
                 is_replicated: false,
@@ -983,7 +985,6 @@ pub struct RangeKvLocalStateStore<R: RangeKv> {
 
     table_id: TableId,
     op_consistency_level: OpConsistencyLevel,
-    table_option: TableOption,
     vnodes: Arc<Bitmap>,
 }
 
@@ -991,11 +992,10 @@ impl<R: RangeKv> RangeKvLocalStateStore<R> {
     pub fn new(inner: RangeKvStateStore<R>, option: NewLocalOptions) -> Self {
         Self {
             inner,
-            mem_table: MemTable::new(option.op_consistency_level.clone()),
+            mem_table: MemTable::new(option.table_id, option.op_consistency_level.clone()),
             epoch: None,
             table_id: option.table_id,
             op_consistency_level: option.op_consistency_level,
-            table_option: option.table_option,
             vnodes: option.vnodes,
             vectors: vec![],
         }
@@ -1007,11 +1007,11 @@ impl<R: RangeKv> RangeKvLocalStateStore<R> {
 }
 
 impl<R: RangeKv> StateStoreGet for RangeKvLocalStateStore<R> {
-    async fn on_key_value<O: Send + 'static>(
-        &self,
+    async fn on_key_value<'a, O: Send + 'a>(
+        &'a self,
         key: TableKey<Bytes>,
         _read_options: ReadOptions,
-        on_key_value_fn: impl KeyValueFn<O>,
+        on_key_value_fn: impl KeyValueFn<'a, O>,
     ) -> StorageResult<Option<O>> {
         if let Some((key, value)) = match self.mem_table.buffer.get(&key) {
             None => self
@@ -1128,10 +1128,10 @@ impl<R: RangeKv> StateStoreWriteEpochControl for RangeKvLocalStateStore<R> {
                 KeyOp::Insert(value) => {
                     if let Some(sanity_check_read_snapshot) = &sanity_check_read_snapshot {
                         do_insert_sanity_check(
+                            self.table_id,
                             &key,
                             &value,
                             sanity_check_read_snapshot,
-                            self.table_option,
                             &self.op_consistency_level,
                         )
                         .await?;
@@ -1141,10 +1141,10 @@ impl<R: RangeKv> StateStoreWriteEpochControl for RangeKvLocalStateStore<R> {
                 KeyOp::Delete(old_value) => {
                     if let Some(sanity_check_read_snapshot) = &sanity_check_read_snapshot {
                         do_delete_sanity_check(
+                            self.table_id,
                             &key,
                             &old_value,
                             sanity_check_read_snapshot,
-                            self.table_option,
                             &self.op_consistency_level,
                         )
                         .await?;
@@ -1154,11 +1154,11 @@ impl<R: RangeKv> StateStoreWriteEpochControl for RangeKvLocalStateStore<R> {
                 KeyOp::Update((old_value, new_value)) => {
                     if let Some(sanity_check_read_snapshot) = &sanity_check_read_snapshot {
                         do_update_sanity_check(
+                            self.table_id,
                             &key,
                             &old_value,
                             &new_value,
                             sanity_check_read_snapshot,
-                            self.table_option,
                             &self.op_consistency_level,
                         )
                         .await?;
@@ -1263,7 +1263,7 @@ impl<R: RangeKv> StateStoreWriteEpochControl for RangeKvLocalStateStore<R> {
                         .map(move |vnode| {
                             let (start, end) =
                                 prefixed_range_with_vnode(inner_range.clone(), vnode);
-                            (start.map(|key| key.0.clone()), end.map(|key| key.0.clone()))
+                            (start.map(|key| key.0), end.map(|key| key.0))
                         })
                 })
                 .collect_vec();
@@ -1282,8 +1282,8 @@ impl<R: RangeKv> StateStoreWriteEpochControl for RangeKvLocalStateStore<R> {
 }
 
 impl<R: RangeKv> StateStoreWriteVector for RangeKvLocalStateStore<R> {
-    fn insert(&mut self, vec: Vector, info: Bytes) -> StorageResult<()> {
-        self.vectors.push((vec, info));
+    fn insert(&mut self, vec: VectorRef<'_>, info: Bytes) -> StorageResult<()> {
+        self.vectors.push((vec.to_owned_scalar(), info));
         Ok(())
     }
 }

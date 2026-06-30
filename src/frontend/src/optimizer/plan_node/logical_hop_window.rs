@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,7 +39,7 @@ pub struct LogicalHopWindow {
 }
 
 impl LogicalHopWindow {
-    /// Hop windows will add `windows_start` and `windows_end` columns at the end.
+    /// Hop windows will add `window_start` and `window_end` columns at the end.
     /// Take care to modify the code referring it if above rule changes.
     pub const ADDITION_COLUMN_LEN: usize = 2;
 
@@ -318,6 +318,21 @@ impl ToStream for LogicalHopWindow {
         Ok(StreamHopWindow::new(window, window_start_exprs, window_end_exprs).into())
     }
 
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        if columns.is_empty() {
+            return None;
+        }
+
+        // Map output columns to input columns using the o2i mapping
+        let input_columns = columns
+            .iter()
+            .map(|&col| self.o2i_col_mapping().try_map(col))
+            .collect::<Option<Vec<usize>>>()?;
+
+        let new_input = self.input().try_better_locality(&input_columns)?;
+        Some(self.clone_with_input(new_input).into())
+    }
+
     fn logical_rewrite_for_stream(
         &self,
         ctx: &mut RewriteStreamContext,
@@ -377,7 +392,7 @@ mod test {
     ///     TableScan(date, v3)
     /// ```
     async fn test_prune_hop_window_with_order_required() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(DataType::Date, "date"),
             Field::with_name(DataType::Int32, "v1"),
@@ -434,7 +449,7 @@ mod test {
         // FD: { date, v1 } --> { v2 }
         //     window_start --> window_end
         //     window_end --> window_start
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(DataType::Date, "date"),
             Field::with_name(DataType::Int32, "v1"),

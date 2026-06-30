@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,27 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::mem::size_of;
+use std::collections::{BTreeMap, HashMap};
 
 use itertools::Itertools;
+use risingwave_common::catalog::TableId;
 use risingwave_pb::hummock::compact_task::{PbTaskStatus, PbTaskType, TaskStatus, TaskType};
 use risingwave_pb::hummock::subscribe_compaction_event_request::PbReportTask;
 use risingwave_pb::hummock::{
-    LevelType, PbCompactTask, PbKeyRange, PbTableOption, PbTableSchema, PbTableStats,
+    CompactTaskAssignment as PbCompactTaskAssignment, LevelType, PbCompactTask, PbKeyRange,
+    PbSstableFilterLayout, PbSstableFilterType, PbTableOption, PbTableSchema, PbTableStats,
     PbValidationTask,
 };
+use risingwave_pb::id::WorkerId;
 
-use crate::HummockSstableObjectId;
 use crate::compaction_group::StateTableId;
 use crate::key_range::KeyRange;
 use crate::level::InputLevel;
 use crate::sstable_info::SstableInfo;
 use crate::table_watermark::{TableWatermarks, WatermarkSerdeType};
+use crate::{CompactionGroupId, HummockContextId, HummockSstableObjectId};
 
 #[derive(Clone, PartialEq, Default, Debug)]
 pub struct CompactTask {
-    /// SSTs to be compacted, which will be removed from LSM after compaction
+    /// SSTs selected by meta, which will be removed from LSM after compaction succeeds.
+    ///
+    /// Each SST's `table_ids` comes from version metadata, where truncate/drop table deltas prune
+    /// table ids before later compaction tasks are picked.
     pub input_ssts: Vec<InputLevel>,
     /// In ideal case, the compaction will generate `splits.len()` tables which have key range
     /// corresponding to that in `splits`, respectively
@@ -48,15 +53,18 @@ pub struct CompactTask {
     pub base_level: u32,
     pub task_status: PbTaskStatus,
     /// compaction group the task belongs to.
-    pub compaction_group_id: u64,
+    pub compaction_group_id: CompactionGroupId,
     /// compaction group id when the compaction task is created
     pub compaction_group_version_id: u64,
-    /// `existing_table_ids` for compaction drop key
-    pub existing_table_ids: Vec<u32>,
+    /// Table ids that still exist in the version when the compaction task is picked.
+    ///
+    /// This may be broader than the table ids touched by this task's input SSTs. Task-local table
+    /// ids should be read from `input_ssts[*].table_ids`.
+    pub existing_table_ids: Vec<TableId>,
     pub compression_algorithm: u32,
     pub target_file_size: u64,
     pub compaction_filter_mask: u32,
-    pub table_options: BTreeMap<u32, PbTableOption>,
+    pub table_options: BTreeMap<TableId, PbTableOption>,
     pub current_epoch_time: u64,
     pub target_sub_level_id: u64,
     /// Identifies whether the task is `space_reclaim`, if the `compact_task_type` increases, it will be refactored to enum
@@ -66,64 +74,34 @@ pub struct CompactTask {
     /// Compaction needs to cut the state table every time 1/weight of vnodes in the table have been processed.
     /// Deprecated. use `table_vnode_partition` instead;
     pub split_weight_by_vnode: u32,
-    pub table_vnode_partition: BTreeMap<u32, u32>,
+    pub table_vnode_partition: BTreeMap<TableId, u32>,
     /// The table watermark of any table id. In compaction we only use the table watermarks on safe epoch,
     /// so we only need to include the table watermarks on safe epoch to reduce the size of metadata.
-    pub pk_prefix_table_watermarks: BTreeMap<u32, TableWatermarks>,
+    pub pk_prefix_table_watermarks: BTreeMap<TableId, TableWatermarks>,
 
-    pub non_pk_prefix_table_watermarks: BTreeMap<u32, TableWatermarks>,
+    pub non_pk_prefix_table_watermarks: BTreeMap<TableId, TableWatermarks>,
+    pub value_table_watermarks: BTreeMap<TableId, TableWatermarks>,
 
-    pub table_schemas: BTreeMap<u32, PbTableSchema>,
+    pub table_schemas: BTreeMap<TableId, PbTableSchema>,
 
     pub max_sub_compaction: u32,
+
+    pub blocked_xor_filter_kv_count_threshold: Option<u64>,
+
+    pub max_vnode_key_range_bytes: Option<u64>,
+
+    pub sstable_filter_type: PbSstableFilterType,
+
+    pub sstable_filter_layout: PbSstableFilterLayout,
+}
+
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct CompactTaskAssignment {
+    pub compact_task: CompactTask,
+    pub context_id: HummockContextId,
 }
 
 impl CompactTask {
-    pub fn estimated_encode_len(&self) -> usize {
-        self.input_ssts
-            .iter()
-            .map(|input_level| input_level.estimated_encode_len())
-            .sum::<usize>()
-            + self
-                .splits
-                .iter()
-                .map(|split| split.left.len() + split.right.len() + size_of::<bool>())
-                .sum::<usize>()
-            + size_of::<u64>()
-            + self
-                .sorted_output_ssts
-                .iter()
-                .map(|sst| sst.estimated_encode_len())
-                .sum::<usize>()
-            + size_of::<u64>()
-            + size_of::<u32>()
-            + size_of::<bool>()
-            + size_of::<u32>()
-            + size_of::<i32>()
-            + size_of::<u64>()
-            + self.existing_table_ids.len() * size_of::<u32>()
-            + size_of::<u32>()
-            + size_of::<u64>()
-            + size_of::<u32>()
-            + self.table_options.len() * size_of::<u64>()
-            + size_of::<u64>()
-            + size_of::<u64>()
-            + size_of::<i32>()
-            + size_of::<bool>()
-            + size_of::<u32>()
-            + self.table_vnode_partition.len() * size_of::<u64>()
-            + self
-                .pk_prefix_table_watermarks
-                .values()
-                .map(|table_watermark| size_of::<u32>() + table_watermark.estimated_encode_len())
-                .sum::<usize>()
-            + self
-                .non_pk_prefix_table_watermarks
-                .values()
-                .map(|table_watermark| size_of::<u32>() + table_watermark.estimated_encode_len())
-                .sum::<usize>()
-    }
-
     pub fn is_trivial_move_task(&self) -> bool {
         if self.task_type != TaskType::Dynamic && self.task_type != TaskType::Emergency {
             return false;
@@ -150,19 +128,27 @@ impl CompactTask {
         false
     }
 
+    pub fn task_label(&self) -> &'static str {
+        if self.is_trivial_reclaim() {
+            return "trivial-space-reclaim";
+        }
+
+        if self.is_trivial_move_task() {
+            return "trivial-move";
+        }
+
+        "normal"
+    }
+
     pub fn is_trivial_reclaim(&self) -> bool {
         // Currently all VnodeWatermark tasks are trivial reclaim.
         if self.task_type == TaskType::VnodeWatermark {
             return true;
         }
-        let exist_table_ids = HashSet::<u32>::from_iter(self.existing_table_ids.clone());
-        self.input_ssts.iter().all(|level| {
-            level.table_infos.iter().all(|sst| {
-                sst.table_ids
-                    .iter()
-                    .all(|table_id| !exist_table_ids.contains(table_id))
-            })
-        })
+        self.input_ssts
+            .iter()
+            .flat_map(|level| level.table_infos.iter())
+            .all(|sst| sst.table_ids.is_empty())
     }
 }
 
@@ -176,35 +162,24 @@ impl CompactTask {
 
     // The compact task may need to reclaim key with range tombstone
     pub fn contains_range_tombstone(&self) -> bool {
-        self.input_ssts
-            .iter()
-            .flat_map(|level| level.table_infos.iter())
+        self.read_input_ssts()
             .any(|sst| sst.range_tombstone_count > 0)
     }
 
     // The compact task may need to reclaim key with split sst
     pub fn contains_split_sst(&self) -> bool {
-        self.input_ssts
-            .iter()
-            .flat_map(|level| level.table_infos.iter())
-            .any(|sst| sst.sst_id.inner() != sst.object_id.inner())
+        self.read_input_ssts()
+            .any(|sst| sst.sst_id.as_raw_id() != sst.object_id.as_raw_id())
     }
 
+    /// Returns sorted and deduplicated table ids from this task's normalized input SST metadata.
     pub fn get_table_ids_from_input_ssts(&self) -> impl Iterator<Item = StateTableId> + use<> {
         self.input_ssts
             .iter()
             .flat_map(|level| level.table_infos.iter())
-            .flat_map(|sst| sst.table_ids.clone())
+            .flat_map(|sst| sst.table_ids.iter().copied())
             .sorted()
             .dedup()
-    }
-
-    // filter the table-id that in existing_table_ids with the table-id in compact-task
-    pub fn build_compact_table_ids(&self) -> Vec<StateTableId> {
-        let existing_table_ids: HashSet<u32> = HashSet::from_iter(self.existing_table_ids.clone());
-        self.get_table_ids_from_input_ssts()
-            .filter(|table_id| existing_table_ids.contains(table_id))
-            .collect()
     }
 
     pub fn is_expired(&self, compaction_group_version_id_expected: u64) -> bool {
@@ -213,6 +188,80 @@ impl CompactTask {
             compaction_group_version_id_expected,
         )
     }
+
+    /// Resolves the physical filter layout for one output SST.
+    ///
+    /// The caller should pass an output-SST-level key-count estimate. This differs from the legacy
+    /// task-level check below: a large compaction task can produce many small output SSTs, and those
+    /// outputs should be allowed to use plain filters when each output is below the threshold.
+    pub fn sstable_filter_layout_for_output(
+        &self,
+        estimated_output_key_count: u64,
+    ) -> PbSstableFilterLayout {
+        match self.sstable_filter_layout {
+            PbSstableFilterLayout::Plain => PbSstableFilterLayout::Plain,
+            PbSstableFilterLayout::Blocked => PbSstableFilterLayout::Blocked,
+            PbSstableFilterLayout::Auto | PbSstableFilterLayout::Unspecified => {
+                if crate::filter_utils::should_use_blocked_xor_filter_by_kv_count(
+                    estimated_output_key_count,
+                    self.blocked_xor_filter_kv_count_threshold,
+                ) {
+                    PbSstableFilterLayout::Blocked
+                } else {
+                    PbSstableFilterLayout::Plain
+                }
+            }
+        }
+    }
+
+    /// Returns the effective vnode key-range hint limit (in bytes) for this compaction task.
+    ///
+    /// The hint is only meaningful when all input SSTs belong to a single table.
+    pub fn effective_max_vnode_key_range_bytes(&self) -> Option<usize> {
+        let limit = self.max_vnode_key_range_bytes.filter(|&v| v > 0)? as usize;
+        (self.get_table_ids_from_input_ssts().count() == 1).then_some(limit)
+    }
+
+    /// Returns input SSTs that should be read by the compactor.
+    ///
+    /// SST entries with empty `table_ids` are ignored defensively and should not be read by the
+    /// compactor.
+    pub fn read_input_ssts(&self) -> impl Iterator<Item = &SstableInfo> {
+        self.input_ssts
+            .iter()
+            .flat_map(|level| level.read_sstable_infos())
+    }
+}
+
+fn split_watermark_serde_types(
+    pb_compact_task: &PbCompactTask,
+) -> (
+    BTreeMap<TableId, TableWatermarks>,
+    BTreeMap<TableId, TableWatermarks>,
+    BTreeMap<TableId, TableWatermarks>,
+) {
+    let mut pk_prefix_table_watermarks = BTreeMap::default();
+    let mut non_pk_prefix_table_watermarks = BTreeMap::default();
+    let mut value_table_watermarks = BTreeMap::default();
+    for (table_id, pbwatermark) in &pb_compact_task.table_watermarks {
+        let watermark = TableWatermarks::from(pbwatermark);
+        match watermark.watermark_type {
+            WatermarkSerdeType::PkPrefix => {
+                pk_prefix_table_watermarks.insert(*table_id, watermark);
+            }
+            WatermarkSerdeType::NonPkPrefix => {
+                non_pk_prefix_table_watermarks.insert(*table_id, watermark);
+            }
+            WatermarkSerdeType::Value => {
+                value_table_watermarks.insert(*table_id, watermark);
+            }
+        }
+    }
+    (
+        pk_prefix_table_watermarks,
+        non_pk_prefix_table_watermarks,
+        value_table_watermarks,
+    )
 }
 
 pub fn is_compaction_task_expired(
@@ -224,20 +273,8 @@ pub fn is_compaction_task_expired(
 
 impl From<PbCompactTask> for CompactTask {
     fn from(pb_compact_task: PbCompactTask) -> Self {
-        let (pk_prefix_table_watermarks, non_pk_prefix_table_watermarks) = pb_compact_task
-            .table_watermarks
-            .into_iter()
-            .map(|(table_id, pb_table_watermark)| {
-                let table_watermark = TableWatermarks::from(pb_table_watermark);
-                (table_id, table_watermark)
-            })
-            .partition(|(_table_id, table_watermarke)| {
-                matches!(
-                    table_watermarke.watermark_type,
-                    WatermarkSerdeType::PkPrefix
-                )
-            });
-
+        let (pk_prefix_table_watermarks, non_pk_prefix_table_watermarks, value_table_watermarks) =
+            split_watermark_serde_types(&pb_compact_task);
         #[expect(deprecated)]
         Self {
             input_ssts: pb_compact_task
@@ -269,38 +306,47 @@ impl From<PbCompactTask> for CompactTask {
             compression_algorithm: pb_compact_task.compression_algorithm,
             target_file_size: pb_compact_task.target_file_size,
             compaction_filter_mask: pb_compact_task.compaction_filter_mask,
-            table_options: pb_compact_task.table_options.clone(),
+            table_options: pb_compact_task
+                .table_options
+                .iter()
+                .map(|(table_id, v)| (*table_id, *v))
+                .collect(),
             current_epoch_time: pb_compact_task.current_epoch_time,
             target_sub_level_id: pb_compact_task.target_sub_level_id,
             task_type: PbTaskType::try_from(pb_compact_task.task_type).unwrap(),
             split_by_state_table: pb_compact_task.split_by_state_table,
             split_weight_by_vnode: pb_compact_task.split_weight_by_vnode,
-            table_vnode_partition: pb_compact_task.table_vnode_partition.clone(),
+            table_vnode_partition: pb_compact_task
+                .table_vnode_partition
+                .iter()
+                .map(|(table_id, v)| (*table_id, *v))
+                .collect(),
             pk_prefix_table_watermarks,
             non_pk_prefix_table_watermarks,
-            table_schemas: pb_compact_task.table_schemas,
+            value_table_watermarks,
+            table_schemas: pb_compact_task
+                .table_schemas
+                .iter()
+                .map(|(table_id, v)| (*table_id, v.clone()))
+                .collect(),
             max_sub_compaction: pb_compact_task.max_sub_compaction,
             compaction_group_version_id: pb_compact_task.compaction_group_version_id,
+            blocked_xor_filter_kv_count_threshold: pb_compact_task.max_kv_count_for_xor16,
+            max_vnode_key_range_bytes: pb_compact_task.max_vnode_key_range_bytes,
+            sstable_filter_type: PbSstableFilterType::try_from(pb_compact_task.sstable_filter_type)
+                .unwrap_or(PbSstableFilterType::SstableFilterUnspecified),
+            sstable_filter_layout: PbSstableFilterLayout::try_from(
+                pb_compact_task.sstable_filter_layout,
+            )
+            .unwrap_or(PbSstableFilterLayout::Auto),
         }
     }
 }
 
 impl From<&PbCompactTask> for CompactTask {
     fn from(pb_compact_task: &PbCompactTask) -> Self {
-        let (pk_prefix_table_watermarks, non_pk_prefix_table_watermarks) = pb_compact_task
-            .table_watermarks
-            .iter()
-            .map(|(table_id, pb_table_watermark)| {
-                let table_watermark = TableWatermarks::from(pb_table_watermark);
-                (*table_id, table_watermark)
-            })
-            .partition(|(_table_id, table_watermarke)| {
-                matches!(
-                    table_watermarke.watermark_type,
-                    WatermarkSerdeType::PkPrefix
-                )
-            });
-
+        let (pk_prefix_table_watermarks, non_pk_prefix_table_watermarks, value_table_watermarks) =
+            split_watermark_serde_types(pb_compact_task);
         #[expect(deprecated)]
         Self {
             input_ssts: pb_compact_task
@@ -332,18 +378,39 @@ impl From<&PbCompactTask> for CompactTask {
             compression_algorithm: pb_compact_task.compression_algorithm,
             target_file_size: pb_compact_task.target_file_size,
             compaction_filter_mask: pb_compact_task.compaction_filter_mask,
-            table_options: pb_compact_task.table_options.clone(),
+            table_options: pb_compact_task
+                .table_options
+                .iter()
+                .map(|(table_id, v)| (*table_id, *v))
+                .collect(),
             current_epoch_time: pb_compact_task.current_epoch_time,
             target_sub_level_id: pb_compact_task.target_sub_level_id,
             task_type: PbTaskType::try_from(pb_compact_task.task_type).unwrap(),
             split_by_state_table: pb_compact_task.split_by_state_table,
             split_weight_by_vnode: pb_compact_task.split_weight_by_vnode,
-            table_vnode_partition: pb_compact_task.table_vnode_partition.clone(),
+            table_vnode_partition: pb_compact_task
+                .table_vnode_partition
+                .iter()
+                .map(|(table_id, v)| (*table_id, *v))
+                .collect(),
             pk_prefix_table_watermarks,
             non_pk_prefix_table_watermarks,
-            table_schemas: pb_compact_task.table_schemas.clone(),
+            value_table_watermarks,
+            table_schemas: pb_compact_task
+                .table_schemas
+                .iter()
+                .map(|(table_id, v)| (*table_id, v.clone()))
+                .collect(),
             max_sub_compaction: pb_compact_task.max_sub_compaction,
             compaction_group_version_id: pb_compact_task.compaction_group_version_id,
+            blocked_xor_filter_kv_count_threshold: pb_compact_task.max_kv_count_for_xor16,
+            max_vnode_key_range_bytes: pb_compact_task.max_vnode_key_range_bytes,
+            sstable_filter_type: PbSstableFilterType::try_from(pb_compact_task.sstable_filter_type)
+                .unwrap_or(PbSstableFilterType::SstableFilterUnspecified),
+            sstable_filter_layout: PbSstableFilterLayout::try_from(
+                pb_compact_task.sstable_filter_layout,
+            )
+            .unwrap_or(PbSstableFilterLayout::Auto),
         }
     }
 }
@@ -391,12 +458,17 @@ impl From<CompactTask> for PbCompactTask {
                 .pk_prefix_table_watermarks
                 .into_iter()
                 .chain(compact_task.non_pk_prefix_table_watermarks)
+                .chain(compact_task.value_table_watermarks)
                 .map(|(table_id, table_watermark)| (table_id, table_watermark.into()))
                 .collect(),
             split_by_state_table: compact_task.split_by_state_table,
             table_schemas: compact_task.table_schemas.clone(),
             max_sub_compaction: compact_task.max_sub_compaction,
             compaction_group_version_id: compact_task.compaction_group_version_id,
+            max_kv_count_for_xor16: compact_task.blocked_xor_filter_kv_count_threshold,
+            max_vnode_key_range_bytes: compact_task.max_vnode_key_range_bytes,
+            sstable_filter_type: compact_task.sstable_filter_type.into(),
+            sstable_filter_layout: compact_task.sstable_filter_layout.into(),
         }
     }
 }
@@ -444,12 +516,53 @@ impl From<&CompactTask> for PbCompactTask {
                 .pk_prefix_table_watermarks
                 .iter()
                 .chain(compact_task.non_pk_prefix_table_watermarks.iter())
+                .chain(compact_task.value_table_watermarks.iter())
                 .map(|(table_id, table_watermark)| (*table_id, table_watermark.into()))
                 .collect(),
             split_by_state_table: compact_task.split_by_state_table,
             table_schemas: compact_task.table_schemas.clone(),
             max_sub_compaction: compact_task.max_sub_compaction,
             compaction_group_version_id: compact_task.compaction_group_version_id,
+            max_kv_count_for_xor16: compact_task.blocked_xor_filter_kv_count_threshold,
+            max_vnode_key_range_bytes: compact_task.max_vnode_key_range_bytes,
+            sstable_filter_type: compact_task.sstable_filter_type.into(),
+            sstable_filter_layout: compact_task.sstable_filter_layout.into(),
+        }
+    }
+}
+
+impl From<PbCompactTaskAssignment> for CompactTaskAssignment {
+    fn from(assignment: PbCompactTaskAssignment) -> Self {
+        Self {
+            compact_task: CompactTask::from(assignment.compact_task.unwrap()),
+            context_id: assignment.context_id,
+        }
+    }
+}
+
+impl From<&PbCompactTaskAssignment> for CompactTaskAssignment {
+    fn from(assignment: &PbCompactTaskAssignment) -> Self {
+        Self {
+            compact_task: CompactTask::from(assignment.compact_task.as_ref().unwrap()),
+            context_id: assignment.context_id,
+        }
+    }
+}
+
+impl From<CompactTaskAssignment> for PbCompactTaskAssignment {
+    fn from(assignment: CompactTaskAssignment) -> Self {
+        Self {
+            compact_task: Some(assignment.compact_task.into()),
+            context_id: assignment.context_id,
+        }
+    }
+}
+
+impl From<&CompactTaskAssignment> for PbCompactTaskAssignment {
+    fn from(assignment: &CompactTaskAssignment) -> Self {
+        Self {
+            compact_task: Some((&assignment.compact_task).into()),
+            context_id: assignment.context_id,
         }
     }
 }
@@ -457,7 +570,7 @@ impl From<&CompactTask> for PbCompactTask {
 #[derive(Clone, PartialEq, Default)]
 pub struct ValidationTask {
     pub sst_infos: Vec<SstableInfo>,
-    pub sst_id_to_worker_id: HashMap<HummockSstableObjectId, u32>,
+    pub sst_id_to_worker_id: HashMap<HummockSstableObjectId, WorkerId>,
 }
 
 impl From<PbValidationTask> for ValidationTask {
@@ -468,11 +581,7 @@ impl From<PbValidationTask> for ValidationTask {
                 .into_iter()
                 .map(SstableInfo::from)
                 .collect_vec(),
-            sst_id_to_worker_id: pb_validation_task
-                .sst_id_to_worker_id
-                .into_iter()
-                .map(|(object_id, worker_id)| (object_id.into(), worker_id))
-                .collect(),
+            sst_id_to_worker_id: pb_validation_task.sst_id_to_worker_id.into_iter().collect(),
         }
     }
 }
@@ -485,29 +594,14 @@ impl From<ValidationTask> for PbValidationTask {
                 .into_iter()
                 .map(|sst| sst.into())
                 .collect_vec(),
-            sst_id_to_worker_id: validation_task
-                .sst_id_to_worker_id
-                .into_iter()
-                .map(|(object_id, worker_id)| (object_id.inner(), worker_id))
-                .collect(),
+            sst_id_to_worker_id: validation_task.sst_id_to_worker_id,
         }
-    }
-}
-
-impl ValidationTask {
-    pub fn estimated_encode_len(&self) -> usize {
-        self.sst_infos
-            .iter()
-            .map(|sst| sst.estimated_encode_len())
-            .sum::<usize>()
-            + self.sst_id_to_worker_id.len() * (size_of::<u64>() + size_of::<u32>())
-            + size_of::<u64>()
     }
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
 pub struct ReportTask {
-    pub table_stats_change: HashMap<u32, PbTableStats>,
+    pub table_stats_change: HashMap<TableId, PbTableStats>,
     pub task_id: u64,
     pub task_status: TaskStatus,
     pub sorted_output_ssts: Vec<SstableInfo>,
@@ -525,11 +619,7 @@ impl From<PbReportTask> for ReportTask {
                 .into_iter()
                 .map(SstableInfo::from)
                 .collect_vec(),
-            object_timestamps: value
-                .object_timestamps
-                .into_iter()
-                .map(|(object_id, timestamp)| (object_id.into(), timestamp))
-                .collect(),
+            object_timestamps: value.object_timestamps,
         }
     }
 }
@@ -545,11 +635,190 @@ impl From<ReportTask> for PbReportTask {
                 .into_iter()
                 .map(|sst| sst.into())
                 .collect_vec(),
-            object_timestamps: value
-                .object_timestamps
-                .into_iter()
-                .map(|(object_id, timestamp)| (object_id.inner(), timestamp))
-                .collect(),
+            object_timestamps: value.object_timestamps,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::catalog::TableId;
+    use risingwave_pb::hummock::compact_task::TaskType;
+    use risingwave_pb::hummock::{PbCompactTask, PbLevelType, PbSstableFilterLayout};
+
+    use super::CompactTask;
+    use crate::level::InputLevel;
+    use crate::sstable_info::{SstableInfo, SstableInfoInner};
+
+    fn test_sstable(sst_id: u64, table_ids: Vec<TableId>) -> SstableInfo {
+        SstableInfo::from(SstableInfoInner {
+            object_id: sst_id.into(),
+            sst_id: sst_id.into(),
+            table_ids,
+            ..Default::default()
+        })
+    }
+
+    fn test_read_property_sstable(table_ids: Vec<TableId>) -> SstableInfo {
+        SstableInfo::from(SstableInfoInner {
+            object_id: 1.into(),
+            sst_id: 2.into(),
+            table_ids,
+            range_tombstone_count: 1,
+            total_key_count: 100,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_blocked_xor_filter_kv_count_threshold_roundtrip() {
+        let pb = PbCompactTask {
+            max_kv_count_for_xor16: Some(123),
+            ..Default::default()
+        };
+
+        let task = CompactTask::from(&pb);
+        assert_eq!(task.blocked_xor_filter_kv_count_threshold, Some(123));
+
+        let pb2 = PbCompactTask::from(&task);
+        assert_eq!(pb2.max_kv_count_for_xor16, Some(123));
+    }
+
+    #[test]
+    fn test_sstable_filter_layout_for_output() {
+        let task = CompactTask {
+            sstable_filter_layout: PbSstableFilterLayout::Auto,
+            blocked_xor_filter_kv_count_threshold: Some(100),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            task.sstable_filter_layout_for_output(100),
+            PbSstableFilterLayout::Plain
+        );
+        assert_eq!(
+            task.sstable_filter_layout_for_output(101),
+            PbSstableFilterLayout::Blocked
+        );
+
+        let task = CompactTask {
+            sstable_filter_layout: PbSstableFilterLayout::Plain,
+            blocked_xor_filter_kv_count_threshold: Some(100),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            task.sstable_filter_layout_for_output(101),
+            PbSstableFilterLayout::Plain
+        );
+
+        let task = CompactTask {
+            sstable_filter_layout: PbSstableFilterLayout::Blocked,
+            blocked_xor_filter_kv_count_threshold: Some(100),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            task.sstable_filter_layout_for_output(0),
+            PbSstableFilterLayout::Blocked
+        );
+    }
+
+    #[test]
+    fn test_empty_table_ids_are_reclaim_and_have_no_input_table_ids() {
+        let task = CompactTask {
+            input_ssts: vec![InputLevel {
+                table_infos: vec![test_sstable(1, vec![])],
+                ..Default::default()
+            }],
+            existing_table_ids: vec![TableId::new(1)],
+            ..Default::default()
+        };
+
+        assert!(task.get_table_ids_from_input_ssts().next().is_none());
+        assert!(task.is_trivial_reclaim());
+    }
+
+    #[test]
+    fn test_read_properties_ignore_empty_table_ids() {
+        let task = CompactTask {
+            input_ssts: vec![InputLevel {
+                table_infos: vec![
+                    test_read_property_sstable(vec![]),
+                    SstableInfo::from(SstableInfoInner {
+                        object_id: 3.into(),
+                        sst_id: 3.into(),
+                        table_ids: vec![TableId::new(1)],
+                        total_key_count: 1,
+                        ..Default::default()
+                    }),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(!task.contains_range_tombstone());
+        assert!(!task.contains_split_sst());
+
+        let task = CompactTask {
+            input_ssts: vec![InputLevel {
+                table_infos: vec![test_read_property_sstable(vec![TableId::new(1)])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(task.contains_range_tombstone());
+        assert!(task.contains_split_sst());
+    }
+
+    #[test]
+    fn test_task_label_for_trivial_move_and_reclaim() {
+        let trivial_move_task = CompactTask {
+            input_ssts: vec![
+                InputLevel {
+                    level_idx: 1,
+                    level_type: PbLevelType::Nonoverlapping,
+                    table_infos: vec![
+                        test_sstable(10, vec![TableId::new(1)]),
+                        test_sstable(11, vec![]),
+                    ],
+                },
+                InputLevel {
+                    level_idx: 2,
+                    level_type: PbLevelType::Nonoverlapping,
+                    table_infos: vec![],
+                },
+            ],
+            target_level: 2,
+            task_type: TaskType::Dynamic,
+            ..Default::default()
+        };
+
+        assert!(!trivial_move_task.is_trivial_reclaim());
+        assert_eq!(trivial_move_task.task_label(), "trivial-move");
+
+        let trivial_reclaim_task = CompactTask {
+            input_ssts: vec![
+                InputLevel {
+                    level_idx: 1,
+                    level_type: PbLevelType::Nonoverlapping,
+                    table_infos: vec![test_sstable(10, vec![])],
+                },
+                InputLevel {
+                    level_idx: 2,
+                    level_type: PbLevelType::Nonoverlapping,
+                    table_infos: vec![],
+                },
+            ],
+            target_level: 2,
+            task_type: TaskType::Dynamic,
+            ..Default::default()
+        };
+
+        assert!(trivial_reclaim_task.is_trivial_reclaim());
+        assert!(trivial_reclaim_task.is_trivial_move_task());
+        assert_eq!(trivial_reclaim_task.task_label(), "trivial-space-reclaim");
     }
 }

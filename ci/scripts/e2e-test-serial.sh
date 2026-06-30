@@ -72,6 +72,10 @@ cluster_stop() {
   fi
 }
 
+run_sql() {
+  psql -h localhost -p 4566 -d dev -U root -c "$@"
+}
+
 download_and_prepare_rw "$profile" common
 
 echo "--- Download artifacts"
@@ -83,26 +87,22 @@ chmod +x ./target/debug/risingwave_e2e_extended_mode_test
 echo "--- Install Python Dependencies"
 python3 -m pip install --break-system-packages -r ./e2e_test/requirements.txt
 
+export RUST_LOG="info,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info,risingwave_stream::common::table::state_table=warn,risingwave_storage::hummock::compactor=error,risingwave_hummock_sdk::compaction_group::hummock_version_ext=error,await_tree=error,risingwave_connector::sink::log_store=warn,risingwave_stream::executor::sink=warn,risingwave_meta::barrier::info=error"
+
+echo "--- e2e, $mode, dashboard"
+cluster_start
+risedev slt -p 4566 -d dev './e2e_test/dashboard/**/*.slt'
+cluster_stop
+
 echo "--- e2e, $mode, streaming"
-RUST_LOG="info,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info,risingwave_stream::common::table::state_table=warn" \
 cluster_start
 # Please make sure the regression is expected before increasing the timeout.
 risedev slt -p 4566 -d dev './e2e_test/streaming/**/*.slt' --junit "streaming-${profile}" --label "serial"
-risedev slt -p 4566 -d dev './e2e_test/backfill/sink/different_pk_and_dist_key.slt'
-
-if [[ "$profile" == "ci-release" ]]; then
-  echo "--- e2e, $mode, backfill"
-  # only run in release-mode. It's too slow for dev-mode.
-  risedev slt -p 4566 -d dev './e2e_test/backfill/backfill_order_control.slt'
-  risedev slt -p 4566 -d dev './e2e_test/backfill/backfill_order_control_recovery.slt'
-  risedev slt -p 4566 -d dev './e2e_test/backfill/backfill_progress/test.slt'
-fi
 
 echo "--- Kill cluster"
 cluster_stop
 
 echo "--- e2e, $mode, batch"
-RUST_LOG="info,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info" \
 cluster_start
 risedev slt -p 4566 -d dev './e2e_test/ddl/**/*.slt' --junit "batch-ddl-${profile}" --label "can-use-recover"
 risedev slt -p 4566 -d dev './e2e_test/background_ddl/*.slt' --junit "batch-ddl-${profile}"
@@ -113,6 +113,10 @@ fi
 
 risedev slt -p 4566 -d dev './e2e_test/ttl/ttl.slt'
 risedev slt -p 4566 -d dev './e2e_test/dml/*.slt'
+
+risedev slt -p 4566 -d dev './e2e_test/copy/gen_data.slt'
+diff e2e_test/copy/expected.txt <(run_sql 'copy (select name, id from t order by id) to stdout')
+run_sql 'drop table t'
 
 echo "--- e2e, $mode, misc"
 risedev slt -p 4566 -d dev './e2e_test/misc/**/*.slt'
@@ -127,13 +131,22 @@ python3 ./e2e_test/subscription/main.py
 echo "--- e2e, $mode, Apache Superset"
 risedev slt -p 4566 -d dev './e2e_test/superset/*.slt' --junit "batch-${profile}"
 
+echo "--- e2e, $mode, embedding"
+cargo build -p openai_embedding_service --bin mocked_service
+cargo run -p openai_embedding_service --bin mocked_service &
+MOCKED_EMBEDDING_SERVICE_PID=$!
+# wait for embedding service up
+sleep 3
+risedev slt -p 4566 -d dev './e2e_test/vector_search/**/*.slt'
+kill $MOCKED_EMBEDDING_SERVICE_PID
+
+
 echo "--- Kill cluster"
 cluster_stop
 
 # only run if mode is not single-node or standalone
 if [[ "$mode" != "single-node" && "$mode" != "standalone" ]]; then
   echo "--- e2e, ci-3cn-1fe-with-recovery, error ui"
-  RUST_LOG="info,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info" \
   risedev ci-start ci-3cn-1fe-with-recovery
   risedev slt -p 4566 -d dev './e2e_test/error_ui/simple/**/*.slt'
   risedev slt -p 4566 -d dev -e postgres-extended './e2e_test/error_ui/extended/**/*.slt'
@@ -143,7 +156,6 @@ if [[ "$mode" != "single-node" && "$mode" != "standalone" ]]; then
 fi
 
 echo "--- e2e, $mode, extended query"
-RUST_LOG="info,risingwave_stream=info,risingwave_batch=info,risingwave_storage=info" \
 cluster_start
 risedev slt -p 4566 -d dev -e postgres-extended './e2e_test/extended_mode/**/*.slt'
 RUST_BACKTRACE=1 target/debug/risingwave_e2e_extended_mode_test --host 127.0.0.1 \
@@ -154,9 +166,6 @@ echo "--- Kill cluster"
 cluster_stop
 
 if [[ "$mode" == "standalone" ]]; then
-  run_sql() {
-    psql -h localhost -p 4566 -d dev -U root -c "$@"
-  }
   compactor_is_online() {
     set +e
     grep -q "risingwave_cmd_all::standalone: starting compactor-node thread" "${PREFIX_LOG}/standalone.log"

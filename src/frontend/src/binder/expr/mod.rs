@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,8 +27,10 @@ use risingwave_sqlparser::ast::{
 use crate::binder::Binder;
 use crate::binder::expr::function::is_sys_function_without_args;
 use crate::error::{ErrorCode, Result, RwError};
-use crate::expr::{Expr as _, ExprImpl, ExprType, FunctionCall, InputRef, Parameter, SubqueryKind};
-use crate::handler::create_sql_function::SQL_UDF_PATTERN;
+use crate::expr::{
+    Expr as _, ExprImpl, ExprRewriter as _, ExprType, FunctionCall, InputRef,
+    InputRefDepthRewriter, Parameter, SubqueryKind,
+};
 
 mod binary_op;
 mod column;
@@ -94,7 +96,7 @@ impl Binder {
                     // Currently, the generated columns are not supported yet. So the ident here should only be one of the following
                     // - `headers`
                     // - secret name
-                    // - the name of the payload column
+                    // - the identifier bound to the raw webhook payload
                     // TODO(Kexiang): Generated columns or INCLUDE clause should be supported.
                     if ident.real_value() == *"headers" {
                         Ok(InputRef::new(0, DataType::Jsonb).into())
@@ -102,7 +104,7 @@ impl Binder {
                         && ident.real_value() == *ctx.secret_name.as_ref().unwrap()
                     {
                         Ok(InputRef::new(1, DataType::Varchar).into())
-                    } else if ident.real_value() == ctx.column_name {
+                    } else if ident.real_value() == ctx.payload_name {
                         Ok(InputRef::new(2, DataType::Bytea).into())
                     } else {
                         Err(
@@ -276,22 +278,36 @@ impl Binder {
                 false => non_const_exprs.push(expr),
             }
         }
-        let mut ret = FunctionCall::new(ExprType::In, bound_expr_list)?.into();
+
+        let mut ret = if bound_expr_list.len() == 1 {
+            None
+        } else {
+            Some(FunctionCall::new(ExprType::In, bound_expr_list)?.into())
+        };
         // Non-const exprs are not part of IN-expr in backend and rewritten into OR-Equal-exprs.
         for expr in non_const_exprs {
-            ret = FunctionCall::new(
-                ExprType::Or,
-                vec![
-                    ret,
-                    FunctionCall::new(ExprType::Equal, vec![left.clone(), expr])?.into(),
-                ],
-            )?
-            .into();
+            if let Some(inner_ret) = ret {
+                ret = Some(
+                    FunctionCall::new(
+                        ExprType::Or,
+                        vec![
+                            inner_ret,
+                            FunctionCall::new(ExprType::Equal, vec![left.clone(), expr])?.into(),
+                        ],
+                    )?
+                    .into(),
+                );
+            } else {
+                ret = Some(FunctionCall::new(ExprType::Equal, vec![left.clone(), expr])?.into());
+            }
         }
         if negated {
-            Ok(FunctionCall::new_unchecked(ExprType::Not, vec![ret], DataType::Boolean).into())
+            Ok(
+                FunctionCall::new_unchecked(ExprType::Not, vec![ret.unwrap()], DataType::Boolean)
+                    .into(),
+            )
         } else {
-            Ok(ret)
+            Ok(ret.unwrap())
         }
     }
 
@@ -437,21 +453,59 @@ impl Binder {
         FunctionCall::new(ExprType::Overlay, args).map(|f| f.into())
     }
 
+    fn is_binding_inline_sql_udf(&self) -> bool {
+        self.context.sql_udf_arguments.is_some()
+    }
+
+    /// Returns whether we're binding SQL UDF by checking if any of the upper subquery context has
+    /// `sql_udf_arguments` set.
+    fn is_binding_subquery_sql_udf(&self) -> bool {
+        self.upper_subquery_contexts
+            .iter()
+            .any(|(context, _)| context.sql_udf_arguments.is_some())
+    }
+
+    /// Bind a parameter for SQL UDF.
+    fn bind_sql_udf_parameter(&mut self, name: &str) -> Result<ExprImpl> {
+        for (depth, context) in std::iter::once(&self.context)
+            .chain((self.upper_subquery_contexts.iter().rev()).map(|(context, _)| context))
+            .enumerate()
+        {
+            // Only lookup the first non-empty udf context. If the parameter is not found in the
+            // current context, we will continue to the upper context.
+            if let Some(args) = &context.sql_udf_arguments {
+                if let Some(expr) = args.get(name) {
+                    // The arguments recorded in the context is relative to the that context.
+                    // We need to shift the depth to the current context.
+                    let mut rewriter = InputRefDepthRewriter::new(depth);
+                    return Ok(rewriter.rewrite_expr(expr.clone()));
+                } else {
+                    // A UDF cannot access parameters from outer UDFs. Do not continue but directly
+                    // return an error.
+                    break;
+                }
+            }
+        }
+
+        Err(ErrorCode::BindError(format!(
+            "failed to find {} parameter {name}",
+            if name.starts_with('$') {
+                "unnamed"
+            } else {
+                "named"
+            }
+        ))
+        .into())
+    }
+
     fn bind_parameter(&mut self, index: u64) -> Result<ExprImpl> {
         // Special check for sql udf
         // Note: This is specific to sql udf with unnamed parameters, since the
         // parameters will be parsed and treated as `Parameter`.
         // For detailed explanation, consider checking `bind_column`.
-        if self.udf_context.global_count() != 0 {
-            if let Some(expr) = self.udf_context.get_expr(&format!("${index}")) {
-                return Ok(expr.clone());
-            }
-            // Same as `bind_column`, the error message here
-            // help with hint display when invalid definition occurs
-            return Err(ErrorCode::BindError(format!(
-                "{SQL_UDF_PATTERN} failed to find unnamed parameter ${index}"
-            ))
-            .into());
+        if self.is_binding_inline_sql_udf() || self.is_binding_subquery_sql_udf() {
+            let column_name = format!("${index}");
+            return self.bind_sql_udf_parameter(&column_name);
         }
 
         Ok(Parameter::new(index, self.param_types.clone()).into())
@@ -973,8 +1027,8 @@ impl Binder {
 
     pub fn bind_cast_inner(&mut self, expr: &Expr, data_type: &DataType) -> Result<ExprImpl> {
         match (expr, data_type) {
-            (Expr::Array(Array { elem: expr, .. }), DataType::List(element_type)) => {
-                self.bind_array_cast(expr, element_type)
+            (Expr::Array(Array { elem: expr, .. }), DataType::List(list_type)) => {
+                self.bind_array_cast(expr, list_type.elem())
             }
             (Expr::Map { entries }, DataType::Map(m)) => self.bind_map_cast(entries, m),
             (expr, data_type) => {
@@ -1025,7 +1079,7 @@ pub fn bind_data_type(data_type: &AstDataType) -> Result<DataType> {
         AstDataType::Timestamp(false) => DataType::Timestamp,
         AstDataType::Timestamp(true) => DataType::Timestamptz,
         AstDataType::Interval => DataType::Interval,
-        AstDataType::Array(datatype) => DataType::List(Box::new(bind_data_type(datatype)?)),
+        AstDataType::Array(datatype) => DataType::list(bind_data_type(datatype)?),
         AstDataType::Char(..) => {
             bail_not_implemented!("CHAR is not supported, please use VARCHAR instead")
         }

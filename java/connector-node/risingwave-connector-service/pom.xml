@@ -15,9 +15,9 @@
     <artifactId>risingwave-connector-service</artifactId>
 
     <properties>
-        <maven.compiler.source>11</maven.compiler.source>
+        <maven.compiler.source>21</maven.compiler.source>
         <file.encoding>UTF-8</file.encoding>
-        <maven.compiler.target>11</maven.compiler.target>
+        <maven.compiler.target>21</maven.compiler.target>
         <maven.javadoc.skip>true</maven.javadoc.skip>
     </properties>
 
@@ -25,6 +25,27 @@
         <dependency>
             <groupId>com.risingwave</groupId>
             <artifactId>proto</artifactId>
+        </dependency>
+        <!-- Ensure all grpc-* artifacts are aligned (avoid mixing versions pulled by other deps). -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-context</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-protobuf-lite</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-util</artifactId>
         </dependency>
         <dependency>
             <groupId>com.risingwave</groupId>
@@ -109,6 +130,11 @@
         <dependency>
             <groupId>com.risingwave</groupId>
             <artifactId>risingwave-sink-cassandra</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.risingwave</groupId>
+            <artifactId>risingwave-jdbc-runner</artifactId>
             <scope>provided</scope>
         </dependency>
     </dependencies>

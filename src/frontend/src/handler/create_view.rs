@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ use super::RwPgResponse;
 use crate::binder::Binder;
 use crate::error::Result;
 use crate::handler::HandlerArgs;
+use crate::handler::util::reject_internal_table_dependencies;
 use crate::optimizer::OptimizerContext;
 
 pub async fn handle_create_view(
@@ -50,19 +51,23 @@ pub async fn handle_create_view(
     }
 
     // plan the query to validate it and resolve dependencies
-    let (dependent_relations, schema) = {
+    let (dependent_relations, dependent_secrets, schema) = {
         let context = OptimizerContext::from_handler_args(handler_args);
-        let super::query::BatchQueryPlanResult {
+        let super::query::RwBatchQueryPlanResult {
             schema,
             dependent_relations,
+            dependent_secrets,
             ..
         } = super::query::gen_batch_plan_by_statement(
             &session,
             context.into(),
             Statement::Query(Box::new(query.clone())),
-        )?;
+        )?
+        .unwrap_rw()?;
 
-        (dependent_relations, schema)
+        reject_internal_table_dependencies(&session, &dependent_relations, "CREATE VIEW")?;
+
+        (dependent_relations, dependent_secrets, schema)
     };
 
     let columns = if columns.is_empty() {
@@ -96,7 +101,7 @@ pub async fn handle_create_view(
     }
 
     let view = PbView {
-        id: 0,
+        id: 0.into(),
         schema_id,
         database_id,
         name: view_name,
@@ -104,6 +109,8 @@ pub async fn handle_create_view(
         owner: session.user_id(),
         sql: format!("{}", query),
         columns: columns.into_iter().map(|f| f.to_prost()).collect(),
+        created_at_epoch: None,
+        created_at_cluster_version: None,
     };
 
     let catalog_writer = session.catalog_writer()?;
@@ -112,7 +119,12 @@ pub async fn handle_create_view(
             view,
             dependent_relations
                 .into_iter()
-                .map(|t| t.table_id)
+                .chain(
+                    dependent_secrets
+                        .iter()
+                        .copied()
+                        .map(|id| id.as_object_id()),
+                )
                 .collect(),
         )
         .await?;

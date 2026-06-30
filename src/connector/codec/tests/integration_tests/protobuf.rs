@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -165,7 +165,7 @@ fn test_simple_schema() -> anyhow::Result<()> {
             Borrowed(Utf8("test address"))
             Borrowed(Utf8("test city"))
             Owned(Int64(456))
-            Owned(Float32(OrderedFloat(1.2345)))
+            Owned(Float32(1.2345))
             Borrowed(Utf8("2021-01-01"))"#]],
     );
 
@@ -249,200 +249,212 @@ fn test_any_schema() -> anyhow::Result<()> {
     {
         let value1 = DynamicMessage::decode(message_descriptor.clone(), ANY_DATA_1).unwrap();
         expect![[r#"
-        [
-            I32(
-                12345,
-            ),
-            Message(
-                DynamicMessage {
-                    desc: MessageDescriptor {
-                        name: "Any",
-                        full_name: "google.protobuf.Any",
-                        is_map_entry: false,
-                        fields: [
-                            FieldDescriptor {
-                                name: "type_url",
-                                full_name: "google.protobuf.Any.type_url",
-                                json_name: "typeUrl",
-                                number: 1,
-                                kind: string,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                            FieldDescriptor {
-                                name: "value",
-                                full_name: "google.protobuf.Any.value",
-                                json_name: "value",
-                                number: 2,
-                                kind: bytes,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                        ],
-                        oneofs: [],
-                    },
-                    fields: DynamicMessageFieldSet {
-                        fields: {
-                            1: Value(
-                                String(
-                                    "type.googleapis.com/test.Int32Value",
+            [
+                I32(
+                    12345,
+                ),
+                Message(
+                    DynamicMessage {
+                        desc: MessageDescriptor {
+                            name: "Any",
+                            full_name: "google.protobuf.Any",
+                            is_map_entry: false,
+                            fields: [
+                                FieldDescriptor {
+                                    name: "type_url",
+                                    full_name: "google.protobuf.Any.type_url",
+                                    json_name: "typeUrl",
+                                    number: 1,
+                                    kind: string,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: String(
+                                        "",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                                FieldDescriptor {
+                                    name: "value",
+                                    full_name: "google.protobuf.Any.value",
+                                    json_name: "value",
+                                    number: 2,
+                                    kind: bytes,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: Bytes(
+                                        b"",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                            ],
+                            oneofs: [],
+                        },
+                        fields: DynamicMessageFieldSet {
+                            fields: {
+                                1: Value(
+                                    String(
+                                        "type.googleapis.com/test.Int32Value",
+                                    ),
                                 ),
-                            ),
-                            2: Value(
-                                Bytes(
-                                    b"\x08\xd2\xfe\x06",
+                                2: Value(
+                                    Bytes(
+                                        b"\x08\xd2\xfe\x06",
+                                    ),
                                 ),
-                            ),
+                            },
                         },
                     },
-                },
-            ),
-        ]
-    "#]]
+                ),
+            ]
+        "#]]
         .assert_debug_eq(&value1.fields().map(|f| f.1).collect_vec());
 
         let value2 = DynamicMessage::decode(message_descriptor.clone(), ANY_DATA_2).unwrap();
         expect![[r#"
-        [
-            I32(
-                12345,
-            ),
-            Message(
-                DynamicMessage {
-                    desc: MessageDescriptor {
-                        name: "Any",
-                        full_name: "google.protobuf.Any",
-                        is_map_entry: false,
-                        fields: [
-                            FieldDescriptor {
-                                name: "type_url",
-                                full_name: "google.protobuf.Any.type_url",
-                                json_name: "typeUrl",
-                                number: 1,
-                                kind: string,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                            FieldDescriptor {
-                                name: "value",
-                                full_name: "google.protobuf.Any.value",
-                                json_name: "value",
-                                number: 2,
-                                kind: bytes,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                        ],
-                        oneofs: [],
-                    },
-                    fields: DynamicMessageFieldSet {
-                        fields: {
-                            1: Value(
-                                String(
-                                    "type.googleapis.com/test.AnyValue",
+            [
+                I32(
+                    12345,
+                ),
+                Message(
+                    DynamicMessage {
+                        desc: MessageDescriptor {
+                            name: "Any",
+                            full_name: "google.protobuf.Any",
+                            is_map_entry: false,
+                            fields: [
+                                FieldDescriptor {
+                                    name: "type_url",
+                                    full_name: "google.protobuf.Any.type_url",
+                                    json_name: "typeUrl",
+                                    number: 1,
+                                    kind: string,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: String(
+                                        "",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                                FieldDescriptor {
+                                    name: "value",
+                                    full_name: "google.protobuf.Any.value",
+                                    json_name: "value",
+                                    number: 2,
+                                    kind: bytes,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: Bytes(
+                                        b"",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                            ],
+                            oneofs: [],
+                        },
+                        fields: DynamicMessageFieldSet {
+                            fields: {
+                                1: Value(
+                                    String(
+                                        "type.googleapis.com/test.AnyValue",
+                                    ),
                                 ),
-                            ),
-                            2: Value(
-                                Bytes(
-                                    b"\n0\n$type.googleapis.com/test.StringValue\x12\x08\n\x06114514\x12+\n#type.googleapis.com/test.Int32Value\x12\x04\x08\xd2\xfe\x06",
+                                2: Value(
+                                    Bytes(
+                                        b"\n0\n$type.googleapis.com/test.StringValue\x12\x08\n\x06114514\x12+\n#type.googleapis.com/test.Int32Value\x12\x04\x08\xd2\xfe\x06",
+                                    ),
                                 ),
-                            ),
+                            },
                         },
                     },
-                },
-            ),
-        ]
-    "#]]
+                ),
+            ]
+        "#]]
     .assert_debug_eq(&value2.fields().map(|f| f.1).collect_vec());
 
         let value3 = DynamicMessage::decode(message_descriptor.clone(), ANY_DATA_INVALID).unwrap();
         expect![[r#"
-        [
-            I32(
-                12345,
-            ),
-            Message(
-                DynamicMessage {
-                    desc: MessageDescriptor {
-                        name: "Any",
-                        full_name: "google.protobuf.Any",
-                        is_map_entry: false,
-                        fields: [
-                            FieldDescriptor {
-                                name: "type_url",
-                                full_name: "google.protobuf.Any.type_url",
-                                json_name: "typeUrl",
-                                number: 1,
-                                kind: string,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                            FieldDescriptor {
-                                name: "value",
-                                full_name: "google.protobuf.Any.value",
-                                json_name: "value",
-                                number: 2,
-                                kind: bytes,
-                                cardinality: Optional,
-                                containing_oneof: None,
-                                default_value: None,
-                                is_group: false,
-                                is_list: false,
-                                is_map: false,
-                                is_packed: false,
-                                supports_presence: false,
-                            },
-                        ],
-                        oneofs: [],
-                    },
-                    fields: DynamicMessageFieldSet {
-                        fields: {
-                            1: Value(
-                                String(
-                                    "type.googleapis.com/test.StringXalue",
+            [
+                I32(
+                    12345,
+                ),
+                Message(
+                    DynamicMessage {
+                        desc: MessageDescriptor {
+                            name: "Any",
+                            full_name: "google.protobuf.Any",
+                            is_map_entry: false,
+                            fields: [
+                                FieldDescriptor {
+                                    name: "type_url",
+                                    full_name: "google.protobuf.Any.type_url",
+                                    json_name: "typeUrl",
+                                    number: 1,
+                                    kind: string,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: String(
+                                        "",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                                FieldDescriptor {
+                                    name: "value",
+                                    full_name: "google.protobuf.Any.value",
+                                    json_name: "value",
+                                    number: 2,
+                                    kind: bytes,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: Bytes(
+                                        b"",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                            ],
+                            oneofs: [],
+                        },
+                        fields: DynamicMessageFieldSet {
+                            fields: {
+                                1: Value(
+                                    String(
+                                        "type.googleapis.com/test.StringXalue",
+                                    ),
                                 ),
-                            ),
-                            2: Value(
-                                Bytes(
-                                    b"\n\x08John Doe",
+                                2: Value(
+                                    Bytes(
+                                        b"\n\x08John Doe",
+                                    ),
                                 ),
-                            ),
+                            },
                         },
                     },
-                },
-            ),
-        ]
-    "#]]
+                ),
+            ]
+        "#]]
         .assert_debug_eq(&value3.fields().map(|f| f.1).collect_vec());
     }
 
@@ -610,8 +622,8 @@ fn test_all_types() -> anyhow::Result<()> {
                 map_enum_field: Map(Int32,Varchar),
             ]"#]],
         expect![[r#"
-            Owned(Float64(OrderedFloat(1.2345)))
-            Owned(Float32(OrderedFloat(1.2345)))
+            Owned(Float64(1.2345))
+            Owned(Float32(1.2345))
             Owned(Int32(42))
             Owned(Int64(1234567890))
             Owned(Int64(98765))
@@ -637,9 +649,9 @@ fn test_all_types() -> anyhow::Result<()> {
                 Int32(4),
                 Int32(5),
             ])
-            Owned(Utf8(""))
+            Owned(null)
             Owned(Int32(123))
-            Owned(Utf8("DEFAULT"))
+            Owned(null)
             Owned([
                 StructValue(
                     Utf8("key1"),

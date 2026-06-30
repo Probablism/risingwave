@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,6 +52,7 @@ impl Binder {
                 .iter()
                 .map(|f| (false, f.clone())),
             format!("{}_{}", UNNAMED_SUBQUERY, sub_query_id),
+            None,
             alias,
         )?;
         Ok(BoundSubquery { query, lateral })

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ use itertools::Itertools;
 use openssl::ssl::{SslAcceptor, SslContext, SslContextRef, SslMethod};
 use risingwave_common::types::DataType;
 use risingwave_common::util::deployment::Deployment;
+use risingwave_common::util::env_var::env_var_is_true;
 use risingwave_common::util::panic::FutureCatchUnwindExt;
 use risingwave_common::util::query_log::*;
 use risingwave_common::{PG_VERSION, SERVER_ENCODING, STANDARD_CONFORMING_STRINGS};
@@ -41,6 +42,7 @@ use tokio_openssl::SslStream;
 use tracing::Instrument;
 
 use crate::error::{PsqlError, PsqlResult};
+use crate::error_or_notice::Severity;
 use crate::memory_manager::{MessageMemoryGuard, MessageMemoryManagerRef};
 use crate::net::AddressRef;
 use crate::pg_extended::ResultCache;
@@ -57,13 +59,7 @@ use crate::types::Format;
 static RW_QUERY_LOG_TRUNCATE_LEN: LazyLock<usize> =
     LazyLock::new(|| match std::env::var("RW_QUERY_LOG_TRUNCATE_LEN") {
         Ok(len) if len.parse::<usize>().is_ok() => len.parse::<usize>().unwrap(),
-        _ => {
-            if cfg!(debug_assertions) {
-                65536
-            } else {
-                1024
-            }
-        }
+        _ => 65536,
     });
 
 tokio::task_local! {
@@ -88,10 +84,12 @@ where
     session: Option<Arc<SM::Session>>,
 
     result_cache: HashMap<String, ResultCache<<SM::Session as Session>::ValuesStream>>,
-    unnamed_prepare_statement: Option<<SM::Session as Session>::PreparedStatement>,
-    prepare_statement_store: HashMap<String, <SM::Session as Session>::PreparedStatement>,
-    unnamed_portal: Option<<SM::Session as Session>::Portal>,
-    portal_store: HashMap<String, <SM::Session as Session>::Portal>,
+    unnamed_prepare_statement:
+        Option<PreparedStatementData<<SM::Session as Session>::PreparedStatement>>,
+    prepare_statement_store:
+        HashMap<String, PreparedStatementData<<SM::Session as Session>::PreparedStatement>>,
+    unnamed_portal: Option<PortalData<<SM::Session as Session>::Portal>>,
+    portal_store: HashMap<String, PortalData<<SM::Session as Session>::Portal>>,
     // Used to store the dependency of portal and prepare statement.
     // When we close a prepare statement, we need to close all the portals that depend on it.
     statement_portal_dependency: HashMap<String, Vec<String>>,
@@ -99,6 +97,9 @@ where
     // Used for ssl connection.
     // If None, not expected to build ssl connection (panic).
     tls_context: Option<SslContext>,
+
+    // TLS configuration including SSL enforcement setting
+    tls_config: Option<TlsConfig>,
 
     // Used in extended query protocol. When encounter error in extended query, we need to ignore
     // the following message util sync message.
@@ -118,14 +119,43 @@ pub struct TlsConfig {
     pub cert: String,
     /// The path to the TLS key.
     pub key: String,
+    /// Whether to enforce SSL connections (reject non-SSL clients).
+    pub enforce_ssl: bool,
 }
 
 impl TlsConfig {
-    pub fn new_default() -> Option<Self> {
-        let cert = std::env::var("RW_SSL_CERT").ok()?;
-        let key = std::env::var("RW_SSL_KEY").ok()?;
-        tracing::info!("RW_SSL_CERT={}, RW_SSL_KEY={}", cert, key);
-        Some(Self { cert, key })
+    pub fn new_default() -> anyhow::Result<Option<Self>> {
+        let cert = std::env::var("RW_SSL_CERT").ok();
+        let key = std::env::var("RW_SSL_KEY").ok();
+        let enforce_ssl = env_var_is_true("RW_SSL_ENFORCE");
+
+        if cert.is_some() ^ key.is_some() {
+            return Err(anyhow::anyhow!(
+                "RW_SSL_CERT and RW_SSL_KEY must be set together"
+            ));
+        }
+
+        if enforce_ssl && cert.is_none() {
+            return Err(anyhow::anyhow!(
+                "RW_SSL_ENFORCE requires RW_SSL_CERT and RW_SSL_KEY to be set"
+            ));
+        }
+
+        let (Some(cert), Some(key)) = (cert, key) else {
+            return Ok(None);
+        };
+
+        tracing::info!(
+            "RW_SSL_CERT={}, RW_SSL_KEY={}, RW_SSL_ENFORCE={}",
+            cert,
+            key,
+            enforce_ssl
+        );
+        Ok(Some(Self {
+            cert,
+            key,
+            enforce_ssl,
+        }))
     }
 }
 
@@ -147,6 +177,18 @@ enum PgProtocolState {
     Regular,
 }
 
+#[derive(Clone)]
+struct PreparedStatementData<S> {
+    statement: S,
+    sql: Arc<str>,
+}
+
+#[derive(Clone)]
+struct PortalData<P> {
+    portal: P,
+    sql: Arc<str>,
+}
+
 /// Truncate 0 from C string in Bytes and stringify it (returns slice, no allocations).
 ///
 /// PG protocol strings are always C strings.
@@ -159,8 +201,7 @@ pub fn cstr_to_str(b: &Bytes) -> Result<&str, Utf8Error> {
     std::str::from_utf8(without_null)
 }
 
-/// Record `sql` in the current tracing span.
-fn record_sql_in_span(
+fn get_redacted_and_truncated_sql(
     sql: &str,
     redact_sql_option_keywords: Option<RedactSqlOptionKeywordsRef>,
 ) -> String {
@@ -172,11 +213,25 @@ fn record_sql_in_span(
         sql.to_owned()
     };
     let truncated = truncated_fmt::TruncatedFmt(&redacted_sql, *RW_QUERY_LOG_TRUNCATE_LEN);
-    tracing::Span::current().record("sql", tracing::field::display(&truncated));
     truncated.to_string()
 }
 
-/// Redacts SQL options. Data in DML is not redacted.
+/// Record `sql` in the current tracing span.
+fn record_sql_in_span(
+    sql: &str,
+    redact_sql_option_keywords: Option<RedactSqlOptionKeywordsRef>,
+    span: &mut tracing::Span,
+) {
+    let redacted_and_truncated_sql =
+        get_redacted_and_truncated_sql(sql, redact_sql_option_keywords);
+    span.record("sql", tracing::field::display(&redacted_and_truncated_sql));
+}
+
+fn record_user_in_span(user: &str, span: &mut tracing::Span) {
+    span.record("user", tracing::field::display(user));
+}
+
+/// Redacts sensitive SQL fields. Data in DML is not redacted.
 fn redact_sql(sql: &str, keywords: RedactSqlOptionKeywordsRef) -> String {
     match Parser::parse_sql(sql) {
         Ok(sqls) => sqls
@@ -219,6 +274,7 @@ where
             tls_context: tls_config
                 .as_ref()
                 .and_then(|e| build_ssl_ctx_from_config(e).ok()),
+            tls_config,
             result_cache: Default::default(),
             unnamed_prepare_statement: Default::default(),
             prepare_statement_store: Default::default(),
@@ -245,7 +301,7 @@ where
                 notice_fut = Some(Box::pin(async move {
                     loop {
                         let notice = session.next_notice().await;
-                        if let Err(e) = stream.write(&BeMessage::NoticeResponse(&notice)).await {
+                        if let Err(e) = stream.write(BeMessage::NoticeResponse(&notice)).await {
                             tracing::error!(error = %e.as_report(), notice, "failed to send notice");
                         }
                     }
@@ -304,13 +360,34 @@ where
             _ => return tracing::Span::none(),
         };
 
-        tracing::info_span!(
+        let mut span = tracing::info_span!(
             target: PGWIRE_ROOT_SPAN_TARGET,
             "handle_query",
             mode,
             session_id,
-            sql = tracing::field::Empty, // record SQL later in each `process` call
-        )
+            sql = tracing::field::Empty,
+            user = tracing::field::Empty,
+        );
+        match msg {
+            FeMessage::Execute(execute_msg) => {
+                if let Ok(portal_name) = cstr_to_str(&execute_msg.portal_name)
+                    && let Ok(sql) = self.get_portal_sql(portal_name)
+                {
+                    record_sql_in_span(&sql, self.redact_sql_option_keywords.clone(), &mut span);
+                }
+            }
+            _ => {
+                if let Ok(sql) = msg.get_sql()
+                    && let Some(sql) = sql
+                {
+                    record_sql_in_span(sql, self.redact_sql_option_keywords.clone(), &mut span);
+                }
+            }
+        }
+        if let Some(current_session) = self.session.as_ref() {
+            record_user_in_span(&current_session.user(), &mut span);
+        }
+        span
     }
 
     /// Return type `Option<()>` is essentially a bool, but allows `?` for early return.
@@ -374,6 +451,13 @@ where
 
         // Query log.
         let fut = async move {
+            if !tracing::Span::current().is_none() {
+                tracing::info!(
+                    target: PGWIRE_QUERY_LOG,
+                    status = "started",
+                );
+            }
+
             let start = Instant::now();
             let result = fut.await;
             let elapsed = start.elapsed();
@@ -429,7 +513,13 @@ where
 
                     PsqlError::StartupError(_) | PsqlError::PasswordError => {
                         self.stream
-                            .write_no_flush(&BeMessage::ErrorResponse(Box::new(e)))
+                            .write_no_flush(BeMessage::ErrorResponse {
+                                error: &e,
+                                // At this time we're not in a session, use compact error message for
+                                // better alignment with Postgres' UI.
+                                pretty: false,
+                                severity: Some(Severity::Fatal),
+                            })
                             .ok()?;
                         let _ = self.stream.flush().await;
                         return None;
@@ -437,14 +527,22 @@ where
 
                     PsqlError::SimpleQueryError(_) | PsqlError::ServerThrottle(_) => {
                         self.stream
-                            .write_no_flush(&BeMessage::ErrorResponse(Box::new(e)))
+                            .write_no_flush(BeMessage::ErrorResponse {
+                                error: &e,
+                                pretty: true,
+                                severity: None,
+                            })
                             .ok()?;
                         self.ready_for_query().ok()?;
                     }
 
                     PsqlError::IdleInTxnTimeout | PsqlError::Panic(_) => {
                         self.stream
-                            .write_no_flush(&BeMessage::ErrorResponse(Box::new(e)))
+                            .write_no_flush(BeMessage::ErrorResponse {
+                                error: &e,
+                                pretty: true,
+                                severity: None,
+                            })
                             .ok()?;
                         let _ = self.stream.flush().await;
 
@@ -459,7 +557,11 @@ where
                     | PsqlError::ExtendedPrepareError(_)
                     | PsqlError::ExtendedExecuteError(_) => {
                         self.stream
-                            .write_no_flush(&BeMessage::ErrorResponse(Box::new(e)))
+                            .write_no_flush(BeMessage::ErrorResponse {
+                                error: &e,
+                                pretty: true,
+                                severity: None,
+                            })
                             .ok()?;
                     }
                 }
@@ -482,7 +584,7 @@ where
         match msg {
             FeMessage::Gss => self.process_gss_msg().await?,
             FeMessage::Ssl => self.process_ssl_msg().await?,
-            FeMessage::Startup(msg) => self.process_startup_msg(msg)?,
+            FeMessage::Startup(msg) => self.process_startup_msg(msg).await?,
             FeMessage::Password(msg) => self.process_password_msg(msg).await?,
             FeMessage::Query(query_msg) => {
                 let sql = Arc::from(query_msg.get_sql()?);
@@ -582,7 +684,7 @@ where
 
     /// Writes a `ReadyForQuery` message to the client without flushing.
     fn ready_for_query(&mut self) -> io::Result<()> {
-        self.stream.write_no_flush(&BeMessage::ReadyForQuery(
+        self.stream.write_no_flush(BeMessage::ReadyForQuery(
             self.session
                 .as_ref()
                 .map(|s| s.transaction_status())
@@ -592,7 +694,7 @@ where
 
     async fn process_gss_msg(&mut self) -> PsqlResult<()> {
         // We don't support GSSAPI, so we just say no gracefully.
-        self.stream.write(&BeMessage::EncryptionResponseNo).await?;
+        self.stream.write(BeMessage::EncryptionResponseNo).await?;
         Ok(())
     }
 
@@ -600,17 +702,27 @@ where
         if let Some(context) = self.tls_context.as_ref() {
             // If got and ssl context, say yes for ssl connection.
             // Construct ssl stream and replace with current one.
-            self.stream.write(&BeMessage::EncryptionResponseSsl).await?;
+            self.stream.write(BeMessage::EncryptionResponseSsl).await?;
             self.stream.upgrade_to_ssl(context).await?;
         } else {
             // If no, say no for encryption.
-            self.stream.write(&BeMessage::EncryptionResponseNo).await?;
+            self.stream.write(BeMessage::EncryptionResponseNo).await?;
         }
 
         Ok(())
     }
 
-    fn process_startup_msg(&mut self, msg: FeStartupMessage) -> PsqlResult<()> {
+    async fn process_startup_msg(&mut self, msg: FeStartupMessage) -> PsqlResult<()> {
+        // Check SSL enforcement: if SSL is enforced but connection is not using SSL, reject
+        if let Some(ref tls_config) = self.tls_config
+            && tls_config.enforce_ssl
+            && !self.stream.is_ssl_connection().await
+        {
+            return Err(PsqlError::StartupError(
+                "SSL connection is required but not established".into(),
+            ));
+        }
+
         let db_name = msg
             .config
             .get("database")
@@ -625,26 +737,38 @@ where
         let session = self
             .session_mgr
             .connect(&db_name, &user_name, self.peer_addr.clone())
-            .map_err(PsqlError::StartupError)?;
+            .map_err(|e| PsqlError::StartupError(e.into()))?;
 
+        if let Some(options) = msg.config.get("options") {
+            for (key, value) in parse_options(options)? {
+                session
+                    .set_config(&key, value)
+                    .map_err(|e| PsqlError::StartupError(e.into()))?;
+            }
+        }
+        // dedicated `application_name` has higher priority than `options`
         let application_name = msg.config.get("application_name");
         if let Some(application_name) = application_name {
             session
                 .set_config("application_name", application_name.clone())
-                .map_err(PsqlError::StartupError)?;
+                .map_err(|e| PsqlError::StartupError(e.into()))?;
         }
 
         match session.user_authenticator() {
             UserAuthenticator::None => {
-                self.stream.write_no_flush(&BeMessage::AuthenticationOk)?;
+                self.stream.write_no_flush(BeMessage::AuthenticationOk)?;
 
                 // Cancel request need this for identify and verification. According to postgres
                 // doc, it should be written to buffer after receive AuthenticationOk.
                 self.stream
-                    .write_no_flush(&BeMessage::BackendKeyData(session.id()))?;
+                    .write_no_flush(BeMessage::BackendKeyData(session.id()))?;
 
-                self.stream.write_no_flush(&BeMessage::ParameterStatus(
-                    BeParameterStatusMessage::TimeZone(&session.get_config("timezone")?),
+                self.stream.write_no_flush(BeMessage::ParameterStatus(
+                    BeParameterStatusMessage::TimeZone(
+                        &session
+                            .get_config("timezone")
+                            .map_err(|e| PsqlError::StartupError(e.into()))?,
+                    ),
                 ))?;
                 self.stream
                     .write_parameter_status_msg_no_flush(&ParameterStatus {
@@ -652,13 +776,15 @@ where
                     })?;
                 self.ready_for_query()?;
             }
-            UserAuthenticator::ClearText(_) | UserAuthenticator::OAuth(_) => {
+            UserAuthenticator::ClearText(_)
+            | UserAuthenticator::OAuth { .. }
+            | UserAuthenticator::Ldap(..) => {
                 self.stream
-                    .write_no_flush(&BeMessage::AuthenticationCleartextPassword)?;
+                    .write_no_flush(BeMessage::AuthenticationCleartextPassword)?;
             }
             UserAuthenticator::Md5WithSalt { salt, .. } => {
                 self.stream
-                    .write_no_flush(&BeMessage::AuthenticationMd5Password(salt))?;
+                    .write_no_flush(BeMessage::AuthenticationMd5Password(salt))?;
             }
         }
 
@@ -671,9 +797,12 @@ where
         let session = self.session.as_ref().unwrap();
         let authenticator = session.user_authenticator();
         authenticator.authenticate(&msg.password).await?;
-        self.stream.write_no_flush(&BeMessage::AuthenticationOk)?;
-        self.stream.write_no_flush(&BeMessage::ParameterStatus(
-            BeParameterStatusMessage::TimeZone(&session.get_config("timezone")?),
+        self.stream.write_no_flush(BeMessage::AuthenticationOk)?;
+        let timezone = session
+            .get_config("timezone")
+            .map_err(|e| PsqlError::StartupError(e.into()))?;
+        self.stream.write_no_flush(BeMessage::ParameterStatus(
+            BeParameterStatusMessage::TimeZone(&timezone),
         ))?;
         self.stream
             .write_parameter_status_msg_no_flush(&ParameterStatus::default())?;
@@ -692,7 +821,8 @@ where
     }
 
     async fn process_query_msg(&mut self, sql: Arc<str>) -> PsqlResult<()> {
-        let truncated_sql = record_sql_in_span(&sql, self.redact_sql_option_keywords.clone());
+        let truncated_sql =
+            get_redacted_and_truncated_sql(&sql, self.redact_sql_option_keywords.clone());
         let session = self.session.clone().unwrap();
 
         session.check_idle_in_transaction_timeout()?;
@@ -712,7 +842,7 @@ where
         // The following inner_process_query_msg_one_stmt can be slow. Release potential large String early.
         drop(sql);
         if stmts.is_empty() {
-            self.stream.write_no_flush(&BeMessage::EmptyQueryResponse)?;
+            self.stream.write_no_flush(BeMessage::EmptyQueryResponse)?;
         }
 
         // Execute multiple statements in simple query. KISS later.
@@ -739,33 +869,55 @@ where
         // Take all remaining notices (if any) and send them before `CommandComplete`.
         while let Some(notice) = session.next_notice().now_or_never() {
             self.stream
-                .write_no_flush(&BeMessage::NoticeResponse(&notice))?;
+                .write_no_flush(BeMessage::NoticeResponse(&notice))?;
         }
 
-        let mut res = res.map_err(PsqlError::SimpleQueryError)?;
+        let mut res = res.map_err(|e| PsqlError::SimpleQueryError(e.into()))?;
 
         for notice in res.notices() {
             self.stream
-                .write_no_flush(&BeMessage::NoticeResponse(notice))?;
+                .write_no_flush(BeMessage::NoticeResponse(notice))?;
         }
 
         let status = res.status();
         if let Some(ref application_name) = status.application_name {
-            self.stream.write_no_flush(&BeMessage::ParameterStatus(
+            self.stream.write_no_flush(BeMessage::ParameterStatus(
                 BeParameterStatusMessage::ApplicationName(application_name),
             ))?;
         }
 
-        if res.is_query() {
+        if res.is_copy_query_to_stdout() {
             self.stream
-                .write_no_flush(&BeMessage::RowDescription(&res.row_desc()))?;
+                .write_no_flush(BeMessage::CopyOutResponse(res.row_desc().len()))?;
+            let mut count = 0;
+            while let Some(row_set) = res.values_stream().next().await {
+                let row_set = row_set.map_err(PsqlError::SimpleQueryError)?;
+                for row in row_set {
+                    self.stream.write_no_flush(BeMessage::CopyData(&row))?;
+                    count += 1;
+                }
+            }
+
+            self.stream.write_no_flush(BeMessage::CopyDone)?;
+
+            // Run the callback before sending the `CommandComplete` message.
+            res.run_callback().await?;
+
+            self.stream
+                .write_no_flush(BeMessage::CommandComplete(BeCommandCompleteMessage {
+                    stmt_type: res.stmt_type(),
+                    rows_cnt: count,
+                }))?;
+        } else if res.is_query() {
+            self.stream
+                .write_no_flush(BeMessage::RowDescription(res.row_desc()))?;
 
             let mut rows_cnt = 0;
 
             while let Some(row_set) = res.values_stream().next().await {
                 let row_set = row_set.map_err(PsqlError::SimpleQueryError)?;
                 for row in row_set {
-                    self.stream.write_no_flush(&BeMessage::DataRow(&row))?;
+                    self.stream.write_no_flush(BeMessage::DataRow(&row))?;
                     rows_cnt += 1;
                 }
             }
@@ -774,7 +926,7 @@ where
             res.run_callback().await?;
 
             self.stream
-                .write_no_flush(&BeMessage::CommandComplete(BeCommandCompleteMessage {
+                .write_no_flush(BeMessage::CommandComplete(BeCommandCompleteMessage {
                     stmt_type: res.stmt_type(),
                     rows_cnt,
                 }))?;
@@ -802,7 +954,7 @@ where
             res.run_callback().await?;
 
             self.stream
-                .write_no_flush(&BeMessage::CommandComplete(BeCommandCompleteMessage {
+                .write_no_flush(BeMessage::CommandComplete(BeCommandCompleteMessage {
                     stmt_type: res.stmt_type(),
                     rows_cnt: affected_rows_cnt,
                 }))?;
@@ -811,7 +963,7 @@ where
             res.run_callback().await?;
 
             self.stream
-                .write_no_flush(&BeMessage::CommandComplete(BeCommandCompleteMessage {
+                .write_no_flush(BeMessage::CommandComplete(BeCommandCompleteMessage {
                     stmt_type: res.stmt_type(),
                     rows_cnt: 0,
                 }))?;
@@ -831,7 +983,6 @@ where
 
     async fn process_parse_msg(&mut self, mut msg: FeParseMessage) -> PsqlResult<()> {
         let sql = Arc::from(cstr_to_str(&msg.sql_bytes).unwrap());
-        record_sql_in_span(&sql, self.redact_sql_option_keywords.clone());
         let session = self.session.clone().unwrap();
         let statement_name = cstr_to_str(&msg.statement_name).unwrap().to_owned();
         let type_ids = std::mem::take(&mut msg.type_ids);
@@ -862,7 +1013,6 @@ where
         let stmt = {
             let stmts = Parser::parse_sql(&sql)
                 .map_err(|err| PsqlError::ExtendedPrepareError(err.into()))?;
-            drop(sql);
             if stmts.len() > 1 {
                 return Err(PsqlError::ExtendedPrepareError(
                     "Only one statement is allowed in extended query mode".into(),
@@ -890,7 +1040,11 @@ where
         let prepare_statement = session
             .parse(stmt, param_types)
             .await
-            .map_err(PsqlError::ExtendedPrepareError)?;
+            .map_err(|e| PsqlError::ExtendedPrepareError(e.into()))?;
+        let prepare_statement = PreparedStatementData {
+            statement: prepare_statement,
+            sql,
+        };
 
         if statement_name.is_empty() {
             self.unnamed_prepare_statement.replace(prepare_statement);
@@ -904,7 +1058,7 @@ where
             .or_default()
             .clear();
 
-        self.stream.write_no_flush(&BeMessage::ParseComplete)?;
+        self.stream.write_no_flush(BeMessage::ParseComplete)?;
         Ok(())
     }
 
@@ -917,7 +1071,7 @@ where
             return Err(PsqlError::Uncategorized("Duplicated portal name".into()));
         }
 
-        let prepare_statement = self.get_statement(&statement_name)?;
+        let prepare_statement = self.get_statement_data(&statement_name)?.clone();
 
         let result_formats = msg
             .result_format_codes
@@ -931,8 +1085,17 @@ where
             .try_collect()?;
 
         let portal = session
-            .bind(prepare_statement, msg.params, param_formats, result_formats)
-            .map_err(PsqlError::Uncategorized)?;
+            .bind(
+                prepare_statement.statement,
+                msg.params,
+                param_formats,
+                result_formats,
+            )
+            .map_err(|e| PsqlError::Uncategorized(e.into()))?;
+        let portal = PortalData {
+            portal,
+            sql: prepare_statement.sql,
+        };
 
         if portal_name.is_empty() {
             self.result_cache.remove(&portal_name);
@@ -950,7 +1113,7 @@ where
             .unwrap()
             .push(portal_name);
 
-        self.stream.write_no_flush(&BeMessage::BindComplete)?;
+        self.stream.write_no_flush(BeMessage::BindComplete)?;
         Ok(())
     }
 
@@ -964,26 +1127,26 @@ where
             Some(mut result_cache) => {
                 assert!(self.portal_store.contains_key(&portal_name));
 
-                let is_cosume_completed =
+                let is_consume_completed =
                     result_cache.consume::<S>(row_max, &mut self.stream).await?;
 
-                if !is_cosume_completed {
+                if !is_consume_completed {
                     self.result_cache.insert(portal_name, result_cache);
                 }
             }
             _ => {
-                let portal = self.get_portal(&portal_name)?;
-                let sql = format!("{}", portal);
+                let portal = self.get_portal_data(&portal_name)?.clone();
+                let sql = format!("{}", portal.portal);
                 let truncated_sql =
-                    record_sql_in_span(&sql, self.redact_sql_option_keywords.clone());
+                    get_redacted_and_truncated_sql(&sql, self.redact_sql_option_keywords.clone());
                 drop(sql);
 
                 session.check_idle_in_transaction_timeout()?;
                 // Store only truncated SQL in context to prevent excessive memory usage from large SQL.
                 let _exec_context_guard = session.init_exec_context(truncated_sql.into());
-                let result = session.clone().execute(portal).await;
+                let result = session.clone().execute(portal.portal).await;
 
-                let pg_response = result.map_err(PsqlError::ExtendedExecuteError)?;
+                let pg_response = result.map_err(|e| PsqlError::ExtendedExecuteError(e.into()))?;
                 let mut result_cache = ResultCache::new(pg_response);
                 let is_consume_completed =
                     result_cache.consume::<S>(row_max, &mut self.stream).await?;
@@ -1011,34 +1174,33 @@ where
                 .clone()
                 .unwrap()
                 .describe_statement(prepare_statement)
-                .map_err(PsqlError::Uncategorized)?;
-            self.stream
-                .write_no_flush(&BeMessage::ParameterDescription(
-                    &param_types.iter().map(|t| t.to_oid()).collect_vec(),
-                ))?;
+                .map_err(|e| PsqlError::Uncategorized(e.into()))?;
+            self.stream.write_no_flush(BeMessage::ParameterDescription(
+                &param_types.iter().map(|t| t.to_oid()).collect_vec(),
+            ))?;
 
             if row_descriptions.is_empty() {
                 // According https://www.postgresql.org/docs/current/protocol-flow.html#:~:text=The%20response%20is%20a%20RowDescri[…]0a%20query%20that%20will%20return%20rows%3B,
                 // return NoData message if the statement is not a query.
-                self.stream.write_no_flush(&BeMessage::NoData)?;
+                self.stream.write_no_flush(BeMessage::NoData)?;
             } else {
                 self.stream
-                    .write_no_flush(&BeMessage::RowDescription(&row_descriptions))?;
+                    .write_no_flush(BeMessage::RowDescription(&row_descriptions))?;
             }
         } else if msg.kind == b'P' {
             let portal = self.get_portal(&name)?;
 
             let row_descriptions = session
                 .describe_portal(portal)
-                .map_err(PsqlError::Uncategorized)?;
+                .map_err(|e| PsqlError::Uncategorized(e.into()))?;
 
             if row_descriptions.is_empty() {
                 // According https://www.postgresql.org/docs/current/protocol-flow.html#:~:text=The%20response%20is%20a%20RowDescri[…]0a%20query%20that%20will%20return%20rows%3B,
                 // return NoData message if the statement is not a query.
-                self.stream.write_no_flush(&BeMessage::NoData)?;
+                self.stream.write_no_flush(BeMessage::NoData)?;
             } else {
                 self.stream
-                    .write_no_flush(&BeMessage::RowDescription(&row_descriptions))?;
+                    .write_no_flush(BeMessage::RowDescription(&row_descriptions))?;
             }
         }
         Ok(())
@@ -1063,7 +1225,7 @@ where
         } else if msg.kind == b'P' {
             self.remove_portal(&name);
         }
-        self.stream.write_no_flush(&BeMessage::CloseComplete)?;
+        self.stream.write_no_flush(BeMessage::CloseComplete)?;
         Ok(())
     }
 
@@ -1077,20 +1239,21 @@ where
     }
 
     fn get_portal(&self, portal_name: &str) -> PsqlResult<<SM::Session as Session>::Portal> {
+        Ok(self.get_portal_data(portal_name)?.portal.clone())
+    }
+
+    fn get_portal_data(
+        &self,
+        portal_name: &str,
+    ) -> PsqlResult<&PortalData<<SM::Session as Session>::Portal>> {
         if portal_name.is_empty() {
-            Ok(self
-                .unnamed_portal
+            self.unnamed_portal
                 .as_ref()
-                .ok_or_else(|| PsqlError::Uncategorized("unnamed portal not found".into()))?
-                .clone())
+                .ok_or_else(|| PsqlError::Uncategorized("unnamed portal not found".into()))
         } else {
-            Ok(self
-                .portal_store
-                .get(portal_name)
-                .ok_or_else(|| {
-                    PsqlError::Uncategorized(format!("Portal {} not found", portal_name).into())
-                })?
-                .clone())
+            self.portal_store.get(portal_name).ok_or_else(|| {
+                PsqlError::Uncategorized(format!("Portal {} not found", portal_name).into())
+            })
         }
     }
 
@@ -1098,25 +1261,30 @@ where
         &self,
         statement_name: &str,
     ) -> PsqlResult<<SM::Session as Session>::PreparedStatement> {
+        Ok(self.get_statement_data(statement_name)?.statement.clone())
+    }
+
+    fn get_statement_data(
+        &self,
+        statement_name: &str,
+    ) -> PsqlResult<&PreparedStatementData<<SM::Session as Session>::PreparedStatement>> {
         if statement_name.is_empty() {
-            Ok(self
-                .unnamed_prepare_statement
-                .as_ref()
-                .ok_or_else(|| {
-                    PsqlError::Uncategorized("unnamed prepare statement not found".into())
-                })?
-                .clone())
+            self.unnamed_prepare_statement.as_ref().ok_or_else(|| {
+                PsqlError::Uncategorized("unnamed prepare statement not found".into())
+            })
         } else {
-            Ok(self
-                .prepare_statement_store
+            self.prepare_statement_store
                 .get(statement_name)
                 .ok_or_else(|| {
                     PsqlError::Uncategorized(
                         format!("Prepare statement {} not found", statement_name).into(),
                     )
-                })?
-                .clone())
+                })
         }
+    }
+
+    fn get_portal_sql(&self, portal_name: &str) -> PsqlResult<Arc<str>> {
+        Ok(self.get_portal_data(portal_name)?.sql.clone())
     }
 }
 
@@ -1155,6 +1323,12 @@ impl<S> PgStream<S> {
             write_buf: BytesMut::with_capacity(DEFAULT_WRITE_BUF_CAPACITY),
             read_header: None,
         }
+    }
+
+    /// Check if the current connection is using SSL
+    async fn is_ssl_connection(&self) -> bool {
+        let stream = self.stream.lock().await;
+        matches!(*stream, PgStreamInner::Ssl(_))
     }
 }
 
@@ -1244,28 +1418,28 @@ where
     }
 
     fn write_parameter_status_msg_no_flush(&mut self, status: &ParameterStatus) -> io::Result<()> {
-        self.write_no_flush(&BeMessage::ParameterStatus(
+        self.write_no_flush(BeMessage::ParameterStatus(
             BeParameterStatusMessage::ClientEncoding(SERVER_ENCODING),
         ))?;
-        self.write_no_flush(&BeMessage::ParameterStatus(
+        self.write_no_flush(BeMessage::ParameterStatus(
             BeParameterStatusMessage::StandardConformingString(STANDARD_CONFORMING_STRINGS),
         ))?;
-        self.write_no_flush(&BeMessage::ParameterStatus(
+        self.write_no_flush(BeMessage::ParameterStatus(
             BeParameterStatusMessage::ServerVersion(PG_VERSION),
         ))?;
         if let Some(application_name) = &status.application_name {
-            self.write_no_flush(&BeMessage::ParameterStatus(
+            self.write_no_flush(BeMessage::ParameterStatus(
                 BeParameterStatusMessage::ApplicationName(application_name),
             ))?;
         }
         Ok(())
     }
 
-    pub fn write_no_flush(&mut self, message: &BeMessage<'_>) -> io::Result<()> {
+    pub fn write_no_flush(&mut self, message: BeMessage<'_>) -> io::Result<()> {
         BeMessage::write(&mut self.write_buf, message)
     }
 
-    async fn write(&mut self, message: &BeMessage<'_>) -> io::Result<()> {
+    async fn write(&mut self, message: BeMessage<'_>) -> io::Result<()> {
         self.write_no_flush(message)?;
         self.flush().await?;
         Ok(())
@@ -1413,6 +1587,76 @@ pub mod truncated_fmt {
     }
 }
 
+/// Handle `options` in `StartupMessage` from client
+///
+/// It is like shell arguments but only respects backslash-escape and space;
+/// quotes have no special meaning and are handled literally.
+///
+/// PostgreSQL allows both `-c key=value` and `--key=value`.
+///
+/// `key-name` is normalized as `key_name`.
+///
+/// * <https://github.com/postgres/postgres/blob/REL_18_1/src/backend/utils/init/postinit.c#L487>
+/// * <https://github.com/postgres/postgres/blob/REL_18_1/src/backend/tcop/postgres.c#L3866>
+/// * <https://github.com/postgres/postgres/blob/REL_18_1/src/backend/utils/misc/guc.c#L6361>
+fn parse_options(options: &str) -> PsqlResult<Vec<(String, String)>> {
+    let mut args = Vec::new();
+    let mut current_arg = String::new();
+    let mut chars = options.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next_c) = chars.next() {
+                current_arg.push(next_c);
+            }
+        } else if c.is_ascii_whitespace() {
+            if !current_arg.is_empty() {
+                args.push(std::mem::take(&mut current_arg));
+            }
+        } else {
+            current_arg.push(c);
+        }
+    }
+    if !current_arg.is_empty() {
+        args.push(current_arg);
+    }
+
+    let mut args_iter = args.into_iter();
+    let mut config = Vec::new();
+
+    while let Some(arg) = args_iter.next() {
+        if arg == "-c" {
+            if let Some(config_str) = args_iter.next() {
+                if let Some((key, value)) = config_str.split_once('=') {
+                    let key = key.replace("-", "_");
+                    config.push((key, value.to_owned()));
+                } else {
+                    return Err(PsqlError::StartupError(
+                        format!("invalid config format: {}", config_str).into(),
+                    ));
+                }
+            } else {
+                return Err(PsqlError::StartupError("missing argument for -c".into()));
+            }
+        } else if let Some(config_str) = arg.strip_prefix("--") {
+            if let Some((key, value)) = config_str.split_once('=') {
+                let key = key.replace("-", "_");
+                config.push((key, value.to_owned()));
+            } else {
+                return Err(PsqlError::StartupError(
+                    format!("invalid config format: {}", config_str).into(),
+                ));
+            }
+        } else {
+            tracing::warn!(
+                arg,
+                "ignoring unrecognized option for backward compatibility"
+            );
+        }
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1434,6 +1678,77 @@ mod tests {
         assert_eq!(
             redact_sql(sql, keywords),
             "CREATE SOURCE temp (k BIGINT, v CHARACTER VARYING) WITH (connector = 'datagen', v1 = 123, v2 = [REDACTED], v3 = false, v4 = [REDACTED]) FORMAT PLAIN ENCODE JSON (a = '1', b = [REDACTED])"
+        );
+    }
+
+    #[test]
+    fn test_redact_user_password_sql() {
+        let keywords = Arc::new(HashSet::from(["password".into()]));
+
+        assert_eq!(
+            redact_sql("ALTER USER WITH PASSWORD 'rw_password_2'", keywords.clone()),
+            "ALTER USER WITH PASSWORD [REDACTED]"
+        );
+        assert_eq!(
+            redact_sql(
+                "ALTER USER foo WITH ENCRYPTED PASSWORD 'md5827ccb0eea8a706c4c34a16891f84e7b'",
+                keywords.clone(),
+            ),
+            "ALTER USER foo WITH ENCRYPTED PASSWORD [REDACTED]"
+        );
+        assert_eq!(
+            redact_sql("CREATE USER foo WITH PASSWORD 'rw_password_2'", keywords),
+            "CREATE USER foo WITH PASSWORD [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn test_parse_options() {
+        assert_eq!(parse_options("").unwrap(), vec![]);
+        assert_eq!(
+            parse_options("-c a=1 -c b=2").unwrap(),
+            vec![("a".into(), "1".into()), ("b".into(), "2".into())]
+        );
+        assert_eq!(
+            parse_options("-c   key=value").unwrap(),
+            vec![("key".into(), "value".into())]
+        );
+        // Custom parser treats quotes as normal characters, so they are included in value
+        assert_eq!(
+            parse_options("-c key='value'").unwrap(),
+            vec![("key".into(), "'value'".into())]
+        );
+
+        // Test backslash escaping for spaces (standard Postgres way)
+        assert_eq!(
+            parse_options(r#"-c key=value\ with\ spaces"#).unwrap(),
+            vec![("key".into(), "value with spaces".into())]
+        );
+        assert_eq!(
+            parse_options(r#"-c search_path=my\ schema"#).unwrap(),
+            vec![("search_path".into(), "my schema".into())]
+        );
+
+        assert!(parse_options("-c").is_err());
+        assert!(parse_options("-c foo").is_err()); // missing =
+        assert!(parse_options("--foo").is_err()); // missing = in -- option
+
+        assert_eq!(
+            parse_options("--foo=bar").unwrap(),
+            vec![("foo".into(), "bar".into())]
+        );
+        assert_eq!(
+            parse_options(r#"--foo=bar\ baz"#).unwrap(),
+            vec![("foo".into(), "bar baz".into())]
+        );
+        assert_eq!(
+            parse_options("-c a=1 --b=2").unwrap(),
+            vec![("a".into(), "1".into()), ("b".into(), "2".into())]
+        );
+        // Unpaired trailing backslash is silently dropped, same as PostgreSQL
+        assert_eq!(
+            parse_options(r#"-c a=b\"#).unwrap(),
+            vec![("a".into(), "b".into())]
         );
     }
 }

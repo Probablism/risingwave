@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,11 +23,13 @@ use risingwave_common::catalog::SysCatalogReaderRef;
 use risingwave_common::config::BatchConfig;
 use risingwave_common::memory::MemoryContext;
 use risingwave_common::metrics::TrAdderAtomic;
+use risingwave_common::metrics_reader::MetricsReader;
 use risingwave_common::util::addr::{HostAddr, is_local_address};
 use risingwave_connector::source::monitor::SourceMetrics;
 use risingwave_rpc_client::ComputeClientPoolRef;
 
 use crate::catalog::system_catalog::SysCatalogReaderImpl;
+use crate::metrics_reader::MetricsReaderImpl;
 use crate::session::SessionImpl;
 
 /// Batch task execution context in frontend.
@@ -62,6 +64,10 @@ impl BatchTaskContext for FrontendBatchTaskContext {
             self.session.auth_context(),
             self.session.shared_config(),
             self.session.env().system_params_manager().get_params(),
+            Arc::new(MetricsReaderImpl::new(
+                self.session.env().prometheus_client().cloned(),
+                self.session.env().prometheus_selector().to_owned(),
+            )),
         ))
     }
 
@@ -103,5 +109,12 @@ impl BatchTaskContext for FrontendBatchTaskContext {
 
     fn worker_node_manager(&self) -> Option<WorkerNodeManagerRef> {
         Some(self.session.env().worker_node_manager_ref())
+    }
+
+    fn metrics_reader(&self) -> Arc<dyn MetricsReader> {
+        Arc::new(MetricsReaderImpl::new(
+            self.session.env().prometheus_client().cloned(),
+            self.session.env().prometheus_selector().to_owned(),
+        ))
     }
 }

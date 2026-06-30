@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,11 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::catalog::AlterDatabaseParam;
+use anyhow::Context;
+use risingwave_common::cast::datetime_to_timestamp_millis;
+use risingwave_common::catalog::{AlterDatabaseParam, ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX};
+use risingwave_common::config::mutate::TomlTableMutateExt as _;
+use risingwave_common::config::{StreamingConfig, merge_streaming_config_section};
+use risingwave_common::id::JobId;
 use risingwave_common::system_param::{OverrideValidate, Validate};
-use sea_orm::DatabaseTransaction;
+use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
+use risingwave_meta_model::refresh_job::{self, RefreshState};
+use sea_orm::ActiveValue::{NotSet, Set};
+use sea_orm::prelude::DateTime;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseTransaction, SqlErr};
+use thiserror_ext::AsReport;
 
 use super::*;
+use crate::controller::utils::load_streaming_jobs_by_ids;
+use crate::error::bail_invalid_parameter;
 
 impl CatalogController {
     async fn alter_database_name(
@@ -45,7 +58,7 @@ impl CatalogController {
         let version = self
             .notify_frontend(
                 NotificationOperation::Update,
-                NotificationInfo::Database(ObjectModel(database, obj).into()),
+                NotificationInfo::Database(ObjectModel(database, obj, None).into()),
             )
             .await;
         Ok(version)
@@ -76,7 +89,7 @@ impl CatalogController {
         let version = self
             .notify_frontend(
                 NotificationOperation::Update,
-                NotificationInfo::Schema(ObjectModel(schema, obj).into()),
+                NotificationInfo::Schema(ObjectModel(schema, obj, None).into()),
             )
             .await;
         Ok(version)
@@ -85,13 +98,18 @@ impl CatalogController {
     pub async fn alter_name(
         &self,
         object_type: ObjectType,
-        object_id: ObjectId,
+        object_id: impl Into<ObjectId>,
         object_name: &str,
     ) -> MetaResult<NotificationVersion> {
+        let object_id = object_id.into();
         if object_type == ObjectType::Database {
-            return self.alter_database_name(object_id as _, object_name).await;
+            return self
+                .alter_database_name(object_id.as_database_id(), object_name)
+                .await;
         } else if object_type == ObjectType::Schema {
-            return self.alter_schema_name(object_id as _, object_name).await;
+            return self
+                .alter_schema_name(object_id.as_schema_id(), object_name)
+                .await;
         }
 
         let inner = self.inner.write().await;
@@ -125,6 +143,7 @@ impl CatalogController {
                 NotificationOperation::Update,
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects: to_update_relations,
+                    dependencies: vec![],
                 }),
             )
             .await;
@@ -141,7 +160,7 @@ impl CatalogController {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
         let dst_name: String = match object_type {
-            ObjectType::Table => Table::find_by_id(dst_object_id)
+            ObjectType::Table => Table::find_by_id(dst_object_id.as_table_id())
                 .select_only()
                 .column(table::Column::Name)
                 .into_tuple()
@@ -150,7 +169,7 @@ impl CatalogController {
                 .ok_or_else(|| {
                     MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
                 })?,
-            ObjectType::Source => Source::find_by_id(dst_object_id)
+            ObjectType::Source => Source::find_by_id(dst_object_id.as_source_id())
                 .select_only()
                 .column(source::Column::Name)
                 .into_tuple()
@@ -159,7 +178,7 @@ impl CatalogController {
                 .ok_or_else(|| {
                     MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
                 })?,
-            ObjectType::Sink => Sink::find_by_id(dst_object_id)
+            ObjectType::Sink => Sink::find_by_id(dst_object_id.as_sink_id())
                 .select_only()
                 .column(sink::Column::Name)
                 .into_tuple()
@@ -168,7 +187,7 @@ impl CatalogController {
                 .ok_or_else(|| {
                     MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
                 })?,
-            ObjectType::View => View::find_by_id(dst_object_id)
+            ObjectType::View => View::find_by_id(dst_object_id.as_view_id())
                 .select_only()
                 .column(view::Column::Name)
                 .into_tuple()
@@ -177,15 +196,17 @@ impl CatalogController {
                 .ok_or_else(|| {
                     MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
                 })?,
-            ObjectType::Subscription => Subscription::find_by_id(dst_object_id)
-                .select_only()
-                .column(subscription::Column::Name)
-                .into_tuple()
-                .one(&txn)
-                .await?
-                .ok_or_else(|| {
-                    MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
-                })?,
+            ObjectType::Subscription => {
+                Subscription::find_by_id(dst_object_id.as_subscription_id())
+                    .select_only()
+                    .column(subscription::Column::Name)
+                    .into_tuple()
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| {
+                        MetaError::catalog_id_not_found(object_type.as_str(), dst_object_id)
+                    })?
+            }
             _ => {
                 return Err(MetaError::permission_denied(format!(
                     "swap rename not supported for object type: {:?}",
@@ -215,6 +236,7 @@ impl CatalogController {
                 NotificationOperation::Update,
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects: to_update_relations,
+                    dependencies: vec![],
                 }),
             )
             .await;
@@ -226,7 +248,7 @@ impl CatalogController {
         &self,
         pb_source: PbSource,
     ) -> MetaResult<NotificationVersion> {
-        let source_id = pb_source.id as SourceId;
+        let source_id: SourceId = pb_source.id;
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
@@ -244,7 +266,7 @@ impl CatalogController {
         }
 
         let source: source::ActiveModel = pb_source.clone().into();
-        source.update(&txn).await?;
+        Source::update(source).exec(&txn).await?;
         txn.commit().await?;
 
         let version = self
@@ -280,7 +302,7 @@ impl CatalogController {
         let mut objects = vec![];
         match object_type {
             ObjectType::Database => {
-                let db = Database::find_by_id(object_id)
+                let db = Database::find_by_id(object_id.as_database_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("database", object_id))?;
@@ -290,13 +312,13 @@ impl CatalogController {
                 let version = self
                     .notify_frontend(
                         NotificationOperation::Update,
-                        NotificationInfo::Database(ObjectModel(db, obj).into()),
+                        NotificationInfo::Database(ObjectModel(db, obj, None).into()),
                     )
                     .await;
                 return Ok(version);
             }
             ObjectType::Schema => {
-                let schema = Schema::find_by_id(object_id)
+                let schema = Schema::find_by_id(object_id.as_schema_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("schema", object_id))?;
@@ -306,21 +328,24 @@ impl CatalogController {
                 let version = self
                     .notify_frontend(
                         NotificationOperation::Update,
-                        NotificationInfo::Schema(ObjectModel(schema, obj).into()),
+                        NotificationInfo::Schema(ObjectModel(schema, obj, None).into()),
                     )
                     .await;
                 return Ok(version);
             }
             ObjectType::Table => {
-                let table = Table::find_by_id(object_id)
+                let table = Table::find_by_id(object_id.as_table_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("table", object_id))?;
+                let streaming_job = streaming_job::Entity::find_by_id(object_id.as_job_id())
+                    .one(&txn)
+                    .await?;
 
                 // associated source.
                 if let Some(associated_source_id) = table.optional_associated_source_id {
                     let src_obj = object::ActiveModel {
-                        oid: Set(associated_source_id as _),
+                        oid: Set(associated_source_id.as_object_id()),
                         owner_id: Set(new_owner),
                         ..Default::default()
                     }
@@ -332,7 +357,76 @@ impl CatalogController {
                         .ok_or_else(|| {
                             MetaError::catalog_id_not_found("source", associated_source_id)
                         })?;
-                    objects.push(PbObjectInfo::Source(ObjectModel(source, src_obj).into()));
+                    objects.push(PbObjectInfo::Source(
+                        ObjectModel(source, src_obj, None).into(),
+                    ));
+                }
+
+                // associated sink and source for iceberg table.
+                if matches!(table.engine, Some(table::Engine::Iceberg)) {
+                    let iceberg_sink = Sink::find()
+                        .inner_join(Object)
+                        .select_only()
+                        .column(sink::Column::SinkId)
+                        .filter(
+                            object::Column::DatabaseId
+                                .eq(obj.database_id)
+                                .and(object::Column::SchemaId.eq(obj.schema_id))
+                                .and(
+                                    sink::Column::Name
+                                        .eq(format!("{}{}", ICEBERG_SINK_PREFIX, table.name)),
+                                ),
+                        )
+                        .into_tuple::<SinkId>()
+                        .one(&txn)
+                        .await?
+                        .expect("iceberg sink must exist");
+                    let sink_obj = object::ActiveModel {
+                        oid: Set(iceberg_sink.as_object_id()),
+                        owner_id: Set(new_owner),
+                        ..Default::default()
+                    }
+                    .update(&txn)
+                    .await?;
+                    let sink = Sink::find_by_id(iceberg_sink)
+                        .one(&txn)
+                        .await?
+                        .ok_or_else(|| MetaError::catalog_id_not_found("sink", iceberg_sink))?;
+                    objects.push(PbObjectInfo::Sink(
+                        ObjectModel(sink, sink_obj, streaming_job.clone()).into(),
+                    ));
+
+                    let iceberg_source = Source::find()
+                        .inner_join(Object)
+                        .select_only()
+                        .column(source::Column::SourceId)
+                        .filter(
+                            object::Column::DatabaseId
+                                .eq(obj.database_id)
+                                .and(object::Column::SchemaId.eq(obj.schema_id))
+                                .and(
+                                    source::Column::Name
+                                        .eq(format!("{}{}", ICEBERG_SOURCE_PREFIX, table.name)),
+                                ),
+                        )
+                        .into_tuple::<SourceId>()
+                        .one(&txn)
+                        .await?
+                        .expect("iceberg source must exist");
+                    let source_obj = object::ActiveModel {
+                        oid: Set(iceberg_source.as_object_id()),
+                        owner_id: Set(new_owner),
+                        ..Default::default()
+                    }
+                    .update(&txn)
+                    .await?;
+                    let source = Source::find_by_id(iceberg_source)
+                        .one(&txn)
+                        .await?
+                        .ok_or_else(|| MetaError::catalog_id_not_found("source", iceberg_source))?;
+                    objects.push(PbObjectInfo::Source(
+                        ObjectModel(source, source_obj, None).into(),
+                    ));
                 }
 
                 // indexes.
@@ -345,15 +439,21 @@ impl CatalogController {
                     .await?
                     .into_iter()
                     .unzip();
-                objects.push(PbObjectInfo::Table(ObjectModel(table, obj).into()));
+                objects.push(PbObjectInfo::Table(
+                    ObjectModel(table, obj, streaming_job).into(),
+                ));
 
                 // internal tables.
                 let internal_tables: Vec<TableId> = Table::find()
                     .select_only()
                     .column(table::Column::TableId)
                     .filter(
-                        table::Column::BelongsToJobId
-                            .is_in(table_ids.iter().cloned().chain(std::iter::once(object_id))),
+                        table::Column::BelongsToJobId.is_in(
+                            table_ids
+                                .iter()
+                                .cloned()
+                                .chain(std::iter::once(object_id.as_table_id())),
+                        ),
                     )
                     .into_tuple()
                     .all(&txn)
@@ -362,13 +462,15 @@ impl CatalogController {
 
                 if !index_ids.is_empty() || !table_ids.is_empty() {
                     Object::update_many()
-                        .col_expr(
-                            object::Column::OwnerId,
-                            SimpleExpr::Value(Value::Int(Some(new_owner))),
-                        )
+                        .col_expr(object::Column::OwnerId, SimpleExpr::Value(new_owner.into()))
                         .filter(
-                            object::Column::Oid
-                                .is_in(index_ids.iter().cloned().chain(table_ids.iter().cloned())),
+                            object::Column::Oid.is_in::<ObjectId, _>(
+                                index_ids
+                                    .iter()
+                                    .copied()
+                                    .map_into()
+                                    .chain(table_ids.iter().copied().map_into()),
+                            ),
                         )
                         .exec(&txn)
                         .await?;
@@ -380,9 +482,16 @@ impl CatalogController {
                         .filter(table::Column::TableId.is_in(table_ids))
                         .all(&txn)
                         .await?;
+                    let streaming_jobs = load_streaming_jobs_by_ids(
+                        &txn,
+                        table_objs.iter().map(|(table, _)| table.job_id()),
+                    )
+                    .await?;
                     for (table, table_obj) in table_objs {
+                        let job_id = table.job_id();
+                        let streaming_job = streaming_jobs.get(&job_id).cloned();
                         objects.push(PbObjectInfo::Table(
-                            ObjectModel(table, table_obj.unwrap()).into(),
+                            ObjectModel(table, table_obj.unwrap(), streaming_job).into(),
                         ));
                     }
                 }
@@ -393,20 +502,29 @@ impl CatalogController {
                         .filter(index::Column::IndexId.is_in(index_ids))
                         .all(&txn)
                         .await?;
+                    let streaming_jobs = load_streaming_jobs_by_ids(
+                        &txn,
+                        index_objs
+                            .iter()
+                            .map(|(index, _)| index.index_id.as_job_id()),
+                    )
+                    .await?;
                     for (index, index_obj) in index_objs {
+                        let streaming_job =
+                            streaming_jobs.get(&index.index_id.as_job_id()).cloned();
                         objects.push(PbObjectInfo::Index(
-                            ObjectModel(index, index_obj.unwrap()).into(),
+                            ObjectModel(index, index_obj.unwrap(), streaming_job).into(),
                         ));
                     }
                 }
             }
             ObjectType::Source => {
-                let source = Source::find_by_id(object_id)
+                let source = Source::find_by_id(object_id.as_source_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("source", object_id))?;
                 let is_shared = source.is_shared();
-                objects.push(PbObjectInfo::Source(ObjectModel(source, obj).into()));
+                objects.push(PbObjectInfo::Source(ObjectModel(source, obj, None).into()));
 
                 // Note: For non-shared source, we don't update their state tables, which
                 // belongs to the MV.
@@ -415,52 +533,74 @@ impl CatalogController {
                         &txn,
                         object_id,
                         object::Column::OwnerId,
-                        Value::Int(Some(new_owner)),
+                        new_owner,
                         &mut objects,
                     )
                     .await?;
                 }
             }
             ObjectType::Sink => {
-                let sink = Sink::find_by_id(object_id)
+                let (sink, sink_obj) = Sink::find_by_id(object_id.as_sink_id())
+                    .find_also_related(Object)
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("sink", object_id))?;
-                objects.push(PbObjectInfo::Sink(ObjectModel(sink, obj).into()));
+                let streaming_job = streaming_job::Entity::find_by_id(sink.sink_id.as_job_id())
+                    .one(&txn)
+                    .await?;
+                objects.push(PbObjectInfo::Sink(
+                    ObjectModel(sink, sink_obj.unwrap(), streaming_job).into(),
+                ));
 
                 update_internal_tables(
                     &txn,
                     object_id,
                     object::Column::OwnerId,
-                    Value::Int(Some(new_owner)),
+                    new_owner,
                     &mut objects,
                 )
                 .await?;
             }
             ObjectType::Subscription => {
-                let subscription = Subscription::find_by_id(object_id)
+                let subscription = Subscription::find_by_id(object_id.as_subscription_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("subscription", object_id))?;
                 objects.push(PbObjectInfo::Subscription(
-                    ObjectModel(subscription, obj).into(),
+                    ObjectModel(subscription, obj, None).into(),
                 ));
             }
             ObjectType::View => {
-                let view = View::find_by_id(object_id)
+                let view = View::find_by_id(object_id.as_view_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("view", object_id))?;
-                objects.push(PbObjectInfo::View(ObjectModel(view, obj).into()));
+                objects.push(PbObjectInfo::View(ObjectModel(view, obj, None).into()));
             }
             ObjectType::Connection => {
-                let connection = Connection::find_by_id(object_id)
+                let connection = Connection::find_by_id(object_id.as_connection_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("connection", object_id))?;
                 objects.push(PbObjectInfo::Connection(
-                    ObjectModel(connection, obj).into(),
+                    ObjectModel(connection, obj, None).into(),
                 ));
+            }
+            ObjectType::Function => {
+                let function = Function::find_by_id(object_id.as_function_id())
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| MetaError::catalog_id_not_found("function", object_id))?;
+                objects.push(PbObjectInfo::Function(
+                    ObjectModel(function, obj, None).into(),
+                ));
+            }
+            ObjectType::Secret => {
+                let secret = Secret::find_by_id(object_id.as_secret_id())
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| MetaError::catalog_id_not_found("secret", object_id))?;
+                objects.push(PbObjectInfo::Secret(ObjectModel(secret, obj, None).into()));
             }
             _ => unreachable!("not supported object type: {:?}", object_type),
         };
@@ -477,6 +617,7 @@ impl CatalogController {
                             object_info: Some(object),
                         })
                         .collect(),
+                    dependencies: vec![],
                 }),
             )
             .await;
@@ -500,12 +641,15 @@ impl CatalogController {
         if obj.schema_id == Some(new_schema) {
             return Ok(IGNORED_NOTIFICATION_VERSION);
         }
+        let streaming_job = StreamingJob::find_by_id(object_id.as_job_id())
+            .one(&txn)
+            .await?;
         let database_id = obj.database_id.unwrap();
 
         let mut objects = vec![];
         match object_type {
             ObjectType::Table => {
-                let table = Table::find_by_id(object_id)
+                let table = Table::find_by_id(object_id.as_table_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("table", object_id))?;
@@ -515,12 +659,15 @@ impl CatalogController {
                 let mut obj = obj.into_active_model();
                 obj.schema_id = Set(Some(new_schema));
                 let obj = obj.update(&txn).await?;
-                objects.push(PbObjectInfo::Table(ObjectModel(table, obj).into()));
+
+                objects.push(PbObjectInfo::Table(
+                    ObjectModel(table, obj, streaming_job).into(),
+                ));
 
                 // associated source.
                 if let Some(associated_source_id) = associated_src_id {
                     let src_obj = object::ActiveModel {
-                        oid: Set(associated_source_id as _),
+                        oid: Set(associated_source_id.as_object_id()),
                         schema_id: Set(Some(new_schema)),
                         ..Default::default()
                     }
@@ -532,7 +679,9 @@ impl CatalogController {
                         .ok_or_else(|| {
                             MetaError::catalog_id_not_found("source", associated_source_id)
                         })?;
-                    objects.push(PbObjectInfo::Source(ObjectModel(source, src_obj).into()));
+                    objects.push(PbObjectInfo::Source(
+                        ObjectModel(source, src_obj, None).into(),
+                    ));
                 }
 
                 // indexes.
@@ -559,8 +708,12 @@ impl CatalogController {
                     .select_only()
                     .column(table::Column::TableId)
                     .filter(
-                        table::Column::BelongsToJobId
-                            .is_in(table_ids.iter().cloned().chain(std::iter::once(object_id))),
+                        table::Column::BelongsToJobId.is_in(
+                            table_ids
+                                .iter()
+                                .map(|table_id| table_id.as_job_id())
+                                .chain(std::iter::once(object_id.as_job_id())),
+                        ),
                     )
                     .into_tuple()
                     .all(&txn)
@@ -574,13 +727,15 @@ impl CatalogController {
                     }
 
                     Object::update_many()
-                        .col_expr(
-                            object::Column::SchemaId,
-                            SimpleExpr::Value(Value::Int(Some(new_schema))),
-                        )
+                        .col_expr(object::Column::SchemaId, new_schema.into())
                         .filter(
-                            object::Column::Oid
-                                .is_in(index_ids.iter().cloned().chain(table_ids.iter().cloned())),
+                            object::Column::Oid.is_in::<ObjectId, _>(
+                                index_ids
+                                    .iter()
+                                    .copied()
+                                    .map_into()
+                                    .chain(table_ids.iter().copied().map_into()),
+                            ),
                         )
                         .exec(&txn)
                         .await?;
@@ -592,9 +747,16 @@ impl CatalogController {
                         .filter(table::Column::TableId.is_in(table_ids))
                         .all(&txn)
                         .await?;
+                    let streaming_jobs = load_streaming_jobs_by_ids(
+                        &txn,
+                        table_objs.iter().map(|(table, _)| table.job_id()),
+                    )
+                    .await?;
                     for (table, table_obj) in table_objs {
+                        let job_id = table.job_id();
+                        let streaming_job = streaming_jobs.get(&job_id).cloned();
                         objects.push(PbObjectInfo::Table(
-                            ObjectModel(table, table_obj.unwrap()).into(),
+                            ObjectModel(table, table_obj.unwrap(), streaming_job).into(),
                         ));
                     }
                 }
@@ -604,15 +766,24 @@ impl CatalogController {
                         .filter(index::Column::IndexId.is_in(index_ids))
                         .all(&txn)
                         .await?;
+                    let streaming_jobs = load_streaming_jobs_by_ids(
+                        &txn,
+                        index_objs
+                            .iter()
+                            .map(|(index, _)| index.index_id.as_job_id()),
+                    )
+                    .await?;
                     for (index, index_obj) in index_objs {
+                        let streaming_job =
+                            streaming_jobs.get(&index.index_id.as_job_id()).cloned();
                         objects.push(PbObjectInfo::Index(
-                            ObjectModel(index, index_obj.unwrap()).into(),
+                            ObjectModel(index, index_obj.unwrap(), streaming_job).into(),
                         ));
                     }
                 }
             }
             ObjectType::Source => {
-                let source = Source::find_by_id(object_id)
+                let source = Source::find_by_id(object_id.as_source_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("source", object_id))?;
@@ -622,7 +793,7 @@ impl CatalogController {
                 let mut obj = obj.into_active_model();
                 obj.schema_id = Set(Some(new_schema));
                 let obj = obj.update(&txn).await?;
-                objects.push(PbObjectInfo::Source(ObjectModel(source, obj).into()));
+                objects.push(PbObjectInfo::Source(ObjectModel(source, obj, None).into()));
 
                 // Note: For non-shared source, we don't update their state tables, which
                 // belongs to the MV.
@@ -631,14 +802,14 @@ impl CatalogController {
                         &txn,
                         object_id,
                         object::Column::SchemaId,
-                        Value::Int(Some(new_schema)),
+                        new_schema,
                         &mut objects,
                     )
                     .await?;
                 }
             }
             ObjectType::Sink => {
-                let sink = Sink::find_by_id(object_id)
+                let sink = Sink::find_by_id(object_id.as_sink_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("sink", object_id))?;
@@ -647,19 +818,21 @@ impl CatalogController {
                 let mut obj = obj.into_active_model();
                 obj.schema_id = Set(Some(new_schema));
                 let obj = obj.update(&txn).await?;
-                objects.push(PbObjectInfo::Sink(ObjectModel(sink, obj).into()));
+                objects.push(PbObjectInfo::Sink(
+                    ObjectModel(sink, obj, streaming_job).into(),
+                ));
 
                 update_internal_tables(
                     &txn,
                     object_id,
                     object::Column::SchemaId,
-                    Value::Int(Some(new_schema)),
+                    new_schema,
                     &mut objects,
                 )
                 .await?;
             }
             ObjectType::Subscription => {
-                let subscription = Subscription::find_by_id(object_id)
+                let subscription = Subscription::find_by_id(object_id.as_subscription_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("subscription", object_id))?;
@@ -670,11 +843,11 @@ impl CatalogController {
                 obj.schema_id = Set(Some(new_schema));
                 let obj = obj.update(&txn).await?;
                 objects.push(PbObjectInfo::Subscription(
-                    ObjectModel(subscription, obj).into(),
+                    ObjectModel(subscription, obj, None).into(),
                 ));
             }
             ObjectType::View => {
-                let view = View::find_by_id(object_id)
+                let view = View::find_by_id(object_id.as_view_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("view", object_id))?;
@@ -683,24 +856,24 @@ impl CatalogController {
                 let mut obj = obj.into_active_model();
                 obj.schema_id = Set(Some(new_schema));
                 let obj = obj.update(&txn).await?;
-                objects.push(PbObjectInfo::View(ObjectModel(view, obj).into()));
+                objects.push(PbObjectInfo::View(ObjectModel(view, obj, None).into()));
             }
             ObjectType::Function => {
-                let function = Function::find_by_id(object_id)
+                let function = Function::find_by_id(object_id.as_function_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("function", object_id))?;
 
-                let mut pb_function: PbFunction = ObjectModel(function, obj).into();
-                pb_function.schema_id = new_schema as _;
+                let mut pb_function: PbFunction = ObjectModel(function, obj, None).into();
+                pb_function.schema_id = new_schema;
                 check_function_signature_duplicate(&pb_function, &txn).await?;
 
-                object::ActiveModel {
+                Object::update(object::ActiveModel {
                     oid: Set(object_id),
                     schema_id: Set(Some(new_schema)),
                     ..Default::default()
-                }
-                .update(&txn)
+                })
+                .exec(&txn)
                 .await?;
 
                 txn.commit().await?;
@@ -713,21 +886,21 @@ impl CatalogController {
                 return Ok(version);
             }
             ObjectType::Connection => {
-                let connection = Connection::find_by_id(object_id)
+                let connection = Connection::find_by_id(object_id.as_connection_id())
                     .one(&txn)
                     .await?
                     .ok_or_else(|| MetaError::catalog_id_not_found("connection", object_id))?;
 
-                let mut pb_connection: PbConnection = ObjectModel(connection, obj).into();
-                pb_connection.schema_id = new_schema as _;
+                let mut pb_connection: PbConnection = ObjectModel(connection, obj, None).into();
+                pb_connection.schema_id = new_schema;
                 check_connection_name_duplicate(&pb_connection, &txn).await?;
 
-                object::ActiveModel {
+                Object::update(object::ActiveModel {
                     oid: Set(object_id),
                     schema_id: Set(Some(new_schema)),
                     ..Default::default()
-                }
-                .update(&txn)
+                })
+                .exec(&txn)
                 .await?;
 
                 txn.commit().await?;
@@ -753,6 +926,7 @@ impl CatalogController {
                             object_info: Some(relation_info),
                         })
                         .collect_vec(),
+                    dependencies: vec![],
                 }),
             )
             .await;
@@ -768,10 +942,10 @@ impl CatalogController {
         let owner_id = pb_secret.owner as _;
         let txn = inner.db.begin().await?;
         ensure_user_id(owner_id, &txn).await?;
-        ensure_object_id(ObjectType::Database, pb_secret.database_id as _, &txn).await?;
-        ensure_object_id(ObjectType::Schema, pb_secret.schema_id as _, &txn).await?;
+        ensure_object_id(ObjectType::Database, pb_secret.database_id, &txn).await?;
+        ensure_object_id(ObjectType::Schema, pb_secret.schema_id, &txn).await?;
 
-        ensure_object_id(ObjectType::Secret, pb_secret.id as _, &txn).await?;
+        ensure_object_id(ObjectType::Secret, pb_secret.id, &txn).await?;
         let secret: secret::ActiveModel = pb_secret.clone().into();
         Secret::update(secret).exec(&txn).await?;
 
@@ -816,7 +990,7 @@ impl CatalogController {
             .await?;
         let to_drop_objects = to_drop_source_objects
             .into_iter()
-            .chain(to_drop_internal_table_objs.into_iter())
+            .chain(to_drop_internal_table_objs)
             .collect_vec();
         // Find affect users with privileges on all this objects.
         let to_update_user_ids: Vec<UserId> = UserPrivilege::find()
@@ -889,9 +1063,286 @@ impl CatalogController {
         let version = self
             .notify_frontend(
                 NotificationOperation::Update,
-                NotificationInfo::Database(ObjectModel(database.clone(), obj).into()),
+                NotificationInfo::Database(ObjectModel(database.clone(), obj, None).into()),
             )
             .await;
         Ok((version, database))
     }
+
+    pub async fn alter_database_resource_group(
+        &self,
+        database_id: DatabaseId,
+        resource_group: Option<String>,
+    ) -> MetaResult<NotificationVersion> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+
+        let database =
+            database::ActiveModel {
+                database_id: Set(database_id),
+                resource_group: Set(
+                    resource_group.unwrap_or_else(|| DEFAULT_RESOURCE_GROUP.to_owned())
+                ),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+
+        let obj = Object::find_by_id(database_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("database", database_id))?;
+
+        txn.commit().await?;
+
+        let version = self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::Database(ObjectModel(database, obj, None).into()),
+            )
+            .await;
+        Ok(version)
+    }
+
+    pub async fn alter_subscription_retention(
+        &self,
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
+    ) -> MetaResult<(NotificationVersion, PbSubscription)> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+
+        let obj = Object::find_by_id(subscription_id)
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
+
+        let active_model = subscription::ActiveModel {
+            subscription_id: Set(subscription_id),
+            retention_seconds: Set(retention_seconds as i64),
+            definition: Set(definition),
+            ..Default::default()
+        };
+        let subscription = active_model.update(&txn).await?;
+
+        txn.commit().await?;
+
+        let pb_subscription: PbSubscription = ObjectModel(subscription, obj, None).into();
+        let subscription_info = PbObjectInfo::Subscription(pb_subscription.clone());
+
+        let version = self
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: vec![PbObject {
+                        object_info: Some(subscription_info),
+                    }],
+                    dependencies: vec![],
+                }),
+            )
+            .await;
+
+        Ok((version, pb_subscription))
+    }
+
+    pub async fn alter_streaming_job_config(
+        &self,
+        job_id: JobId,
+        entries_to_add: HashMap<String, String>,
+        keys_to_remove: Vec<String>,
+    ) -> MetaResult<NotificationVersion> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+
+        let config_override: Option<String> = StreamingJob::find_by_id(job_id)
+            .select_only()
+            .column(streaming_job::Column::ConfigOverride)
+            .into_tuple()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| MetaError::catalog_id_not_found("streaming job", job_id))?;
+        let config_override = config_override.unwrap_or_default();
+
+        let mut table: toml::Table =
+            toml::from_str(&config_override).context("invalid streaming job config")?;
+
+        // The frontend guarantees that there's no duplicated keys in `to_add` and `to_remove`.
+        for (key, value) in entries_to_add {
+            let value: toml::Value = value
+                .parse()
+                .with_context(|| format!("invalid config value for path {key}"))?;
+            table
+                .upsert(&key, value)
+                .with_context(|| format!("failed to set config path {key}"))?;
+        }
+        for key in keys_to_remove {
+            table
+                .delete(&key)
+                .with_context(|| format!("failed to reset config path {key}"))?;
+        }
+
+        let updated_config_override = table.to_string();
+
+        // Validate the config override by trying to merge it to the default config.
+        {
+            let merged = merge_streaming_config_section(
+                &StreamingConfig::default(),
+                &updated_config_override,
+            )
+            .context("invalid streaming job config override")?;
+
+            // Reject unrecognized entries.
+            // Note: If these unrecognized entries are pre-existing, we also reject them here.
+            // Users are able to fix them by issuing a `RESET` first.
+            if let Some(merged) = merged {
+                let unrecognized_keys = merged.unrecognized_keys().collect_vec();
+                if !unrecognized_keys.is_empty() {
+                    bail_invalid_parameter!("unrecognized configs: {:?}", unrecognized_keys);
+                }
+            }
+        }
+
+        StreamingJob::update(streaming_job::ActiveModel {
+            job_id: Set(job_id),
+            config_override: Set(Some(updated_config_override)),
+            ..Default::default()
+        })
+        .exec(&txn)
+        .await?;
+
+        txn.commit().await?;
+
+        Ok(IGNORED_NOTIFICATION_VERSION)
+    }
+
+    pub async fn ensure_refresh_job(&self, table_id: TableId) -> MetaResult<()> {
+        let inner = self.inner.read().await;
+        let active = refresh_job::ActiveModel {
+            table_id: Set(table_id),
+            last_trigger_time: Set(None),
+            trigger_interval_secs: Set(None),
+            current_status: Set(RefreshState::Idle),
+            last_success_time: Set(None),
+        };
+        match RefreshJob::insert(active)
+            .on_conflict_do_nothing()
+            .exec(&inner.db)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(sea_orm::DbErr::RecordNotInserted) => {
+                // This is expected when the refresh job already exists due to ON CONFLICT DO NOTHING
+                tracing::debug!("refresh job already exists for table_id={}", table_id);
+                Ok(())
+            }
+            Err(e) => {
+                if should_skip_refresh_job_db_err(&inner.db, table_id, &e).await? {
+                    tracing::warn!(
+                        %table_id,
+                        error = %e.as_report(),
+                        "skip ensure_refresh_job for stale dropped table"
+                    );
+                    Ok(())
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    pub async fn update_refresh_job_status(
+        &self,
+        table_id: TableId,
+        status: RefreshState,
+        trigger_time: Option<DateTime>,
+        is_success: bool,
+    ) -> MetaResult<()> {
+        self.ensure_refresh_job(table_id).await?;
+        let inner = self.inner.read().await;
+
+        // expect only update trigger_time when the status changes to Refreshing
+        assert_eq!(trigger_time.is_some(), status == RefreshState::Refreshing);
+        let active = refresh_job::ActiveModel {
+            table_id: Set(table_id),
+            current_status: Set(status),
+            last_trigger_time: if trigger_time.is_some() {
+                Set(trigger_time.map(datetime_to_timestamp_millis))
+            } else {
+                NotSet
+            },
+            last_success_time: if is_success {
+                Set(Some(chrono::Utc::now().timestamp_millis()))
+            } else {
+                NotSet
+            },
+            ..Default::default()
+        };
+        match RefreshJob::update(active).exec(&inner.db).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if should_skip_refresh_job_db_err(&inner.db, table_id, &e).await? {
+                    tracing::warn!(
+                        %table_id,
+                        error = %e.as_report(),
+                        "skip update_refresh_job_status for stale dropped table"
+                    );
+                    Ok(())
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    pub async fn reset_all_refresh_jobs_to_idle(&self) -> MetaResult<()> {
+        let inner = self.inner.read().await;
+        RefreshJob::update_many()
+            .col_expr(
+                refresh_job::Column::CurrentStatus,
+                Expr::value(RefreshState::Idle),
+            )
+            .exec(&inner.db)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_refresh_job_interval(
+        &self,
+        table_id: TableId,
+        trigger_interval_secs: Option<i64>,
+    ) -> MetaResult<()> {
+        self.ensure_refresh_job(table_id).await?;
+        let inner = self.inner.read().await;
+        let active = refresh_job::ActiveModel {
+            table_id: Set(table_id),
+            trigger_interval_secs: Set(trigger_interval_secs),
+            ..Default::default()
+        };
+        RefreshJob::update(active).exec(&inner.db).await?;
+        Ok(())
+    }
+}
+
+async fn should_skip_refresh_job_db_err<C>(
+    db: &C,
+    table_id: TableId,
+    err: &sea_orm::DbErr,
+) -> MetaResult<bool>
+where
+    C: ConnectionTrait,
+{
+    if matches!(err, sea_orm::DbErr::RecordNotUpdated) {
+        return Ok(true);
+    }
+
+    if !matches!(
+        err.sql_err(),
+        Some(SqlErr::ForeignKeyConstraintViolation(_))
+    ) {
+        return Ok(false);
+    }
+
+    let table_exists = Table::find_by_id(table_id).one(db).await?.is_some();
+    Ok(!table_exists)
 }

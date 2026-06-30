@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -80,11 +80,9 @@ fn extract_column(expr: ExprImpl, columns: &mut Vec<ExprImpl>) {
                 extract_column(sub_expr.clone(), columns);
             }
         }
-        ExprImpl::InputRef(_) => {
-            if !columns.contains(&expr) {
-                // only add the column if not exists
-                columns.push(expr);
-            }
+        ExprImpl::InputRef(_) if !columns.contains(&expr) => {
+            // only add the column if not exists
+            columns.push(expr);
         }
         _ => (),
     }

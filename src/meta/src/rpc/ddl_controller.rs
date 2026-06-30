@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,76 +20,81 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use await_tree::{InstrumentAwait, span};
+use await_tree::InstrumentAwait;
 use either::Either;
 use itertools::Itertools;
-use risingwave_common::catalog::{AlterDatabaseParam, ColumnCatalog, ColumnId, FragmentTypeFlag};
-use risingwave_common::config::DefaultParallelism;
-use risingwave_common::hash::VnodeCountCompat;
-use risingwave_common::secret::{LocalSecretManager, SecretEncryption};
-use risingwave_common::system_param::reader::SystemParamsRead;
-use risingwave_common::util::stream_graph_visitor::{
-    visit_stream_node, visit_stream_node_body, visit_stream_node_cont_mut,
+use risingwave_common::catalog::{
+    AlterDatabaseParam, ColumnCatalog, ColumnId, Field, FragmentTypeFlag,
 };
-use risingwave_common::{bail, bail_not_implemented, must_match};
+use risingwave_common::hash::VnodeCountCompat;
+use risingwave_common::id::{JobId, TableId};
+use risingwave_common::secret::{LocalSecretManager, SecretEncryption};
+use risingwave_common::system_param::adaptive_parallelism_strategy::parse_strategy;
+use risingwave_common::system_param::reader::SystemParamsRead;
+use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont_mut;
+use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::connector_common::validate_connection;
+use risingwave_connector::sink::SinkParam;
+use risingwave_connector::sink::iceberg::IcebergSink;
 use risingwave_connector::source::cdc::CdcScanOptions;
 use risingwave_connector::source::{
     ConnectorProperties, SourceEnumeratorContext, UPSTREAM_SOURCE_KEY,
 };
-use risingwave_meta_model::exactly_once_iceberg_sink::{Column, Entity};
 use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::{
-    ConnectionId, DatabaseId, DispatcherType, FunctionId, IndexId, ObjectId, SchemaId, SecretId,
-    SinkId, SourceId, SubscriptionId, TableId, UserId, ViewId, WorkerId,
+    ConnectionId, DatabaseId, DispatcherType, FragmentId, FunctionId, IndexId, JobStatus, ObjectId,
+    SchemaId, SecretId, SinkId, SourceId, StreamingParallelism, SubscriptionId, UserId, ViewId,
+    streaming_job,
 };
 use risingwave_pb::catalog::{
-    Comment, Connection, CreateType, Database, Function, PbSink, Schema, Secret, Sink, Source,
+    Comment, Connection, CreateType, Database, Function, PbTable, Schema, Secret, Source,
     Subscription, Table, View,
 };
-use risingwave_pb::common::PbActorLocation;
 use risingwave_pb::ddl_service::alter_owner_request::Object;
 use risingwave_pb::ddl_service::{
     DdlProgress, TableJobType, WaitVersion, alter_name_request, alter_set_schema_request,
-    alter_swap_rename_request,
+    alter_swap_rename_request, streaming_job_resource_type,
 };
-use risingwave_pb::meta::table_fragments::PbActorStatus;
-use risingwave_pb::meta::table_fragments::actor_status::PbActorState;
+use risingwave_pb::meta::table_fragments::fragment::FragmentDistributionType as PbFragmentDistributionType;
+use risingwave_pb::plan_common::PbColumnCatalog;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_plan::{
-    MergeNode, PbDispatchOutputMapping, PbDispatcherType, PbStreamFragmentGraph,
+    PbDispatchOutputMapping, PbStreamFragmentGraph, PbStreamNode, PbUpstreamSinkInfo,
     StreamFragmentGraph as StreamFragmentGraphProto,
 };
 use risingwave_pb::telemetry::{PbTelemetryDatabaseObject, PbTelemetryEventStage};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use strum::Display;
 use thiserror_ext::AsReport;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::barrier::BarrierManagerRef;
+use crate::barrier::{BarrierManagerRef, Command};
 use crate::controller::catalog::{DropTableConnectorContext, ReleaseContext};
-use crate::controller::cluster::StreamingClusterInfo;
 use crate::controller::streaming_job::{FinishAutoRefreshSchemaSinkContext, SinkIntoTableContext};
-use crate::error::{MetaErrorInner, bail_invalid_parameter, bail_unavailable};
+use crate::controller::utils::build_select_node_list;
+use crate::error::{MetaErrorInner, bail_invalid_parameter};
+use crate::manager::iceberg_compaction::IcebergCompactionManagerRef;
+use crate::manager::iceberg_v3_sink::IcebergV3SinkManager;
+use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{
     IGNORED_NOTIFICATION_VERSION, LocalNotification, MetaSrvEnv, MetadataManager,
     NotificationVersion, StreamingJob, StreamingJobType,
 };
 use crate::model::{
-    DownstreamFragmentRelation, Fragment, FragmentDownstreamRelation, StreamContext,
-    StreamJobFragments, StreamJobFragmentsToCreate, TableParallelism,
+    DownstreamFragmentRelation, FragmentDownstreamRelation, FragmentId as CatalogFragmentId,
+    StreamContext, StreamJobFragments, StreamJobFragmentsToCreate,
 };
 use crate::stream::cdc::{
-    is_parallelized_backfill_enabled, try_init_parallel_cdc_table_snapshot_splits,
+    parallel_cdc_table_backfill_fragment, try_init_parallel_cdc_table_snapshot_splits,
 };
 use crate::stream::{
     ActorGraphBuildResult, ActorGraphBuilder, AutoRefreshSchemaSinkContext,
     CompleteStreamFragmentGraph, CreateStreamingJobContext, CreateStreamingJobOption,
-    GlobalStreamManagerRef, JobRescheduleTarget, ReplaceStreamJobContext, SourceChange,
-    SourceManagerRef, StreamFragmentGraph, check_sink_fragments_support_refresh_schema,
+    FragmentGraphDownstreamContext, FragmentGraphUpstreamContext, GlobalStreamManagerRef,
+    ParallelismPolicy, ReplaceStreamJobContext, ReschedulePolicy, SourceChange, SourceManagerRef,
+    StreamFragmentGraph, UpstreamSinkInfo, check_sink_fragments_support_refresh_schema,
     create_source_worker, rewrite_refresh_schema_sink_fragment, state_match, validate_sink,
 };
 use crate::telemetry::report_event;
@@ -127,13 +132,11 @@ impl std::fmt::Display for StreamingJobId {
 }
 
 impl StreamingJobId {
-    #[allow(dead_code)]
-    fn id(&self) -> TableId {
+    fn id(&self) -> JobId {
         match self {
-            StreamingJobId::MaterializedView(id)
-            | StreamingJobId::Sink(id)
-            | StreamingJobId::Table(_, id)
-            | StreamingJobId::Index(id) => *id,
+            StreamingJobId::MaterializedView(id) | StreamingJobId::Table(_, id) => id.as_job_id(),
+            StreamingJobId::Index(id) => id.as_job_id(),
+            StreamingJobId::Sink(id) => id.as_job_id(),
         }
     }
 }
@@ -153,22 +156,23 @@ pub enum DdlCommand {
     DropSchema(SchemaId, DropMode),
     CreateNonSharedSource(Source),
     DropSource(SourceId, DropMode),
+    ResetSource(SourceId),
     CreateFunction(Function),
-    DropFunction(FunctionId),
+    DropFunction(FunctionId, DropMode),
     CreateView(View, HashSet<ObjectId>),
     DropView(ViewId, DropMode),
     CreateStreamingJob {
         stream_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
-        affected_table_replace_info: Option<ReplaceStreamJobInfo>,
         dependencies: HashSet<ObjectId>,
-        specific_resource_group: Option<String>, // specific resource group
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        refresh_interval_sec: Option<u64>,
+        since_timestamp_epoch: Option<u64>,
     },
     DropStreamingJob {
         job_id: StreamingJobId,
         drop_mode: DropMode,
-        target_replace_info: Option<ReplaceStreamJobInfo>,
     },
     AlterName(alter_name_request::Object, String),
     AlterSwapRename(alter_swap_rename_request::Object),
@@ -180,11 +184,18 @@ pub enum DdlCommand {
     DropConnection(ConnectionId, DropMode),
     CreateSecret(Secret),
     AlterSecret(Secret),
-    DropSecret(SecretId),
+    DropSecret(SecretId, DropMode),
     CommentOn(Comment),
     CreateSubscription(Subscription),
     DropSubscription(SubscriptionId, DropMode),
+    AlterSubscriptionRetention {
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
+    },
     AlterDatabaseParam(DatabaseId, AlterDatabaseParam),
+    AlterDatabaseResourceGroup(DatabaseId, Option<String>, bool),
+    AlterStreamingJobConfig(JobId, HashMap<String, String>, Vec<String>),
 }
 
 impl DdlCommand {
@@ -193,17 +204,18 @@ impl DdlCommand {
         use Either::*;
         match self {
             DdlCommand::CreateDatabase(database) => Left(database.name.clone()),
-            DdlCommand::DropDatabase(id) => Right(*id),
+            DdlCommand::DropDatabase(id) => Right(id.as_object_id()),
             DdlCommand::CreateSchema(schema) => Left(schema.name.clone()),
-            DdlCommand::DropSchema(id, _) => Right(*id),
+            DdlCommand::DropSchema(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateNonSharedSource(source) => Left(source.name.clone()),
-            DdlCommand::DropSource(id, _) => Right(*id),
+            DdlCommand::DropSource(id, _) => Right(id.as_object_id()),
+            DdlCommand::ResetSource(id) => Right(id.as_object_id()),
             DdlCommand::CreateFunction(function) => Left(function.name.clone()),
-            DdlCommand::DropFunction(id) => Right(*id),
+            DdlCommand::DropFunction(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateView(view, _) => Left(view.name.clone()),
-            DdlCommand::DropView(id, _) => Right(*id),
+            DdlCommand::DropView(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateStreamingJob { stream_job, .. } => Left(stream_job.name()),
-            DdlCommand::DropStreamingJob { job_id, .. } => Right(job_id.id()),
+            DdlCommand::DropStreamingJob { job_id, .. } => Right(job_id.id().as_object_id()),
             DdlCommand::AlterName(object, _) => Left(format!("{object:?}")),
             DdlCommand::AlterSwapRename(object) => Left(format!("{object:?}")),
             DdlCommand::ReplaceStreamJob(info) => Left(info.streaming_job.name()),
@@ -211,14 +223,19 @@ impl DdlCommand {
             DdlCommand::AlterObjectOwner(object, _) => Left(format!("{object:?}")),
             DdlCommand::AlterSetSchema(object, _) => Left(format!("{object:?}")),
             DdlCommand::CreateConnection(connection) => Left(connection.name.clone()),
-            DdlCommand::DropConnection(id, _) => Right(*id),
+            DdlCommand::DropConnection(id, _) => Right(id.as_object_id()),
             DdlCommand::CreateSecret(secret) => Left(secret.name.clone()),
             DdlCommand::AlterSecret(secret) => Left(secret.name.clone()),
-            DdlCommand::DropSecret(id) => Right(*id),
-            DdlCommand::CommentOn(comment) => Right(comment.table_id as _),
+            DdlCommand::DropSecret(id, _) => Right(id.as_object_id()),
+            DdlCommand::CommentOn(comment) => Right(comment.table_id.into()),
             DdlCommand::CreateSubscription(subscription) => Left(subscription.name.clone()),
-            DdlCommand::DropSubscription(id, _) => Right(*id),
-            DdlCommand::AlterDatabaseParam(id, _) => Right(*id),
+            DdlCommand::DropSubscription(id, _) => Right(id.as_object_id()),
+            DdlCommand::AlterSubscriptionRetention {
+                subscription_id, ..
+            } => Right(subscription_id.as_object_id()),
+            DdlCommand::AlterDatabaseParam(id, _) => Right(id.as_object_id()),
+            DdlCommand::AlterDatabaseResourceGroup(id, _, _) => Right(id.as_object_id()),
+            DdlCommand::AlterStreamingJobConfig(job_id, _, _) => Right(job_id.as_object_id()),
         }
     }
 
@@ -227,11 +244,11 @@ impl DdlCommand {
             DdlCommand::DropDatabase(_)
             | DdlCommand::DropSchema(_, _)
             | DdlCommand::DropSource(_, _)
-            | DdlCommand::DropFunction(_)
+            | DdlCommand::DropFunction(_, _)
             | DdlCommand::DropView(_, _)
             | DdlCommand::DropStreamingJob { .. }
             | DdlCommand::DropConnection(_, _)
-            | DdlCommand::DropSecret(_)
+            | DdlCommand::DropSecret(_, _)
             | DdlCommand::DropSubscription(_, _)
             | DdlCommand::AlterName(_, _)
             | DdlCommand::AlterObjectOwner(_, _)
@@ -245,11 +262,15 @@ impl DdlCommand {
             | DdlCommand::CreateSecret(_)
             | DdlCommand::AlterSecret(_)
             | DdlCommand::AlterSwapRename(_)
-            | DdlCommand::AlterDatabaseParam(_, _) => true,
+            | DdlCommand::AlterDatabaseParam(_, _)
+            | DdlCommand::AlterDatabaseResourceGroup(_, _, _)
+            | DdlCommand::AlterStreamingJobConfig(_, _, _)
+            | DdlCommand::AlterSubscriptionRetention { .. } => true,
             DdlCommand::CreateStreamingJob { .. }
             | DdlCommand::CreateNonSharedSource(_)
             | DdlCommand::ReplaceStreamJob(_)
             | DdlCommand::AlterNonSharedSource(_)
+            | DdlCommand::ResetSource(_)
             | DdlCommand::CreateSubscription(_) => false,
         }
     }
@@ -263,6 +284,9 @@ pub struct DdlController {
     pub(crate) stream_manager: GlobalStreamManagerRef,
     pub(crate) source_manager: SourceManagerRef,
     barrier_manager: BarrierManagerRef,
+    sink_manager: SinkCoordinatorManager,
+    iceberg_compaction_manager: IcebergCompactionManagerRef,
+    iceberg_v3_sink_manager: IcebergV3SinkManager,
 
     // The semaphore is used to limit the number of concurrent streaming job creation.
     pub(crate) creating_streaming_job_permits: Arc<CreatingStreamingJobPermit>,
@@ -334,12 +358,41 @@ impl CreatingStreamingJobPermit {
 }
 
 impl DdlController {
+    fn validate_specified_parallelism(
+        specified_parallelism: Option<NonZeroUsize>,
+        specified_backfill_parallelism: Option<NonZeroUsize>,
+        max_parallelism: NonZeroUsize,
+    ) -> MetaResult<()> {
+        if let Some(parallelism) = specified_parallelism
+            && parallelism > max_parallelism
+        {
+            bail_invalid_parameter!(
+                "specified parallelism {} should not exceed max parallelism {}",
+                parallelism,
+                max_parallelism,
+            );
+        }
+        if let Some(backfill_parallelism) = specified_backfill_parallelism
+            && backfill_parallelism > max_parallelism
+        {
+            bail_invalid_parameter!(
+                "specified backfill parallelism {} should not exceed max parallelism {}",
+                backfill_parallelism,
+                max_parallelism,
+            );
+        }
+        Ok(())
+    }
+
     pub async fn new(
         env: MetaSrvEnv,
         metadata_manager: MetadataManager,
         stream_manager: GlobalStreamManagerRef,
         source_manager: SourceManagerRef,
         barrier_manager: BarrierManagerRef,
+        sink_manager: SinkCoordinatorManager,
+        iceberg_compaction_manager: IcebergCompactionManagerRef,
+        iceberg_v3_sink_manager: IcebergV3SinkManager,
     ) -> Self {
         let creating_streaming_job_permits = Arc::new(CreatingStreamingJobPermit::new(&env).await);
         Self {
@@ -348,6 +401,9 @@ impl DdlController {
             stream_manager,
             source_manager,
             barrier_manager,
+            sink_manager,
+            iceberg_compaction_manager,
+            iceberg_v3_sink_manager,
             creating_streaming_job_permits,
             seq: Arc::new(AtomicU64::new(0)),
         }
@@ -374,7 +430,7 @@ impl DdlController {
         let await_tree_span = await_tree::span!("{command}({})", command.object());
 
         let ctrl = self.clone();
-        let fut = async move {
+        let fut = Box::pin(async move {
             match command {
                 DdlCommand::CreateDatabase(database) => ctrl.create_database(database).await,
                 DdlCommand::DropDatabase(database_id) => ctrl.drop_database(database_id).await,
@@ -388,8 +444,11 @@ impl DdlController {
                 DdlCommand::DropSource(source_id, drop_mode) => {
                     ctrl.drop_source(source_id, drop_mode).await
                 }
+                DdlCommand::ResetSource(source_id) => ctrl.reset_source(source_id).await,
                 DdlCommand::CreateFunction(function) => ctrl.create_function(function).await,
-                DdlCommand::DropFunction(function_id) => ctrl.drop_function(function_id).await,
+                DdlCommand::DropFunction(function_id, drop_mode) => {
+                    ctrl.drop_function(function_id, drop_mode).await
+                }
                 DdlCommand::CreateView(view, dependencies) => {
                     ctrl.create_view(view, dependencies).await
                 }
@@ -399,28 +458,25 @@ impl DdlController {
                 DdlCommand::CreateStreamingJob {
                     stream_job,
                     fragment_graph,
-                    affected_table_replace_info,
                     dependencies,
-                    specific_resource_group,
+                    resource_type,
                     if_not_exists,
+                    refresh_interval_sec,
+                    since_timestamp_epoch,
                 } => {
                     ctrl.create_streaming_job(
                         stream_job,
                         fragment_graph,
-                        affected_table_replace_info,
                         dependencies,
-                        specific_resource_group,
+                        resource_type,
                         if_not_exists,
+                        refresh_interval_sec,
+                        since_timestamp_epoch,
                     )
                     .await
                 }
-                DdlCommand::DropStreamingJob {
-                    job_id,
-                    drop_mode,
-                    target_replace_info,
-                } => {
-                    ctrl.drop_streaming_job(job_id, drop_mode, target_replace_info)
-                        .await
+                DdlCommand::DropStreamingJob { job_id, drop_mode } => {
+                    ctrl.drop_streaming_job(job_id, drop_mode).await
                 }
                 DdlCommand::ReplaceStreamJob(ReplaceStreamJobInfo {
                     streaming_job,
@@ -440,7 +496,9 @@ impl DdlController {
                     ctrl.drop_connection(connection_id, drop_mode).await
                 }
                 DdlCommand::CreateSecret(secret) => ctrl.create_secret(secret).await,
-                DdlCommand::DropSecret(secret_id) => ctrl.drop_secret(secret_id).await,
+                DdlCommand::DropSecret(secret_id, drop_mode) => {
+                    ctrl.drop_secret(secret_id, drop_mode).await
+                }
                 DdlCommand::AlterSecret(secret) => ctrl.alter_secret(secret).await,
                 DdlCommand::AlterNonSharedSource(source) => {
                     ctrl.alter_non_shared_source(source).await
@@ -452,12 +510,32 @@ impl DdlController {
                 DdlCommand::DropSubscription(subscription_id, drop_mode) => {
                     ctrl.drop_subscription(subscription_id, drop_mode).await
                 }
+                DdlCommand::AlterSubscriptionRetention {
+                    subscription_id,
+                    retention_seconds,
+                    definition,
+                } => {
+                    ctrl.alter_subscription_retention(
+                        subscription_id,
+                        retention_seconds,
+                        definition,
+                    )
+                    .await
+                }
                 DdlCommand::AlterSwapRename(objects) => ctrl.alter_swap_rename(objects).await,
                 DdlCommand::AlterDatabaseParam(database_id, param) => {
                     ctrl.alter_database_param(database_id, param).await
                 }
+                DdlCommand::AlterDatabaseResourceGroup(database_id, resource_group, deferred) => {
+                    ctrl.alter_database_resource_group(database_id, resource_group, deferred)
+                        .await
+                }
+                DdlCommand::AlterStreamingJobConfig(job_id, entries_to_add, keys_to_remove) => {
+                    ctrl.alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
+                        .await
+                }
             }
-        }
+        })
         .in_current_span();
         let fut = (self.env.await_tree_reg())
             .register(await_tree_key, await_tree_span)
@@ -465,7 +543,7 @@ impl DdlController {
         let notification_version = tokio::spawn(fut).await.map_err(|e| anyhow!(e))??;
         Ok(Some(WaitVersion {
             catalog_version: notification_version,
-            hummock_version_id: self.barrier_manager.get_hummock_version_id().await.to_u64(),
+            hummock_version_id: self.barrier_manager.get_hummock_version_id().await,
         }))
     }
 
@@ -493,11 +571,11 @@ impl DdlController {
     #[tracing::instrument(skip(self), level = "debug")]
     pub async fn reschedule_streaming_job(
         &self,
-        job_id: u32,
-        target: JobRescheduleTarget,
+        job_id: JobId,
+        target: ReschedulePolicy,
         mut deferred: bool,
     ) -> MetaResult<()> {
-        tracing::info!("alter parallelism");
+        tracing::info!("altering parallelism for job {}", job_id);
         if self.barrier_manager.check_status_running().is_err() {
             tracing::info!(
                 "alter parallelism is set to deferred mode because the system is in recovery state"
@@ -510,10 +588,29 @@ impl DdlController {
             .await
     }
 
+    pub async fn reschedule_streaming_job_backfill_parallelism(
+        &self,
+        job_id: JobId,
+        parallelism: Option<ParallelismPolicy>,
+        mut deferred: bool,
+    ) -> MetaResult<()> {
+        tracing::info!("altering backfill parallelism for job {}", job_id);
+        if self.barrier_manager.check_status_running().is_err() {
+            tracing::info!(
+                "alter backfill parallelism is set to deferred mode because the system is in recovery state"
+            );
+            deferred = true;
+        }
+
+        self.stream_manager
+            .reschedule_streaming_job_backfill_parallelism(job_id, parallelism, deferred)
+            .await
+    }
+
     pub async fn reschedule_cdc_table_backfill(
         &self,
-        job_id: u32,
-        target: JobRescheduleTarget,
+        job_id: JobId,
+        target: ReschedulePolicy,
     ) -> MetaResult<()> {
         tracing::info!("alter CDC table backfill parallelism");
         if self.barrier_manager.check_status_running().is_err() {
@@ -524,14 +621,27 @@ impl DdlController {
             .await
     }
 
+    pub async fn reschedule_fragments(
+        &self,
+        fragment_targets: HashMap<FragmentId, Option<StreamingParallelism>>,
+    ) -> MetaResult<()> {
+        tracing::info!(
+            "altering parallelism for fragments {:?}",
+            fragment_targets.keys()
+        );
+        let fragment_targets = fragment_targets
+            .into_iter()
+            .map(|(fragment_id, parallelism)| (fragment_id as CatalogFragmentId, parallelism))
+            .collect();
+
+        self.stream_manager
+            .reschedule_fragments(fragment_targets)
+            .await
+    }
+
     async fn drop_database(&self, database_id: DatabaseId) -> MetaResult<NotificationVersion> {
-        self.drop_object(
-            ObjectType::Database,
-            database_id as _,
-            DropMode::Cascade,
-            None,
-        )
-        .await
+        self.drop_object(ObjectType::Database, database_id, DropMode::Cascade)
+            .await
     }
 
     async fn create_schema(&self, schema: Schema) -> MetaResult<NotificationVersion> {
@@ -546,7 +656,7 @@ impl DdlController {
         schema_id: SchemaId,
         drop_mode: DropMode,
     ) -> MetaResult<NotificationVersion> {
-        self.drop_object(ObjectType::Schema, schema_id as _, drop_mode, None)
+        self.drop_object(ObjectType::Schema, schema_id, drop_mode)
             .await
     }
 
@@ -572,8 +682,32 @@ impl DdlController {
         source_id: SourceId,
         drop_mode: DropMode,
     ) -> MetaResult<NotificationVersion> {
-        self.drop_object(ObjectType::Source, source_id as _, drop_mode, None)
+        self.drop_object(ObjectType::Source, source_id, drop_mode)
             .await
+    }
+
+    async fn reset_source(&self, source_id: SourceId) -> MetaResult<NotificationVersion> {
+        tracing::info!(source_id = %source_id, "resetting CDC source offset to latest");
+
+        // Get database_id for the source
+        let database_id = self
+            .metadata_manager
+            .catalog_controller
+            .get_object_database_id(source_id)
+            .await?;
+
+        self.stream_manager
+            .barrier_scheduler
+            .run_command(database_id, Command::ResetSource { source_id })
+            .await?;
+
+        // RESET SOURCE doesn't modify catalog, so return the current catalog version
+        let version = self
+            .metadata_manager
+            .catalog_controller
+            .notify_frontend_trivial()
+            .await;
+        Ok(version)
     }
 
     /// This replaces the source in the catalog.
@@ -592,14 +726,13 @@ impl DdlController {
             .await
     }
 
-    async fn drop_function(&self, function_id: FunctionId) -> MetaResult<NotificationVersion> {
-        self.drop_object(
-            ObjectType::Function,
-            function_id as _,
-            DropMode::Restrict,
-            None,
-        )
-        .await
+    async fn drop_function(
+        &self,
+        function_id: FunctionId,
+        drop_mode: DropMode,
+    ) -> MetaResult<NotificationVersion> {
+        self.drop_object(ObjectType::Function, function_id, drop_mode)
+            .await
     }
 
     async fn create_view(
@@ -618,8 +751,7 @@ impl DdlController {
         view_id: ViewId,
         drop_mode: DropMode,
     ) -> MetaResult<NotificationVersion> {
-        self.drop_object(ObjectType::View, view_id as _, drop_mode, None)
-            .await
+        self.drop_object(ObjectType::View, view_id, drop_mode).await
     }
 
     async fn create_connection(&self, connection: Connection) -> MetaResult<NotificationVersion> {
@@ -635,7 +767,7 @@ impl DdlController {
         connection_id: ConnectionId,
         drop_mode: DropMode,
     ) -> MetaResult<NotificationVersion> {
-        self.drop_object(ObjectType::Connection, connection_id as _, drop_mode, None)
+        self.drop_object(ObjectType::Connection, connection_id, drop_mode)
             .await
     }
 
@@ -657,6 +789,21 @@ impl DdlController {
                 updated_db.checkpoint_frequency.map(|v| v as u64),
             )
             .await?;
+        Ok(version)
+    }
+
+    async fn alter_database_resource_group(
+        &self,
+        database_id: DatabaseId,
+        resource_group: Option<String>,
+        _deferred: bool,
+    ) -> MetaResult<NotificationVersion> {
+        let version = self
+            .metadata_manager
+            .catalog_controller
+            .alter_database_resource_group(database_id, resource_group)
+            .await?;
+
         Ok(version)
     }
 
@@ -693,8 +840,12 @@ impl DdlController {
             .await
     }
 
-    async fn drop_secret(&self, secret_id: SecretId) -> MetaResult<NotificationVersion> {
-        self.drop_object(ObjectType::Secret, secret_id as _, DropMode::Restrict, None)
+    async fn drop_secret(
+        &self,
+        secret_id: SecretId,
+        drop_mode: DropMode,
+    ) -> MetaResult<NotificationVersion> {
+        self.drop_object(ObjectType::Secret, secret_id, drop_mode)
             .await
     }
 
@@ -729,7 +880,7 @@ impl DdlController {
             let _ = self
                 .metadata_manager
                 .catalog_controller
-                .try_abort_creating_subscription(subscription.id as _)
+                .try_abort_creating_subscription(subscription.id)
                 .await
                 .inspect_err(|e| {
                     tracing::error!(
@@ -762,16 +913,41 @@ impl DdlController {
             .get_subscription_by_id(subscription_id)
             .await?;
         let table_id = subscription.dependent_table_id;
-        let database_id = subscription.database_id.into();
+        let database_id = subscription.database_id;
         let (_, version) = self
             .metadata_manager
             .catalog_controller
-            .drop_object(ObjectType::Subscription, subscription_id as _, drop_mode)
+            .drop_object(ObjectType::Subscription, subscription_id, drop_mode)
             .await?;
         self.stream_manager
-            .drop_subscription(database_id, subscription_id as _, table_id)
+            .drop_subscription(database_id, subscription_id, table_id)
             .await;
         tracing::debug!("finish drop subscription");
+        Ok(version)
+    }
+
+    async fn alter_subscription_retention(
+        &self,
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
+    ) -> MetaResult<NotificationVersion> {
+        tracing::debug!("alter subscription retention");
+        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
+        let (version, subscription) = self
+            .metadata_manager
+            .catalog_controller
+            .alter_subscription_retention(subscription_id, retention_seconds, definition)
+            .await?;
+        self.stream_manager
+            .alter_subscription_retention(
+                subscription.database_id,
+                subscription.id,
+                subscription.dependent_table_id,
+                subscription.retention_seconds,
+            )
+            .await?;
+        tracing::debug!("finish alter subscription retention");
         Ok(version)
     }
 
@@ -782,15 +958,12 @@ impl DdlController {
         table: &Table,
         table_fragments: &StreamJobFragments,
     ) -> MetaResult<()> {
-        let stream_scan_fragment = table_fragments
-            .fragments
-            .values()
-            .filter(|f| {
+        let stream_scan_fragment =
+            Itertools::exactly_one(table_fragments.fragments.values().filter(|f| {
                 f.fragment_type_mask.contains(FragmentTypeFlag::StreamScan)
                     || f.fragment_type_mask
                         .contains(FragmentTypeFlag::StreamCdcScan)
-            })
-            .exactly_one()
+            }))
             .ok()
             .with_context(|| {
                 format!(
@@ -798,7 +971,10 @@ impl DdlController {
                     table_fragments.fragments
                 )
             })?;
-        fn assert_parallelism(stream_scan_fragment: &Fragment, node_body: &Option<NodeBody>) {
+        fn assert_parallelism(
+            distribution_type: PbFragmentDistributionType,
+            node_body: &Option<NodeBody>,
+        ) {
             if let Some(NodeBody::StreamCdcScan(node)) = node_body {
                 if let Some(o) = node.options
                     && CdcScanOptions::from_proto(&o).is_parallelized_backfill()
@@ -806,9 +982,9 @@ impl DdlController {
                     // Use parallel CDC backfill.
                 } else {
                     assert_eq!(
-                        stream_scan_fragment.actors.len(),
-                        1,
-                        "Stream scan fragment should have only one actor"
+                        distribution_type,
+                        PbFragmentDistributionType::Single,
+                        "Non-parallelized CDC scan fragment should have Single distribution"
                     );
                 }
             }
@@ -816,7 +992,10 @@ impl DdlController {
         let mut found_cdc_scan = false;
         match &stream_scan_fragment.nodes.node_body {
             Some(NodeBody::StreamCdcScan(_)) => {
-                assert_parallelism(stream_scan_fragment, &stream_scan_fragment.nodes.node_body);
+                assert_parallelism(
+                    stream_scan_fragment.distribution_type,
+                    &stream_scan_fragment.nodes.node_body,
+                );
                 if self
                     .validate_cdc_table_inner(&stream_scan_fragment.nodes.node_body, table.id)
                     .await?
@@ -827,7 +1006,7 @@ impl DdlController {
             // When there's generated columns, the cdc scan node is wrapped in a project node
             Some(NodeBody::Project(_)) => {
                 for input in &stream_scan_fragment.nodes.input {
-                    assert_parallelism(stream_scan_fragment, &input.node_body);
+                    assert_parallelism(stream_scan_fragment.distribution_type, &input.node_body);
                     if self
                         .validate_cdc_table_inner(&input.node_body, table.id)
                         .await?
@@ -849,9 +1028,8 @@ impl DdlController {
     async fn validate_cdc_table_inner(
         &self,
         node_body: &Option<NodeBody>,
-        table_id: u32,
+        table_id: TableId,
     ) -> MetaResult<bool> {
-        let meta_store = self.env.meta_store_ref();
         if let Some(NodeBody::StreamCdcScan(stream_cdc_scan)) = node_body
             && let Some(ref cdc_table_desc) = stream_cdc_scan.cdc_table_desc
         {
@@ -868,20 +1046,6 @@ impl DdlController {
                 .create_split_enumerator(SourceEnumeratorContext::dummy().into())
                 .await?;
 
-            if is_parallelized_backfill_enabled(stream_cdc_scan) {
-                // Create parallel splits for a CDC table. The resulted split assignments are persisted and immutable.
-                try_init_parallel_cdc_table_snapshot_splits(
-                    table_id,
-                    cdc_table_desc,
-                    meta_store,
-                    &stream_cdc_scan.options,
-                    self.env.opts.cdc_table_split_init_insert_batch_size,
-                    self.env.opts.cdc_table_split_init_sleep_interval_splits,
-                    self.env.opts.cdc_table_split_init_sleep_duration_millis,
-                )
-                .await?;
-            }
-
             tracing::debug!(?table_id, "validate cdc table success");
             Ok(true)
         } else {
@@ -889,209 +1053,16 @@ impl DdlController {
         }
     }
 
-    // Here we modify the union node of the downstream table by the TableFragments of the to-be-created sink upstream.
-    // The merge in the union has already been set up in the frontend and will be filled with specific upstream actors in this function.
-    // Meanwhile, the Dispatcher corresponding to the upstream of the merge will also be added to the replace table context here.
-    pub(crate) async fn inject_replace_table_job_for_table_sink(
-        &self,
-        tmp_id: u32,
-        mgr: &MetadataManager,
-        stream_ctx: StreamContext,
-        sink: Option<&Sink>,
-        creating_sink_table_fragments: Option<&StreamJobFragments>,
-        dropping_sink_id: Option<SinkId>,
-        streaming_job: &StreamingJob,
-        fragment_graph: StreamFragmentGraph,
-    ) -> MetaResult<(ReplaceStreamJobContext, StreamJobFragmentsToCreate)> {
-        let (mut replace_table_ctx, mut stream_job_fragments) = self
-            .build_replace_job(stream_ctx, streaming_job, fragment_graph, tmp_id as _, None)
+    pub async fn validate_table_for_sink(&self, table_id: TableId) -> MetaResult<()> {
+        let migrated = self
+            .metadata_manager
+            .catalog_controller
+            .has_table_been_migrated(table_id)
             .await?;
-
-        let target_table = streaming_job.table().unwrap();
-
-        if let Some(creating_sink_table_fragments) = creating_sink_table_fragments {
-            let sink_fragment = creating_sink_table_fragments.sink_fragment().unwrap();
-            let sink = sink.expect("sink not found");
-            Self::inject_replace_table_plan_for_sink(
-                sink.id,
-                &sink_fragment,
-                target_table,
-                &mut replace_table_ctx,
-                stream_job_fragments.inner.union_fragment_for_table(),
-                None,
-            );
-        }
-
-        let [table_catalog]: [_; 1] = mgr
-            .get_table_catalog_by_ids(vec![target_table.id])
-            .await?
-            .try_into()
-            .expect("Target table should exist in sink into table");
-
-        {
-            let catalogs = mgr
-                .get_sink_catalog_by_ids(&table_catalog.incoming_sinks)
-                .await?;
-
-            for sink in catalogs {
-                let sink_id = sink.id;
-
-                if let Some(dropping_sink_id) = dropping_sink_id
-                    && sink_id == (dropping_sink_id as u32)
-                {
-                    continue;
-                };
-
-                let sink_table_fragments = mgr
-                    .get_job_fragments_by_id(&risingwave_common::catalog::TableId::new(sink_id))
-                    .await?;
-
-                let sink_fragment = sink_table_fragments.sink_fragment().unwrap();
-
-                Self::inject_replace_table_plan_for_sink(
-                    sink_id,
-                    &sink_fragment,
-                    target_table,
-                    &mut replace_table_ctx,
-                    stream_job_fragments.inner.union_fragment_for_table(),
-                    Some(&sink.unique_identity()),
-                );
-            }
-        }
-
-        // check if the union fragment is fully assigned.
-        for fragment in stream_job_fragments.fragments.values() {
-            {
-                {
-                    visit_stream_node_body(&fragment.nodes, |node| {
-                        if let NodeBody::Merge(merge_node) = node {
-                            let upstream_fragment_id = merge_node.upstream_fragment_id;
-                            if let Some(external_upstream_fragment_downstreams) = replace_table_ctx
-                                .upstream_fragment_downstreams
-                                .get(&upstream_fragment_id)
-                            {
-                                let mut upstream_fragment_downstreams =
-                                    external_upstream_fragment_downstreams.iter().filter(
-                                        |downstream| {
-                                            downstream.downstream_fragment_id
-                                                == fragment.fragment_id
-                                        },
-                                    );
-                                assert!(
-                                    upstream_fragment_downstreams.next().is_some(),
-                                    "All the mergers for the union should have been fully assigned beforehand."
-                                );
-                            } else {
-                                let mut upstream_fragment_downstreams = stream_job_fragments
-                                    .downstreams
-                                    .get(&upstream_fragment_id)
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|downstream| {
-                                        downstream.downstream_fragment_id == fragment.fragment_id
-                                    });
-                                assert!(
-                                    upstream_fragment_downstreams.next().is_some(),
-                                    "All the mergers for the union should have been fully assigned beforehand."
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-        }
-
-        Ok((replace_table_ctx, stream_job_fragments))
-    }
-
-    pub(crate) fn inject_replace_table_plan_for_sink(
-        sink_id: u32,
-        sink_fragment: &Fragment,
-        table: &Table,
-        replace_table_ctx: &mut ReplaceStreamJobContext,
-        union_fragment: &mut Fragment,
-        unique_identity: Option<&str>,
-    ) {
-        let sink_fields = sink_fragment.nodes.fields.clone();
-
-        let output_indices = sink_fields
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| idx as _)
-            .collect_vec();
-
-        let dist_key_indices = table.distribution_key.iter().map(|i| *i as _).collect_vec();
-
-        let sink_fragment_downstreams = replace_table_ctx
-            .upstream_fragment_downstreams
-            .entry(sink_fragment.fragment_id)
-            .or_default();
-
-        {
-            sink_fragment_downstreams.push(DownstreamFragmentRelation {
-                downstream_fragment_id: union_fragment.fragment_id,
-                dispatcher_type: DispatcherType::Hash,
-                dist_key_indices: dist_key_indices.clone(),
-                output_mapping: PbDispatchOutputMapping::simple(output_indices),
-            });
-        }
-
-        let upstream_fragment_id = sink_fragment.fragment_id;
-
-        let mut max_operator_id = 0;
-
-        visit_stream_node(&union_fragment.nodes, |node| {
-            max_operator_id = max_operator_id.max(node.operator_id);
-        });
-
-        {
-            {
-                visit_stream_node_cont_mut(&mut union_fragment.nodes, |node| {
-                    if let Some(NodeBody::Union(_)) = &mut node.node_body {
-                        for input_project_node in &mut node.input {
-                            if let Some(NodeBody::Project(_)) = &mut input_project_node.node_body {
-                                let merge_stream_node =
-                                    input_project_node.input.iter_mut().exactly_one().unwrap();
-
-                                // we need to align nodes here
-                                if input_project_node.identity.as_str()
-                                    != unique_identity
-                                        .unwrap_or(PbSink::UNIQUE_IDENTITY_FOR_CREATING_TABLE_SINK)
-                                {
-                                    continue;
-                                }
-
-                                if let Some(NodeBody::Merge(merge_node)) =
-                                    &mut merge_stream_node.node_body
-                                {
-                                    {
-                                        merge_stream_node.identity =
-                                            format!("MergeExecutor(from sink {})", sink_id);
-                                        merge_stream_node.operator_id = max_operator_id + 1;
-
-                                        input_project_node.identity =
-                                            format!("ProjectExecutor(from sink {})", sink_id);
-                                        input_project_node.operator_id = max_operator_id + 2;
-                                    }
-
-                                    **merge_node = {
-                                        MergeNode {
-                                            upstream_fragment_id,
-                                            upstream_dispatcher_type: PbDispatcherType::Hash as _,
-                                            ..Default::default()
-                                        }
-                                    };
-
-                                    merge_stream_node.fields = sink_fields.to_vec();
-
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    true
-                });
-            }
+        if !migrated {
+            Err(anyhow::anyhow!("Creating sink into table is not allowed for unmigrated table {}. Please migrate it first.", table_id).into())
+        } else {
+            Ok(())
         }
     }
 
@@ -1102,13 +1073,31 @@ impl DdlController {
         &self,
         mut streaming_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
-        affected_table_replace_info: Option<ReplaceStreamJobInfo>,
         dependencies: HashSet<ObjectId>,
-        specific_resource_group: Option<String>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        refresh_interval_sec: Option<u64>,
+        since_timestamp_epoch: Option<u64>,
     ) -> MetaResult<NotificationVersion> {
+        if let StreamingJob::Sink(sink) = &streaming_job
+            && let Some(target_table) = sink.target_table
+        {
+            self.validate_table_for_sink(target_table).await?;
+        }
         let ctx = StreamContext::from_protobuf(fragment_graph.get_ctx().unwrap());
-        let check_ret = self
+        let adaptive_parallelism_strategy =
+            (!fragment_graph.adaptive_parallelism_strategy.is_empty()).then(|| {
+                parse_strategy(&fragment_graph.adaptive_parallelism_strategy)
+                    .expect("adaptive parallelism strategy should be validated in frontend")
+            });
+        let backfill_adaptive_parallelism_strategy = (!fragment_graph
+            .backfill_adaptive_parallelism_strategy
+            .is_empty())
+        .then(|| {
+            parse_strategy(&fragment_graph.backfill_adaptive_parallelism_strategy)
+                .expect("backfill adaptive parallelism strategy should be validated in frontend")
+        });
+        let streaming_job_model = match self
             .metadata_manager
             .catalog_controller
             .create_job_catalog(
@@ -1117,29 +1106,36 @@ impl DdlController {
                 &fragment_graph.parallelism,
                 fragment_graph.max_parallelism as _,
                 dependencies,
-                specific_resource_group.clone(),
+                resource_type.clone(),
+                &fragment_graph.backfill_parallelism,
+                adaptive_parallelism_strategy,
+                backfill_adaptive_parallelism_strategy,
+                refresh_interval_sec,
             )
-            .await;
-        if let Err(meta_err) = check_ret {
-            if !if_not_exists {
-                return Err(meta_err);
-            }
-            return if let MetaErrorInner::Duplicated(_, _, Some(job_id)) = meta_err.inner() {
-                if streaming_job.create_type() == CreateType::Foreground {
-                    let database_id = streaming_job.database_id();
-                    self.metadata_manager
-                        .wait_streaming_job_finished(database_id.into(), *job_id)
-                        .await
-                } else {
-                    Ok(IGNORED_NOTIFICATION_VERSION)
+            .await
+        {
+            Ok(model) => model,
+            Err(meta_err) => {
+                if !if_not_exists {
+                    return Err(meta_err);
                 }
-            } else {
-                Err(meta_err)
-            };
-        }
+                return if let MetaErrorInner::Duplicated(_, _, Some(job_id)) = meta_err.inner() {
+                    if streaming_job.create_type() == CreateType::Foreground {
+                        let database_id = streaming_job.database_id();
+                        self.metadata_manager
+                            .wait_streaming_job_finished(database_id, *job_id)
+                            .await
+                    } else {
+                        Ok(IGNORED_NOTIFICATION_VERSION)
+                    }
+                } else {
+                    Err(meta_err)
+                };
+            }
+        };
         let job_id = streaming_job.id();
         tracing::debug!(
-            id = job_id,
+            id = %job_id,
             definition = streaming_job.definition(),
             create_type = streaming_job.create_type().as_str_name(),
             job_type = ?streaming_job.job_type(),
@@ -1162,22 +1158,31 @@ impl DdlController {
             StreamingJob::Table(Some(src), _, _) | StreamingJob::Source(src) => Some(src.id),
             _ => None,
         };
-
-        // create streaming job.
-        match self
-            .create_streaming_job_inner(
+        // Generate streaming job metadata and issue the create command in two steps, so that the
+        // error phase is classified at the barrier command boundary.
+        let create_result = match self
+            .generate_streaming_job(
                 ctx,
                 streaming_job,
                 fragment_graph,
-                affected_table_replace_info,
-                specific_resource_group,
-                permit,
+                resource_type,
+                streaming_job_model,
+                since_timestamp_epoch,
             )
             .await
         {
+            Ok((stream_job_fragments, ctx)) => self
+                .stream_manager
+                .create_streaming_job(stream_job_fragments, ctx, permit)
+                .await
+                .map_err(|err| (err, true)),
+            Err(err) => Err((err, false)),
+        };
+
+        match create_result {
             Ok(version) => Ok(version),
-            Err(err) => {
-                tracing::error!(id = job_id, error = %err.as_report(), "failed to create streaming job");
+            Err((err, is_cancelled)) => {
+                tracing::error!(id = %job_id, error = %err.as_report(), "failed to create streaming job");
                 let event = risingwave_pb::meta::event_log::EventCreateStreamJobFail {
                     id: job_id,
                     name,
@@ -1190,15 +1195,15 @@ impl DdlController {
                 let (aborted, _) = self
                     .metadata_manager
                     .catalog_controller
-                    .try_abort_creating_streaming_job(job_id as _, false)
+                    .try_abort_creating_streaming_job(job_id, is_cancelled)
                     .await?;
                 if aborted {
-                    tracing::warn!(id = job_id, "aborted streaming job");
+                    tracing::warn!(id = %job_id, is_cancelled, "aborted streaming job");
                     // FIXME: might also need other cleanup here
                     if let Some(source_id) = source_id {
                         self.source_manager
                             .apply_source_change(SourceChange::DropSource {
-                                dropped_source_ids: vec![source_id as SourceId],
+                                dropped_source_ids: vec![source_id],
                             })
                             .await;
                     }
@@ -1209,15 +1214,15 @@ impl DdlController {
     }
 
     #[await_tree::instrument(boxed)]
-    async fn create_streaming_job_inner(
+    async fn generate_streaming_job(
         &self,
         ctx: StreamContext,
         mut streaming_job: StreamingJob,
         fragment_graph: StreamFragmentGraphProto,
-        affected_table_replace_info: Option<ReplaceStreamJobInfo>,
-        specific_resource_group: Option<String>,
-        permit: OwnedSemaphorePermit,
-    ) -> MetaResult<NotificationVersion> {
+        resource_type: streaming_job_resource_type::ResourceType,
+        streaming_job_model: streaming_job::Model,
+        since_timestamp_epoch: Option<u64>,
+    ) -> MetaResult<(StreamJobFragmentsToCreate, CreateStreamingJobContext)> {
         let mut fragment_graph =
             StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
         streaming_job.set_info_from_graph(&fragment_graph);
@@ -1234,48 +1239,16 @@ impl DdlController {
             .await?;
         fragment_graph.refill_internal_table_ids(table_id_map);
 
-        let affected_table_replace_info = match affected_table_replace_info {
-            Some(replace_table_info) => {
-                assert!(
-                    specific_resource_group.is_none(),
-                    "specific_resource_group is not supported for replace table (alter column or sink into table)"
-                );
-
-                let ReplaceStreamJobInfo {
-                    mut streaming_job,
-                    fragment_graph,
-                    ..
-                } = replace_table_info;
-
-                // Ensure the max parallelism unchanged before replacing table.
-                let original_max_parallelism = self
-                    .metadata_manager
-                    .get_job_max_parallelism(streaming_job.id().into())
-                    .await?;
-                let fragment_graph = PbStreamFragmentGraph {
-                    max_parallelism: original_max_parallelism as _,
-                    ..fragment_graph
-                };
-
-                let fragment_graph =
-                    StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
-                streaming_job.set_info_from_graph(&fragment_graph);
-                let streaming_job = streaming_job;
-
-                Some((streaming_job, fragment_graph))
-            }
-            None => None,
-        };
-
         // create fragment and actor catalogs.
-        tracing::debug!(id = streaming_job.id(), "building streaming job");
+        tracing::debug!(id = %streaming_job.id(), "building streaming job");
         let (ctx, stream_job_fragments) = self
             .build_stream_job(
                 ctx,
                 streaming_job,
                 fragment_graph,
-                affected_table_replace_info,
-                specific_resource_group,
+                resource_type,
+                streaming_job_model,
+                since_timestamp_epoch,
             )
             .await?;
 
@@ -1307,12 +1280,24 @@ impl DdlController {
                     attr,
                 );
             }
-            StreamingJob::Sink(sink, _) => {
+            StreamingJob::Sink(sink) => {
                 if sink.auto_refresh_schema_from_table.is_some() {
-                    check_sink_fragments_support_refresh_schema(&stream_job_fragments.fragments)?
+                    check_sink_fragments_support_refresh_schema(&stream_job_fragments.fragments)?;
                 }
                 // Validate the sink on the connector node.
                 validate_sink(sink).await?;
+                // For Iceberg V3 sinks, spawn the per-sink commit worker now
+                // so it's ready to receive epoch reports from the very first
+                // barrier instead of relying on lazy registration on every
+                // commit.
+                if crate::manager::iceberg_v3_sink::is_iceberg_v3_sink(&sink.properties) {
+                    let iceberg_config =
+                        crate::manager::iceberg_v3_sink::build_iceberg_config(sink)?;
+                    self.iceberg_v3_sink_manager
+                        .register_v3_sink(sink.id, iceberg_config)
+                        .await
+                        .map_err(|e| anyhow!(e).context("register v3 sink worker"))?;
+                }
                 let connector_name = sink.get_properties().get(UPSTREAM_SOURCE_KEY).cloned();
                 let attr = sink.format_desc.as_ref().map(|sink_info| {
                     jsonbb::json!({
@@ -1352,180 +1337,43 @@ impl DdlController {
             _ => {}
         }
 
+        let backfill_orders = ctx.fragment_backfill_ordering.to_meta_model();
         self.metadata_manager
             .catalog_controller
-            .prepare_stream_job_fragments(&stream_job_fragments, streaming_job, false)
+            .prepare_stream_job_fragments(
+                &stream_job_fragments,
+                streaming_job,
+                false,
+                Some(backfill_orders),
+            )
             .await?;
 
-        // create streaming jobs.
-        let stream_job_id = streaming_job.id();
-        match (streaming_job.create_type(), &streaming_job) {
-            // TODO(August): Unify background sink into table's creation path with MV below.
-            (CreateType::Unspecified, _)
-            | (CreateType::Foreground, _)
-            | (CreateType::Background, StreamingJob::Sink(_, Some(_))) => {
-                let version = self
-                    .stream_manager
-                    .create_streaming_job(stream_job_fragments, ctx, None)
-                    .await?;
-                Ok(version)
-            }
-            (CreateType::Background, _) => {
-                let await_tree_key = format!("Background DDL Worker ({})", streaming_job.id());
-                let await_tree_span =
-                    span!("{:?}({})", streaming_job.job_type(), streaming_job.name());
-
-                let ctrl = self.clone();
-                let (tx, rx) = oneshot::channel();
-                let fut = async move {
-                    let _ = ctrl
-                        .stream_manager
-                        .create_streaming_job(stream_job_fragments, ctx, Some(tx))
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!(id = stream_job_id, error = ?err.as_report(), "failed to create background streaming job");
-                        });
-                    // drop the permit to release the semaphore
-                    drop(permit);
-                };
-
-                let fut = (self.env.await_tree_reg())
-                    .register(await_tree_key, await_tree_span)
-                    .instrument(fut);
-                tokio::spawn(fut);
-
-                rx.instrument_await("wait_background_streaming_job_creation_started")
-                    .await
-                    .map_err(|_| {
-                        anyhow!(
-                            "failed to receive create streaming job result of job: {}",
-                            stream_job_id
-                        )
-                    })??;
-                Ok(IGNORED_NOTIFICATION_VERSION)
-            }
-        }
+        Ok((stream_job_fragments, ctx))
     }
 
     /// `target_replace_info`: when dropping a sink into table, we need to replace the table.
     pub async fn drop_object(
         &self,
         object_type: ObjectType,
-        object_id: ObjectId,
+        object_id: impl Into<ObjectId>,
         drop_mode: DropMode,
-        target_replace_info: Option<ReplaceStreamJobInfo>,
     ) -> MetaResult<NotificationVersion> {
-        let (release_ctx, mut version) = self
+        let object_id = object_id.into();
+        // Fence reschedule and source tick before catalog deletion so post-collect split updates
+        // cannot race with dropped fragments.
+        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
+        let _source_tick_pause_guard = self.source_manager.pause_tick().await;
+
+        let (release_ctx, version) = self
             .metadata_manager
             .catalog_controller
             .drop_object(object_type, object_id, drop_mode)
             .await?;
 
-        if let Some(replace_table_info) = target_replace_info {
-            let stream_ctx =
-                StreamContext::from_protobuf(replace_table_info.fragment_graph.get_ctx().unwrap());
-
-            let ReplaceStreamJobInfo {
-                mut streaming_job,
-                fragment_graph,
-                ..
-            } = replace_table_info;
-
-            let sink_id = if let ObjectType::Sink = object_type {
-                object_id as _
-            } else {
-                panic!("additional replace table event only occurs when dropping sink into table")
-            };
-
-            // Ensure the max parallelism unchanged before replacing table.
-            let original_max_parallelism = self
-                .metadata_manager
-                .get_job_max_parallelism(streaming_job.id().into())
-                .await?;
-            let fragment_graph = PbStreamFragmentGraph {
-                max_parallelism: original_max_parallelism as _,
-                ..fragment_graph
-            };
-
-            let fragment_graph =
-                StreamFragmentGraph::new(&self.env, fragment_graph, &streaming_job)?;
-            streaming_job.set_info_from_graph(&fragment_graph);
-            let streaming_job = streaming_job;
-
-            streaming_job.table().expect("should be table job");
-
-            tracing::debug!(id = streaming_job.id(), "replacing table for dropped sink");
-            let tmp_id = self
-                .metadata_manager
-                .catalog_controller
-                .create_job_catalog_for_replace(
-                    &streaming_job,
-                    Some(&stream_ctx),
-                    fragment_graph.specified_parallelism().as_ref(),
-                    Some(fragment_graph.max_parallelism()),
-                )
-                .await? as u32;
-
-            let (ctx, stream_job_fragments) = self
-                .inject_replace_table_job_for_table_sink(
-                    tmp_id,
-                    &self.metadata_manager,
-                    stream_ctx,
-                    None,
-                    None,
-                    Some(sink_id),
-                    &streaming_job,
-                    fragment_graph,
-                )
-                .await?;
-
-            let result: MetaResult<_> = try {
-                let replace_upstream = ctx.replace_upstream.clone();
-
-                self.metadata_manager
-                    .catalog_controller
-                    .prepare_stream_job_fragments(&stream_job_fragments, &streaming_job, true)
-                    .await?;
-
-                self.stream_manager
-                    .replace_stream_job(stream_job_fragments, ctx)
-                    .await?;
-
-                replace_upstream
-            };
-
-            version = match result {
-                Ok(replace_upstream) => {
-                    let version = self
-                        .metadata_manager
-                        .catalog_controller
-                        .finish_replace_streaming_job(
-                            tmp_id as _,
-                            streaming_job,
-                            replace_upstream,
-                            SinkIntoTableContext {
-                                creating_sink_id: None,
-                                dropping_sink_id: Some(sink_id),
-                                updated_sink_catalogs: vec![],
-                            },
-                            None, // no source is dropped when dropping sink into table
-                            None, // no auto refresh schema sink when dropping sink into table
-                        )
-                        .await?;
-                    Ok(version)
-                }
-                Err(err) => {
-                    tracing::error!(id = object_id, error = ?err.as_report(), "failed to replace table");
-                    let _ = self.metadata_manager
-                        .catalog_controller
-                        .try_abort_replacing_streaming_job(tmp_id as _, None)
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!(id = object_id, error = ?err.as_report(), "failed to abort replacing table");
-                        });
-                    Err(err)
-                }
-            }?;
+        if object_type == ObjectType::Source {
+            self.env
+                .notification_manager_ref()
+                .notify_local_subscribers(LocalNotification::SourceDropped(object_id));
         }
 
         let ReleaseContext {
@@ -1535,18 +1383,32 @@ impl DdlController {
             removed_source_ids,
             removed_secret_ids: secret_ids,
             removed_source_fragments,
-            removed_actors,
             removed_fragments,
+            removed_sink_fragment_by_targets,
+            removed_iceberg_table_sinks,
+            removed_iceberg_v3_sink_ids,
         } = release_ctx;
 
-        let _guard = self.source_manager.pause_tick().await;
+        // Notify serving module about deleted fragments so it can clean up serving vnode mappings.
+        // This is driven by the fragment model deletion (cascade from Object::delete_many),
+        // decoupled from the barrier-driven streaming mapping notifications.
+        self.env
+            .notification_manager_ref()
+            .notify_serving_fragment_mapping_delete(
+                removed_fragments.iter().map(|id| *id as _).collect(),
+            );
+
         self.stream_manager
             .drop_streaming_jobs(
-                risingwave_common::catalog::DatabaseId::new(database_id as _),
-                removed_actors.iter().map(|id| *id as _).collect(),
+                database_id,
                 removed_streaming_job_ids,
                 removed_state_table_ids,
-                removed_fragments.iter().map(|id| *id as _).collect(),
+                removed_sink_fragment_by_targets
+                    .into_iter()
+                    .map(|(target, sinks)| {
+                        (target as _, sinks.into_iter().map(|id| id as _).collect())
+                    })
+                    .collect(),
             )
             .await;
 
@@ -1560,26 +1422,67 @@ impl DdlController {
 
         // unregister fragments and actors from source manager.
         // FIXME: need also unregister source backfill fragments.
-        let dropped_source_fragments = removed_source_fragments
-            .into_iter()
-            .map(|(source_id, fragments)| {
-                (
-                    source_id,
-                    fragments.into_iter().map(|id| id as u32).collect(),
-                )
-            })
-            .collect();
-        let dropped_actors = removed_actors.iter().map(|id| *id as _).collect();
+        let dropped_source_fragments = removed_source_fragments;
         self.source_manager
             .apply_source_change(SourceChange::DropMv {
                 dropped_source_fragments,
-                dropped_actors,
             })
             .await;
 
+        // clean up iceberg table sinks
+        let iceberg_sink_ids: Vec<SinkId> = removed_iceberg_table_sinks
+            .iter()
+            .map(|sink| sink.id)
+            .collect();
+
+        for sink in removed_iceberg_table_sinks {
+            let sink_param = SinkParam::try_from_sink_catalog(sink.into())
+                .expect("Iceberg sink should be valid");
+            let iceberg_sink =
+                IcebergSink::try_from(sink_param).expect("Iceberg sink should be valid");
+            if let Ok(iceberg_catalog) = iceberg_sink.config.create_catalog().await {
+                let table_identifier = iceberg_sink.config.full_table_name().unwrap();
+                tracing::info!(
+                    "dropping iceberg table {} for dropped sink",
+                    table_identifier
+                );
+
+                let _ = iceberg_catalog
+                    .drop_table(&table_identifier)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!(
+                            "failed to drop iceberg table {} during cleanup: {}",
+                            table_identifier,
+                            err.as_report()
+                        );
+                    });
+            }
+        }
+
+        // stop sink coordinators for iceberg table sinks
+        if !iceberg_sink_ids.is_empty() {
+            self.sink_manager
+                .stop_sink_coordinator(iceberg_sink_ids.clone())
+                .await;
+
+            for sink_id in iceberg_sink_ids {
+                self.iceberg_compaction_manager
+                    .clear_iceberg_maintenance_by_sink_id(sink_id);
+            }
+        }
+
+        // Unregister per-sink commit coordinators for any dropped V3 iceberg sink,
+        // including user-created sinks with arbitrary names (not just the
+        // `__iceberg_sink_%` auto-created ones above).
+        if !removed_iceberg_v3_sink_ids.is_empty() {
+            self.iceberg_v3_sink_manager
+                .unregister_v3_sinks(removed_iceberg_v3_sink_ids);
+        }
+
         // remove secrets.
         for secret in secret_ids {
-            LocalSecretManager::global().remove_secret(secret as _);
+            LocalSecretManager::global().remove_secret(secret);
         }
         Ok(version)
     }
@@ -1608,7 +1511,7 @@ impl DdlController {
         // Ensure the max parallelism unchanged before replacing table.
         let original_max_parallelism = self
             .metadata_manager
-            .get_job_max_parallelism(streaming_job.id().into())
+            .get_job_max_parallelism(streaming_job.id())
             .await?;
         let fragment_graph = PbStreamFragmentGraph {
             max_parallelism: original_max_parallelism as _,
@@ -1626,37 +1529,44 @@ impl DdlController {
             let auto_refresh_schema_sinks = self
                 .metadata_manager
                 .catalog_controller
-                .get_sink_auto_refresh_schema_from(table.id as _)
+                .get_sink_auto_refresh_schema_from(table.id)
                 .await?;
             if !auto_refresh_schema_sinks.is_empty() {
                 let original_table_columns = self
                     .metadata_manager
                     .catalog_controller
-                    .get_table_columns(table.id as _)
+                    .get_table_columns(table.id)
                     .await?;
-                // compare column id to find newly added columns
-                let mut original_table_column_ids: HashSet<_> = original_table_columns
+                // compare column id to find newly added and removed columns
+                let original_table_column_ids: HashSet<_> = original_table_columns
                     .iter()
                     .map(|col| col.column_id())
+                    .collect();
+                let new_table_column_ids: HashSet<_> = table
+                    .columns
+                    .iter()
+                    .map(|col| ColumnId::new(col.column_desc.as_ref().unwrap().column_id as _))
                     .collect();
                 let newly_added_columns = table
                     .columns
                     .iter()
                     .filter(|col| {
-                        !original_table_column_ids.remove(&ColumnId::new(
+                        !original_table_column_ids.contains(&ColumnId::new(
                             col.column_desc.as_ref().unwrap().column_id as _,
                         ))
                     })
                     .map(|col| ColumnCatalog::from(col.clone()))
                     .collect_vec();
-                if !original_table_column_ids.is_empty() {
-                    return Err(anyhow!("new table columns does not contains all original columns. new: {:?}, original: {:?}, not included: {:?}", table.columns, original_table_columns, original_table_column_ids).into());
-                }
+                let removed_columns = original_table_columns
+                    .iter()
+                    .filter(|col| !new_table_column_ids.contains(&col.column_id()))
+                    .cloned()
+                    .collect_vec();
                 let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
                 for sink in auto_refresh_schema_sinks {
                     let sink_job_fragments = self
                         .metadata_manager
-                        .get_job_fragments_by_id(&risingwave_common::catalog::TableId::new(sink.id))
+                        .get_job_fragments_by_id(sink.id.as_job_id())
                         .await?;
                     if sink_job_fragments.fragments.len() != 1 {
                         return Err(anyhow!(
@@ -1665,48 +1575,29 @@ impl DdlController {
                         )
                         .into());
                     }
+                    let sink_ctx = sink_job_fragments.ctx;
                     let original_sink_fragment =
                         sink_job_fragments.fragments.into_values().next().unwrap();
-                    let (new_sink_fragment, new_sink_columns, new_log_store_table) =
+                    let (new_sink_fragment, new_schema, new_log_store_table) =
                         rewrite_refresh_schema_sink_fragment(
                             &original_sink_fragment,
                             &sink,
                             &newly_added_columns,
+                            &removed_columns,
                             table,
                             fragment_graph.table_fragment_id(),
                             self.env.id_gen_manager(),
                         )?;
 
-                    assert_eq!(
-                        original_sink_fragment.actors.len(),
-                        new_sink_fragment.actors.len()
-                    );
-                    let actor_status = (0..original_sink_fragment.actors.len())
-                        .map(|i| {
-                            let worker_node_id = sink_job_fragments.actor_status
-                                [&original_sink_fragment.actors[i].actor_id]
-                                .location
-                                .as_ref()
-                                .unwrap()
-                                .worker_node_id;
-                            (
-                                new_sink_fragment.actors[i].actor_id,
-                                PbActorStatus {
-                                    location: Some(PbActorLocation { worker_node_id }),
-                                    state: PbActorState::Inactive as _,
-                                },
-                            )
-                        })
-                        .collect();
+                    let streaming_job = StreamingJob::Sink(sink);
 
-                    let streaming_job = StreamingJob::Sink(sink, None);
-
-                    let tmp_sink_id = self
+                    let tmp_sink_model = self
                         .metadata_manager
                         .catalog_controller
                         .create_job_catalog_for_replace(&streaming_job, None, None, None)
                         .await?;
-                    let StreamingJob::Sink(sink, _) = streaming_job else {
+                    let tmp_sink_id = tmp_sink_model.job_id.as_sink_id();
+                    let StreamingJob::Sink(sink) = streaming_job else {
                         unreachable!()
                     };
 
@@ -1714,10 +1605,18 @@ impl DdlController {
                         tmp_sink_id,
                         original_sink: sink,
                         original_fragment: original_sink_fragment,
-                        new_columns: new_sink_columns,
+                        new_schema,
+                        newly_add_fields: newly_added_columns
+                            .iter()
+                            .map(|col| Field::from(&col.column_desc))
+                            .collect(),
+                        removed_column_names: removed_columns
+                            .iter()
+                            .map(|col| col.name.clone())
+                            .collect(),
                         new_fragment: new_sink_fragment,
-                        new_log_store_table,
-                        actor_status,
+                        new_log_store_table: new_log_store_table.map(Box::new),
+                        ctx: sink_ctx,
                     });
                 }
                 Some(sinks)
@@ -1728,7 +1627,7 @@ impl DdlController {
             None
         };
 
-        let tmp_id = self
+        let streaming_job_model = self
             .metadata_manager
             .catalog_controller
             .create_job_catalog_for_replace(
@@ -1738,12 +1637,16 @@ impl DdlController {
                 Some(fragment_graph.max_parallelism()),
             )
             .await?;
+        let tmp_id = streaming_job_model.job_id;
 
-        let tmp_sink_ids = auto_refresh_schema_sinks
-            .as_ref()
-            .map(|sinks| sinks.iter().map(|sink| sink.tmp_sink_id).collect_vec());
+        let tmp_sink_ids = auto_refresh_schema_sinks.as_ref().map(|sinks| {
+            sinks
+                .iter()
+                .map(|sink| sink.tmp_sink_id.as_object_id())
+                .collect_vec()
+        });
 
-        tracing::debug!(id = job_id, "building replace streaming job");
+        tracing::debug!(id = %job_id, "building replace streaming job");
         let mut updated_sink_catalogs = vec![];
 
         let mut drop_table_connector_ctx = None;
@@ -1753,8 +1656,9 @@ impl DdlController {
                     ctx,
                     &streaming_job,
                     fragment_graph,
-                    tmp_id as _,
+                    tmp_id,
                     auto_refresh_schema_sinks,
+                    streaming_job_model,
                 )
                 .await?;
             drop_table_connector_ctx = ctx.drop_table_connector_ctx.clone();
@@ -1764,46 +1668,31 @@ impl DdlController {
                         .iter()
                         .map(|sink| FinishAutoRefreshSchemaSinkContext {
                             tmp_sink_id: sink.tmp_sink_id,
-                            original_sink_id: sink.original_sink.id as _,
-                            columns: sink.new_columns.clone(),
-                            new_log_store_table: sink
-                                .new_log_store_table
-                                .as_ref()
-                                .map(|table| (table.id as _, table.columns.clone())),
+                            original_sink_id: sink.original_sink.id,
+                            columns: sink.new_schema.clone(),
+                            new_log_store_table: sink.new_log_store_table.clone(),
                         })
                         .collect()
                 });
 
-            // Handle sinks that sink into the table.
+            // Handle table that has incoming sinks.
             if let StreamingJob::Table(_, table, ..) = &streaming_job {
-                let catalogs = self
+                let union_fragment = stream_job_fragments.inner.union_fragment_for_table();
+                let upstream_infos = self
                     .metadata_manager
-                    .get_sink_catalog_by_ids(&table.incoming_sinks)
+                    .catalog_controller
+                    .get_all_upstream_sink_infos(table, union_fragment.fragment_id as _)
                     .await?;
+                refill_upstream_sink_union_in_table(&mut union_fragment.nodes, &upstream_infos);
 
-                for sink in catalogs {
-                    let sink_id = &sink.id;
-
-                    let sink_table_fragments = self
-                        .metadata_manager
-                        .get_job_fragments_by_id(&risingwave_common::catalog::TableId::new(
-                            *sink_id,
-                        ))
-                        .await?;
-
-                    let sink_fragment = sink_table_fragments.sink_fragment().unwrap();
-
-                    Self::inject_replace_table_plan_for_sink(
-                        *sink_id,
-                        &sink_fragment,
-                        table,
-                        &mut ctx,
-                        stream_job_fragments.inner.union_fragment_for_table(),
-                        Some(&sink.unique_identity()),
-                    );
-
-                    if sink.original_target_columns.is_empty() {
-                        updated_sink_catalogs.push(sink.id as _);
+                for upstream_info in &upstream_infos {
+                    let upstream_fragment_id = upstream_info.sink_fragment_id;
+                    ctx.upstream_fragment_downstreams
+                        .entry(upstream_fragment_id)
+                        .or_default()
+                        .push(upstream_info.new_sink_downstream.clone());
+                    if upstream_info.sink_original_target_columns.is_empty() {
+                        updated_sink_catalogs.push(upstream_info.sink_id);
                     }
                 }
             }
@@ -1811,21 +1700,16 @@ impl DdlController {
             let replace_upstream = ctx.replace_upstream.clone();
 
             if let Some(sinks) = &ctx.auto_refresh_schema_sinks {
-                let empty_actor_splits = HashMap::new();
                 let empty_downstreams = FragmentDownstreamRelation::default();
                 for sink in sinks {
                     self.metadata_manager
                         .catalog_controller
                         .prepare_streaming_job(
-                            sink.tmp_sink_id,
+                            sink.tmp_sink_id.as_job_id(),
                             || [&sink.new_fragment].into_iter(),
-                            &sink.actor_status,
-                            &empty_actor_splits,
                             &empty_downstreams,
-                            false,
-                            sink.original_sink.definition.clone(),
                             true,
-                            Some(&sink.original_sink),
+                            None,
                             None,
                         )
                         .await?;
@@ -1834,7 +1718,7 @@ impl DdlController {
 
             self.metadata_manager
                 .catalog_controller
-                .prepare_stream_job_fragments(&stream_job_fragments, &streaming_job, true)
+                .prepare_stream_job_fragments(&stream_job_fragments, &streaming_job, true, None)
                 .await?;
 
             self.stream_manager
@@ -1853,8 +1737,6 @@ impl DdlController {
                         streaming_job,
                         replace_upstream,
                         SinkIntoTableContext {
-                            creating_sink_id: None,
-                            dropping_sink_id: None,
                             updated_sink_catalogs,
                         },
                         drop_table_connector_ctx.as_ref(),
@@ -1871,12 +1753,12 @@ impl DdlController {
                 Ok(version)
             }
             Err(err) => {
-                tracing::error!(id = job_id, error = ?err.as_report(), "failed to replace job");
+                tracing::error!(id = %job_id, error = ?err.as_report(), "failed to replace job");
                 let _ = self.metadata_manager
                     .catalog_controller
                     .try_abort_replacing_streaming_job(tmp_id, tmp_sink_ids)
                     .await.inspect_err(|err| {
-                    tracing::error!(id = job_id, error = ?err.as_report(), "failed to abort replacing job");
+                    tracing::error!(id = %job_id, error = ?err.as_report(), "failed to abort replacing job");
                 });
                 Err(err)
             }
@@ -1889,94 +1771,37 @@ impl DdlController {
         &self,
         job_id: StreamingJobId,
         drop_mode: DropMode,
-        target_replace_info: Option<ReplaceStreamJobInfo>,
     ) -> MetaResult<NotificationVersion> {
-        let _reschedule_job_lock = self.stream_manager.reschedule_lock_read_guard().await;
-
         let (object_id, object_type) = match job_id {
-            StreamingJobId::MaterializedView(id) => (id as _, ObjectType::Table),
-            StreamingJobId::Sink(id) => (id as _, ObjectType::Sink),
-            StreamingJobId::Table(_, id) => (id as _, ObjectType::Table),
-            StreamingJobId::Index(idx) => (idx as _, ObjectType::Index),
+            StreamingJobId::MaterializedView(id) => (id.as_object_id(), ObjectType::Table),
+            StreamingJobId::Sink(id) => (id.as_object_id(), ObjectType::Sink),
+            StreamingJobId::Table(_, id) => (id.as_object_id(), ObjectType::Table),
+            StreamingJobId::Index(idx) => (idx.as_object_id(), ObjectType::Index),
         };
 
-        let version = self
-            .drop_object(object_type, object_id, drop_mode, target_replace_info)
+        let job_status = self
+            .metadata_manager
+            .catalog_controller
+            .get_streaming_job_status(job_id.id())
             .await?;
-        #[cfg(not(madsim))]
-        if let StreamingJobId::Sink(sink_id) = job_id {
-            // delete system table for exactly once iceberg sink
-            // todo(wcy-fdu): optimize the logic to be Iceberg unique.
-            let db = self.env.meta_store_ref().conn.clone();
-            clean_all_rows_by_sink_id(&db, sink_id).await?;
-        }
-        Ok(version)
-    }
-
-    /// Resolve the parallelism of the stream job based on the given information.
-    ///
-    /// Returns error if user specifies a parallelism that cannot be satisfied.
-    fn resolve_stream_parallelism(
-        &self,
-        specified: Option<NonZeroUsize>,
-        max: NonZeroUsize,
-        cluster_info: &StreamingClusterInfo,
-        resource_group: String,
-    ) -> MetaResult<NonZeroUsize> {
-        let available = cluster_info.parallelism(&resource_group);
-        let Some(available) = NonZeroUsize::new(available) else {
-            bail_unavailable!(
-                "no available slots to schedule in resource group \"{}\", \
-                 have you allocated any compute nodes within this resource group?",
-                resource_group
-            );
+        let version = match job_status {
+            JobStatus::Initial => {
+                self.metadata_manager
+                    .catalog_controller
+                    .try_abort_creating_streaming_job(job_id.id(), true)
+                    .await?;
+                IGNORED_NOTIFICATION_VERSION
+            }
+            JobStatus::Creating => {
+                self.stream_manager
+                    .cancel_streaming_jobs(vec![job_id.id()])
+                    .await?;
+                IGNORED_NOTIFICATION_VERSION
+            }
+            JobStatus::Created => self.drop_object(object_type, object_id, drop_mode).await?,
         };
 
-        if let Some(specified) = specified {
-            if specified > max {
-                bail_invalid_parameter!(
-                    "specified parallelism {} should not exceed max parallelism {}",
-                    specified,
-                    max,
-                );
-            }
-            if specified > available {
-                bail_unavailable!(
-                    "insufficient parallelism to schedule in resource group \"{}\", \
-                     required: {}, available: {}",
-                    resource_group,
-                    specified,
-                    available,
-                );
-            }
-            Ok(specified)
-        } else {
-            // Use configured parallelism if no default parallelism is specified.
-            let default_parallelism = match self.env.opts.default_parallelism {
-                DefaultParallelism::Full => available,
-                DefaultParallelism::Default(num) => {
-                    if num > available {
-                        bail_unavailable!(
-                            "insufficient parallelism to schedule in resource group \"{}\", \
-                            required: {}, available: {}",
-                            resource_group,
-                            num,
-                            available,
-                        );
-                    }
-                    num
-                }
-            };
-
-            if default_parallelism > max {
-                tracing::warn!(
-                    max_parallelism = max.get(),
-                    resource_group,
-                    "too many parallelism available, use max parallelism instead",
-                );
-            }
-            Ok(default_parallelism.min(max))
-        }
+        Ok(version)
     }
 
     /// Builds the actor graph:
@@ -1990,13 +1815,17 @@ impl DdlController {
         stream_ctx: StreamContext,
         mut stream_job: StreamingJob,
         fragment_graph: StreamFragmentGraph,
-        affected_table_replace_info: Option<(StreamingJob, StreamFragmentGraph)>,
-        specific_resource_group: Option<String>,
+        resource_type: streaming_job_resource_type::ResourceType,
+        streaming_job_model: streaming_job::Model,
+        since_timestamp_epoch: Option<u64>,
     ) -> MetaResult<(CreateStreamingJobContext, StreamJobFragmentsToCreate)> {
         let id = stream_job.id();
-        let specified_parallelism = fragment_graph.specified_parallelism();
-        let expr_context = stream_ctx.to_expr_context();
         let max_parallelism = NonZeroUsize::new(fragment_graph.max_parallelism()).unwrap();
+        Self::validate_specified_parallelism(
+            fragment_graph.specified_parallelism(),
+            fragment_graph.specified_backfill_parallelism(),
+            max_parallelism,
+        )?;
 
         // 1. Fragment Level ordering graph
         let fragment_backfill_ordering = fragment_graph.create_fragment_backfill_ordering();
@@ -2017,6 +1846,9 @@ impl DdlController {
             cross_db_snapshot_backfill_info
         );
 
+        let locality_fragment_state_table_mapping =
+            fragment_graph.find_locality_provider_fragment_state_table_mapping();
+
         // check if log store exists for all cross-db upstreams
         self.metadata_manager
             .catalog_controller
@@ -2029,12 +1861,12 @@ impl DdlController {
             .filter(|id| {
                 !cross_db_snapshot_backfill_info
                     .upstream_mv_table_id_to_backfill_epoch
-                    .contains_key(id)
+                    .contains_key(*id)
             })
             .cloned()
             .collect();
 
-        let (upstream_root_fragments, existing_actor_location) = self
+        let upstream_root_fragments = self
             .metadata_manager
             .get_upstream_root_fragments(&upstream_table_ids)
             .await?;
@@ -2042,7 +1874,7 @@ impl DdlController {
         if snapshot_backfill_info.is_some() {
             match stream_job {
                 StreamingJob::MaterializedView(_)
-                | StreamingJob::Sink(_, _)
+                | StreamingJob::Sink(_)
                 | StreamingJob::Index(_, _) => {}
                 StreamingJob::Table(_, _, _) | StreamingJob::Source(_) => {
                     return Err(
@@ -2052,157 +1884,116 @@ impl DdlController {
             }
         }
 
-        let upstream_actors = upstream_root_fragments
-            .values()
-            .map(|fragment| {
-                (
-                    fragment.fragment_id,
-                    fragment.actors.iter().map(|actor| actor.actor_id).collect(),
-                )
-            })
-            .collect();
-
         let complete_graph = CompleteStreamFragmentGraph::with_upstreams(
             fragment_graph,
-            upstream_root_fragments,
-            existing_actor_location,
+            FragmentGraphUpstreamContext {
+                upstream_root_fragments,
+            },
             (&stream_job).into(),
         )?;
-
-        let resource_group = match specific_resource_group {
-            None => {
-                self.metadata_manager
-                    .get_database_resource_group(stream_job.database_id() as ObjectId)
-                    .await?
-            }
-            Some(resource_group) => resource_group,
+        let resource_group = if let Some(group) = resource_type.resource_group() {
+            group
+        } else {
+            self.metadata_manager
+                .get_database_resource_group(stream_job.database_id())
+                .await?
         };
+        let is_serverless_backfill = matches!(
+            &resource_type,
+            streaming_job_resource_type::ResourceType::ServerlessBackfillResourceGroup(_)
+        );
 
         // 3. Build the actor graph.
-        let cluster_info = self.metadata_manager.get_streaming_cluster_info().await?;
-
-        let parallelism = self.resolve_stream_parallelism(
-            specified_parallelism,
-            max_parallelism,
-            &cluster_info,
-            resource_group.clone(),
-        )?;
-
-        let parallelism = self
-            .env
-            .system_params_reader()
-            .await
-            .adaptive_parallelism_strategy()
-            .compute_target_parallelism(parallelism.get());
-
-        let parallelism = NonZeroUsize::new(parallelism).expect("parallelism must be positive");
-        let actor_graph_builder = ActorGraphBuilder::new(
-            id,
-            resource_group,
-            complete_graph,
-            cluster_info,
-            parallelism,
-        )?;
+        let actor_graph_builder = ActorGraphBuilder::new(complete_graph)?;
 
         let ActorGraphBuildResult {
             graph,
             downstream_fragment_relations,
-            building_locations,
             upstream_fragment_downstreams,
-            new_no_shuffle,
             replace_upstream,
-            ..
-        } = actor_graph_builder.generate_graph(&self.env, &stream_job, expr_context)?;
+        } = actor_graph_builder.generate_graph()?;
         assert!(replace_upstream.is_empty());
 
         // 4. Build the table fragments structure that will be persisted in the stream manager,
         // and the context that contains all information needed for building the
         // actors on the compute nodes.
 
-        // If the frontend does not specify the degree of parallelism and the default_parallelism is set to full, then set it to ADAPTIVE.
-        // Otherwise, it defaults to FIXED based on deduction.
-        let table_parallelism = match (specified_parallelism, &self.env.opts.default_parallelism) {
-            (None, DefaultParallelism::Full) => TableParallelism::Adaptive,
-            _ => TableParallelism::Fixed(parallelism.get()),
-        };
-
-        let stream_job_fragments = StreamJobFragments::new(
-            id.into(),
-            graph,
-            &building_locations.actor_locations,
-            stream_ctx.clone(),
-            table_parallelism,
-            max_parallelism.get(),
-        );
+        let stream_job_fragments =
+            StreamJobFragments::new(id, graph, stream_ctx.clone(), max_parallelism.get());
 
         if let Some(mview_fragment) = stream_job_fragments.mview_fragment() {
             stream_job.set_table_vnode_count(mview_fragment.vnode_count());
         }
 
-        let replace_table_job_info = match affected_table_replace_info {
-            Some((table_stream_job, fragment_graph)) => {
-                if snapshot_backfill_info.is_some() {
-                    return Err(anyhow!(
-                        "snapshot backfill should not have replace table info: {table_stream_job:?}"
-                    )
-                    .into());
-                }
-                let StreamingJob::Sink(sink, target_table) = &mut stream_job else {
-                    bail!("additional replace table event only occurs when sinking into table");
-                };
-
-                table_stream_job.table().expect("should be table job");
-                let tmp_id = self
-                    .metadata_manager
-                    .catalog_controller
-                    .create_job_catalog_for_replace(
-                        &table_stream_job,
-                        Some(&stream_ctx),
-                        fragment_graph.specified_parallelism().as_ref(),
-                        Some(fragment_graph.max_parallelism()),
-                    )
-                    .await? as u32;
-
-                let (context, table_fragments) = self
-                    .inject_replace_table_job_for_table_sink(
-                        tmp_id,
-                        &self.metadata_manager,
-                        stream_ctx,
-                        Some(sink),
-                        Some(&stream_job_fragments),
-                        None,
-                        &table_stream_job,
-                        fragment_graph,
-                    )
-                    .await?;
-                // When sinking into table occurs, some variables of the target table may be modified,
-                // such as `fragment_id` being altered by `prepare_replace_table`.
-                // At this point, it’s necessary to update the table info carried with the sink.
-                must_match!(&table_stream_job, StreamingJob::Table(source, table, _) => {
-                    // The StreamingJob in ReplaceTableInfo must be StreamingJob::Table
-                    *target_table = Some((table.clone(), source.clone()));
-                });
-
-                Some((table_stream_job, context, table_fragments))
-            }
-            None => None,
+        let new_upstream_sink = if let StreamingJob::Sink(sink) = &stream_job
+            && let Ok(table_id) = sink.get_target_table()
+        {
+            let tables = self
+                .metadata_manager
+                .get_table_catalog_by_ids(&[*table_id])
+                .await?;
+            let target_table = tables
+                .first()
+                .ok_or_else(|| MetaError::catalog_id_not_found("table", *table_id))?;
+            let sink_fragment = stream_job_fragments
+                .sink_fragment()
+                .ok_or_else(|| anyhow::anyhow!("sink fragment not found for sink {}", sink.id))?;
+            let mview_fragment_id = self
+                .metadata_manager
+                .catalog_controller
+                .get_mview_fragment_by_id(table_id.as_job_id())
+                .await?;
+            let upstream_sink_info = build_upstream_sink_info(
+                sink.id,
+                sink.original_target_columns.clone(),
+                sink_fragment.fragment_id as _,
+                target_table,
+                mview_fragment_id,
+            )?;
+            Some(upstream_sink_info)
+        } else {
+            None
         };
+
+        let mut cdc_table_snapshot_splits = None;
+        if let StreamingJob::Table(None, table, TableJobType::SharedCdcSource) = &stream_job
+            && let Some((_, stream_cdc_scan)) =
+                parallel_cdc_table_backfill_fragment(stream_job_fragments.fragments.values())
+        {
+            {
+                // Create parallel splits for a CDC table. The resulted split assignments are persisted and immutable.
+                let splits = try_init_parallel_cdc_table_snapshot_splits(
+                    table.id,
+                    stream_cdc_scan.cdc_table_desc.as_ref().unwrap(),
+                    self.env.meta_store_ref(),
+                    stream_cdc_scan.options.as_ref().unwrap(),
+                    self.env.opts.cdc_table_split_init_insert_batch_size,
+                    self.env.opts.cdc_table_split_init_sleep_interval_splits,
+                    self.env.opts.cdc_table_split_init_sleep_duration_millis,
+                )
+                .await?;
+                cdc_table_snapshot_splits = Some(splits);
+            }
+        }
 
         let ctx = CreateStreamingJobContext {
             upstream_fragment_downstreams,
-            new_no_shuffle,
-            upstream_actors,
-            building_locations,
+            database_resource_group: resource_group,
             definition: stream_job.definition(),
-            mv_table_id: stream_job.mv_table(),
             create_type: stream_job.create_type(),
             job_type: (&stream_job).into(),
             streaming_job: stream_job,
-            replace_table_job_info,
+            new_upstream_sink,
             option: CreateStreamingJobOption {},
             snapshot_backfill_info,
             cross_db_snapshot_backfill_info,
             fragment_backfill_ordering,
+            locality_fragment_state_table_mapping,
+            cdc_table_snapshot_splits,
+            is_serverless_backfill,
+            streaming_job_model: streaming_job_model.clone(),
+            refresh_interval_sec: streaming_job_model.refresh_interval_sec.map(|s| s as u64),
+            since_timestamp_epoch,
         };
 
         Ok((
@@ -2224,8 +2015,9 @@ impl DdlController {
         stream_ctx: StreamContext,
         stream_job: &StreamingJob,
         mut fragment_graph: StreamFragmentGraph,
-        tmp_job_id: TableId,
+        tmp_job_id: JobId,
         auto_refresh_schema_sinks: Option<Vec<AutoRefreshSchemaSinkContext>>,
+        streaming_job_model: streaming_job::Model,
     ) -> MetaResult<(ReplaceStreamJobContext, StreamJobFragmentsToCreate)> {
         match &stream_job {
             StreamingJob::Table(..)
@@ -2237,21 +2029,17 @@ impl DdlController {
         }
 
         let id = stream_job.id();
-        let expr_context = stream_ctx.to_expr_context();
 
         // check if performing drop table connector
         let mut drop_table_associated_source_id = None;
         if let StreamingJob::Table(None, _, _) = &stream_job {
             drop_table_associated_source_id = self
                 .metadata_manager
-                .get_table_associated_source_id(id as _)
+                .get_table_associated_source_id(id.as_mv_table_id())
                 .await?;
         }
 
-        let old_fragments = self
-            .metadata_manager
-            .get_job_fragments_by_id(&id.into())
-            .await?;
+        let old_fragments = self.metadata_manager.get_job_fragments_by_id(id).await?;
         let old_internal_table_ids = old_fragments.internal_table_ids();
 
         // handle drop table's associated source
@@ -2263,8 +2051,8 @@ impl DdlController {
             drop_table_connector_ctx = Some(DropTableConnectorContext {
                 // we do not remove the original table catalog as it's still needed for the streaming job
                 // just need to remove the ref to the state table
-                to_change_streaming_job_id: id as i32,
-                to_remove_state_table_id: old_internal_table_ids[0] as i32, // asserted before
+                to_change_streaming_job_id: id,
+                to_remove_state_table_id: old_internal_table_ids[0], // asserted before
                 to_remove_source_id,
             });
         } else if stream_job.is_materialized_view() {
@@ -2279,17 +2067,17 @@ impl DdlController {
             let old_state_graph =
                 state_match::Graph::from_existing(&old_fragments, &old_fragments_upstreams);
             let new_state_graph = state_match::Graph::from_building(&fragment_graph);
-            let mapping =
-                state_match::match_graph_internal_tables(&new_state_graph, &old_state_graph)
-                    .context("incompatible altering on the streaming job states")?;
+            let result = state_match::match_graph(&new_state_graph, &old_state_graph)
+                .context("incompatible altering on the streaming job states")?;
 
-            fragment_graph.fit_internal_table_ids_with_mapping(mapping);
+            fragment_graph.fit_internal_table_ids_with_mapping(result.table_matches);
+            fragment_graph.fit_snapshot_backfill_epochs(result.snapshot_backfill_epochs);
         } else {
             // If it's ALTER TABLE or SOURCE, use a trivial table id matching algorithm to keep the original behavior.
             // TODO(alter-mv): this is actually a special case of ALTER MV, can we merge the two branches?
             let old_internal_tables = self
                 .metadata_manager
-                .get_table_catalog_by_ids(old_internal_table_ids)
+                .get_table_catalog_by_ids(&old_internal_table_ids)
                 .await?;
             fragment_graph.fit_internal_tables_trivial(old_internal_tables)?;
         }
@@ -2303,8 +2091,7 @@ impl DdlController {
         let job_type = StreamingJobType::from(stream_job);
 
         // Extract the downstream fragments from the fragment graph.
-        let (mut downstream_fragments, mut downstream_actor_location) =
-            self.metadata_manager.get_downstream_fragments(id).await?;
+        let mut downstream_fragments = self.metadata_manager.get_downstream_fragments(id).await?;
 
         if let Some(auto_refresh_schema_sinks) = &auto_refresh_schema_sinks {
             let mut remaining_fragment: HashSet<_> = auto_refresh_schema_sinks
@@ -2316,15 +2103,8 @@ impl DdlController {
                     sink.original_fragment.fragment_id == downstream_fragment.fragment_id
                 }) {
                     assert!(remaining_fragment.remove(&downstream_fragment.fragment_id));
-                    for actor in &downstream_fragment.actors {
-                        downstream_actor_location.remove(&actor.actor_id);
-                    }
-                    for (actor_id, status) in &sink.actor_status {
-                        downstream_actor_location.insert(
-                            *actor_id,
-                            status.location.as_ref().unwrap().worker_node_id as WorkerId,
-                        );
-                    }
+                    // Actor locations will be resolved inside barrier worker during rendering.
+                    // For now, just replace fragment info and nodes.
                     *downstream_fragment = sink.new_fragment.clone();
                 }
             }
@@ -2336,27 +2116,30 @@ impl DdlController {
             StreamingJobType::Table(TableJobType::General) | StreamingJobType::Source => {
                 CompleteStreamFragmentGraph::with_downstreams(
                     fragment_graph,
-                    original_root_fragment.fragment_id,
-                    downstream_fragments,
-                    downstream_actor_location,
+                    FragmentGraphDownstreamContext {
+                        original_root_fragment_id: original_root_fragment.fragment_id,
+                        downstream_fragments,
+                    },
                     job_type,
                 )?
             }
             StreamingJobType::Table(TableJobType::SharedCdcSource)
             | StreamingJobType::MaterializedView => {
                 // CDC tables or materialized views can have upstream jobs as well.
-                let (upstream_root_fragments, upstream_actor_location) = self
+                let upstream_root_fragments = self
                     .metadata_manager
                     .get_upstream_root_fragments(fragment_graph.dependent_table_ids())
                     .await?;
 
                 CompleteStreamFragmentGraph::with_upstreams_and_downstreams(
                     fragment_graph,
-                    upstream_root_fragments,
-                    upstream_actor_location,
-                    original_root_fragment.fragment_id,
-                    downstream_fragments,
-                    downstream_actor_location,
+                    FragmentGraphUpstreamContext {
+                        upstream_root_fragments,
+                    },
+                    FragmentGraphDownstreamContext {
+                        original_root_fragment_id: original_root_fragment.fragment_id,
+                        downstream_fragments,
+                    },
                     job_type,
                 )?
             }
@@ -2365,34 +2148,17 @@ impl DdlController {
 
         let resource_group = self
             .metadata_manager
-            .get_existing_job_resource_group(id as ObjectId)
+            .get_database_resource_group(stream_job.database_id())
             .await?;
 
-        // 2. Build the actor graph.
-        let cluster_info = self.metadata_manager.get_streaming_cluster_info().await?;
-
-        // XXX: what is this parallelism?
-        // Is it "assigned parallelism"?
-        let parallelism = NonZeroUsize::new(original_root_fragment.actors.len())
-            .expect("The number of actors in the original table fragment should be greater than 0");
-
-        let actor_graph_builder = ActorGraphBuilder::new(
-            id,
-            resource_group,
-            complete_graph,
-            cluster_info,
-            parallelism,
-        )?;
+        let actor_graph_builder = ActorGraphBuilder::new(complete_graph)?;
 
         let ActorGraphBuildResult {
             graph,
             downstream_fragment_relations,
-            building_locations,
             upstream_fragment_downstreams,
             mut replace_upstream,
-            new_no_shuffle,
-            ..
-        } = actor_graph_builder.generate_graph(&self.env, stream_job, expr_context)?;
+        } = actor_graph_builder.generate_graph()?;
 
         // general table & source does not have upstream job, so the dispatchers should be empty
         if matches!(
@@ -2405,14 +2171,8 @@ impl DdlController {
         // 3. Build the table fragments structure that will be persisted in the stream manager, and
         // the context that contains all information needed for building the actors on the compute
         // nodes.
-        let stream_job_fragments = StreamJobFragments::new(
-            (tmp_job_id as u32).into(),
-            graph,
-            &building_locations.actor_locations,
-            stream_ctx,
-            old_fragments.assigned_parallelism,
-            old_fragments.max_parallelism,
-        );
+        let stream_job_fragments =
+            StreamJobFragments::new(tmp_job_id, graph, stream_ctx, old_fragments.max_parallelism);
 
         if let Some(sinks) = &auto_refresh_schema_sinks {
             for sink in sinks {
@@ -2428,13 +2188,13 @@ impl DdlController {
         let ctx = ReplaceStreamJobContext {
             old_fragments,
             replace_upstream,
-            new_no_shuffle,
             upstream_fragment_downstreams,
-            building_locations,
             streaming_job: stream_job.clone(),
-            tmp_id: tmp_job_id as _,
+            database_resource_group: resource_group,
+            tmp_id: tmp_job_id,
             drop_table_connector_ctx,
             auto_refresh_schema_sinks,
+            streaming_job_model,
         };
 
         Ok((
@@ -2451,17 +2211,15 @@ impl DdlController {
         relation: alter_name_request::Object,
         new_name: &str,
     ) -> MetaResult<NotificationVersion> {
-        let (obj_type, id) = match relation {
-            alter_name_request::Object::TableId(id) => (ObjectType::Table, id as ObjectId),
-            alter_name_request::Object::ViewId(id) => (ObjectType::View, id as ObjectId),
-            alter_name_request::Object::IndexId(id) => (ObjectType::Index, id as ObjectId),
-            alter_name_request::Object::SinkId(id) => (ObjectType::Sink, id as ObjectId),
-            alter_name_request::Object::SourceId(id) => (ObjectType::Source, id as ObjectId),
-            alter_name_request::Object::SchemaId(id) => (ObjectType::Schema, id as ObjectId),
-            alter_name_request::Object::DatabaseId(id) => (ObjectType::Database, id as ObjectId),
-            alter_name_request::Object::SubscriptionId(id) => {
-                (ObjectType::Subscription, id as ObjectId)
-            }
+        let (obj_type, id): (ObjectType, ObjectId) = match relation {
+            alter_name_request::Object::TableId(id) => (ObjectType::Table, id.into()),
+            alter_name_request::Object::ViewId(id) => (ObjectType::View, id.into()),
+            alter_name_request::Object::IndexId(id) => (ObjectType::Index, id.into()),
+            alter_name_request::Object::SinkId(id) => (ObjectType::Sink, id.into()),
+            alter_name_request::Object::SourceId(id) => (ObjectType::Source, id.into()),
+            alter_name_request::Object::SchemaId(id) => (ObjectType::Schema, id.into()),
+            alter_name_request::Object::DatabaseId(id) => (ObjectType::Database, id.into()),
+            alter_name_request::Object::SubscriptionId(id) => (ObjectType::Subscription, id.into()),
         };
         self.metadata_manager
             .catalog_controller
@@ -2476,38 +2234,23 @@ impl DdlController {
         let (obj_type, src_id, dst_id) = match object {
             alter_swap_rename_request::Object::Schema(_) => unimplemented!("schema swap"),
             alter_swap_rename_request::Object::Table(objs) => {
-                let (src_id, dst_id) = (
-                    objs.src_object_id as ObjectId,
-                    objs.dst_object_id as ObjectId,
-                );
+                let (src_id, dst_id) = (objs.src_object_id, objs.dst_object_id);
                 (ObjectType::Table, src_id, dst_id)
             }
             alter_swap_rename_request::Object::View(objs) => {
-                let (src_id, dst_id) = (
-                    objs.src_object_id as ObjectId,
-                    objs.dst_object_id as ObjectId,
-                );
+                let (src_id, dst_id) = (objs.src_object_id, objs.dst_object_id);
                 (ObjectType::View, src_id, dst_id)
             }
             alter_swap_rename_request::Object::Source(objs) => {
-                let (src_id, dst_id) = (
-                    objs.src_object_id as ObjectId,
-                    objs.dst_object_id as ObjectId,
-                );
+                let (src_id, dst_id) = (objs.src_object_id, objs.dst_object_id);
                 (ObjectType::Source, src_id, dst_id)
             }
             alter_swap_rename_request::Object::Sink(objs) => {
-                let (src_id, dst_id) = (
-                    objs.src_object_id as ObjectId,
-                    objs.dst_object_id as ObjectId,
-                );
+                let (src_id, dst_id) = (objs.src_object_id, objs.dst_object_id);
                 (ObjectType::Sink, src_id, dst_id)
             }
             alter_swap_rename_request::Object::Subscription(objs) => {
-                let (src_id, dst_id) = (
-                    objs.src_object_id as ObjectId,
-                    objs.dst_object_id as ObjectId,
-                );
+                let (src_id, dst_id) = (objs.src_object_id, objs.dst_object_id);
                 (ObjectType::Subscription, src_id, dst_id)
             }
         };
@@ -2523,15 +2266,17 @@ impl DdlController {
         object: Object,
         owner_id: UserId,
     ) -> MetaResult<NotificationVersion> {
-        let (obj_type, id) = match object {
-            Object::TableId(id) => (ObjectType::Table, id as ObjectId),
-            Object::ViewId(id) => (ObjectType::View, id as ObjectId),
-            Object::SourceId(id) => (ObjectType::Source, id as ObjectId),
-            Object::SinkId(id) => (ObjectType::Sink, id as ObjectId),
-            Object::SchemaId(id) => (ObjectType::Schema, id as ObjectId),
-            Object::DatabaseId(id) => (ObjectType::Database, id as ObjectId),
-            Object::SubscriptionId(id) => (ObjectType::Subscription, id as ObjectId),
-            Object::ConnectionId(id) => (ObjectType::Connection, id as ObjectId),
+        let (obj_type, id): (ObjectType, ObjectId) = match object {
+            Object::TableId(id) => (ObjectType::Table, id.into()),
+            Object::ViewId(id) => (ObjectType::View, id.into()),
+            Object::SourceId(id) => (ObjectType::Source, id.into()),
+            Object::SinkId(id) => (ObjectType::Sink, id.into()),
+            Object::SchemaId(id) => (ObjectType::Schema, id.into()),
+            Object::DatabaseId(id) => (ObjectType::Database, id.into()),
+            Object::SubscriptionId(id) => (ObjectType::Subscription, id.into()),
+            Object::ConnectionId(id) => (ObjectType::Connection, id.into()),
+            Object::FunctionId(id) => (ObjectType::Function, id.into()),
+            Object::SecretId(id) => (ObjectType::Secret, id.into()),
         };
         self.metadata_manager
             .catalog_controller
@@ -2544,41 +2289,65 @@ impl DdlController {
         object: alter_set_schema_request::Object,
         new_schema_id: SchemaId,
     ) -> MetaResult<NotificationVersion> {
-        let (obj_type, id) = match object {
-            alter_set_schema_request::Object::TableId(id) => (ObjectType::Table, id as ObjectId),
-            alter_set_schema_request::Object::ViewId(id) => (ObjectType::View, id as ObjectId),
-            alter_set_schema_request::Object::SourceId(id) => (ObjectType::Source, id as ObjectId),
-            alter_set_schema_request::Object::SinkId(id) => (ObjectType::Sink, id as ObjectId),
-            alter_set_schema_request::Object::FunctionId(id) => {
-                (ObjectType::Function, id as ObjectId)
-            }
+        let (obj_type, id): (ObjectType, ObjectId) = match object {
+            alter_set_schema_request::Object::TableId(id) => (ObjectType::Table, id.into()),
+            alter_set_schema_request::Object::ViewId(id) => (ObjectType::View, id.into()),
+            alter_set_schema_request::Object::SourceId(id) => (ObjectType::Source, id.into()),
+            alter_set_schema_request::Object::SinkId(id) => (ObjectType::Sink, id.into()),
+            alter_set_schema_request::Object::FunctionId(id) => (ObjectType::Function, id.into()),
             alter_set_schema_request::Object::ConnectionId(id) => {
-                (ObjectType::Connection, id as ObjectId)
+                (ObjectType::Connection, id.into())
             }
             alter_set_schema_request::Object::SubscriptionId(id) => {
-                (ObjectType::Subscription, id as ObjectId)
+                (ObjectType::Subscription, id.into())
             }
         };
         self.metadata_manager
             .catalog_controller
-            .alter_schema(obj_type, id, new_schema_id as _)
+            .alter_schema(obj_type, id, new_schema_id)
             .await
     }
 
-    pub async fn wait(&self) -> MetaResult<()> {
-        let timeout_ms = 30 * 60 * 1000;
-        for _ in 0..timeout_ms {
-            if self
+    pub async fn wait(&self, job_id: Option<JobId>) -> MetaResult<WaitVersion> {
+        if let Some(job_id) = job_id {
+            let database_id = self
                 .metadata_manager
                 .catalog_controller
-                .list_background_creating_jobs(true)
-                .await?
-                .is_empty()
-            {
-                return Ok(());
+                .get_object_database_id(job_id)
+                .await?;
+            let catalog_version = self
+                .metadata_manager
+                .wait_streaming_job_finished(database_id, job_id)
+                .await?;
+            let hummock_version_id = self.barrier_manager.get_hummock_version_id().await;
+            return Ok(WaitVersion {
+                catalog_version,
+                hummock_version_id,
+            });
+        }
+
+        let timeout_ms = 2 * 60 * 60 * 1000;
+        let poll_interval = Duration::from_millis(100);
+        for _ in 0..(timeout_ms / poll_interval.as_millis() as usize) {
+            let background_jobs = self
+                .metadata_manager
+                .catalog_controller
+                .list_background_creating_jobs(true, None)
+                .await?;
+            if background_jobs.is_empty() {
+                let catalog_version = self
+                    .metadata_manager
+                    .catalog_controller
+                    .notify_frontend_trivial()
+                    .await;
+                let hummock_version_id = self.barrier_manager.get_hummock_version_id().await;
+                return Ok(WaitVersion {
+                    catalog_version,
+                    hummock_version_id,
+                });
             }
 
-            sleep(Duration::from_millis(1)).await;
+            sleep(poll_interval).await;
         }
         Err(MetaError::cancelled(format!(
             "timeout after {timeout_ms}ms"
@@ -2591,10 +2360,22 @@ impl DdlController {
             .comment_on(comment)
             .await
     }
+
+    async fn alter_streaming_job_config(
+        &self,
+        job_id: JobId,
+        entries_to_add: HashMap<String, String>,
+        keys_to_remove: Vec<String>,
+    ) -> MetaResult<NotificationVersion> {
+        self.metadata_manager
+            .catalog_controller
+            .alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
+            .await
+    }
 }
 
 fn report_create_object(
-    catalog_id: u32,
+    job_id: JobId,
     event_name: &str,
     obj_type: PbTelemetryDatabaseObject,
     connector_name: Option<String>,
@@ -2603,36 +2384,145 @@ fn report_create_object(
     report_event(
         PbTelemetryEventStage::CreateStreamJob,
         event_name,
-        catalog_id.into(),
+        job_id.as_raw_id() as _,
         connector_name,
         Some(obj_type),
         attr_info,
     );
 }
 
-async fn clean_all_rows_by_sink_id(db: &DatabaseConnection, sink_id: i32) -> MetaResult<()> {
-    match Entity::delete_many()
-        .filter(Column::SinkId.eq(sink_id))
-        .exec(db)
-        .await
-    {
-        Ok(result) => {
-            let deleted_count = result.rows_affected;
+pub fn build_upstream_sink_info(
+    sink_id: SinkId,
+    original_target_columns: Vec<PbColumnCatalog>,
+    sink_fragment_id: FragmentId,
+    target_table: &PbTable,
+    target_fragment_id: FragmentId,
+) -> MetaResult<UpstreamSinkInfo> {
+    let sink_columns = if !original_target_columns.is_empty() {
+        original_target_columns.clone()
+    } else {
+        // This is due to the fact that the value did not exist in earlier versions,
+        // which means no schema changes such as `ADD/DROP COLUMN` have been made to the table.
+        // Therefore the columns of the table at this point are `original_target_columns`.
+        // This value of sink will be filled on the meta.
+        target_table.columns.clone()
+    };
 
-            tracing::info!(
-                "Deleted {} items for sink_id = {} in iceberg exactly once system table.",
-                deleted_count,
-                sink_id
-            );
-            Ok(())
+    let sink_output_fields = sink_columns
+        .iter()
+        .map(|col| Field::from(col.column_desc.as_ref().unwrap()).to_prost())
+        .collect_vec();
+    let output_indices = (0..sink_output_fields.len())
+        .map(|i| i as u32)
+        .collect_vec();
+
+    let dist_key_indices: anyhow::Result<Vec<u32>> = try {
+        let sink_idx_by_col_id = sink_columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let column_id = col.column_desc.as_ref().unwrap().column_id;
+                (column_id, idx as u32)
+            })
+            .collect::<HashMap<_, _>>();
+        target_table
+            .distribution_key
+            .iter()
+            .map(|dist_idx| {
+                let column_id = target_table.columns[*dist_idx as usize]
+                    .column_desc
+                    .as_ref()
+                    .unwrap()
+                    .column_id;
+                let sink_idx = sink_idx_by_col_id
+                    .get(&column_id)
+                    .ok_or_else(|| anyhow::anyhow!("column id {} not found in sink", column_id))?;
+                Ok(*sink_idx)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let dist_key_indices =
+        dist_key_indices.map_err(|e| e.context("failed to get distribution key indices"))?;
+    let downstream_fragment_id = target_fragment_id as _;
+    let new_downstream_relation = DownstreamFragmentRelation {
+        downstream_fragment_id,
+        dispatcher_type: DispatcherType::Hash,
+        dist_key_indices,
+        output_mapping: PbDispatchOutputMapping::simple(output_indices),
+    };
+    let current_target_columns = target_table.get_columns();
+    let project_exprs = build_select_node_list(&sink_columns, current_target_columns)?;
+    Ok(UpstreamSinkInfo {
+        sink_id,
+        sink_fragment_id: sink_fragment_id as _,
+        sink_output_fields,
+        sink_original_target_columns: original_target_columns,
+        project_exprs,
+        new_sink_downstream: new_downstream_relation,
+    })
+}
+
+pub fn refill_upstream_sink_union_in_table(
+    union_fragment_root: &mut PbStreamNode,
+    upstream_sink_infos: &Vec<UpstreamSinkInfo>,
+) {
+    visit_stream_node_cont_mut(union_fragment_root, |node| {
+        if let Some(NodeBody::UpstreamSinkUnion(upstream_sink_union)) = &mut node.node_body {
+            let init_upstreams = upstream_sink_infos
+                .iter()
+                .map(|info| PbUpstreamSinkInfo {
+                    upstream_fragment_id: info.sink_fragment_id,
+                    sink_output_schema: info.sink_output_fields.clone(),
+                    project_exprs: info.project_exprs.clone(),
+                })
+                .collect();
+            upstream_sink_union.init_upstreams = init_upstreams;
+            false
+        } else {
+            true
         }
-        Err(e) => {
-            tracing::error!(
-                "Error deleting records for sink_id = {} from iceberg exactly once system table: {:?}",
-                sink_id,
-                e.as_report()
-            );
-            Err(e.into())
-        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use super::*;
+
+    #[test]
+    fn test_validate_specified_parallelism_accepts_within_max() {
+        DdlController::validate_specified_parallelism(
+            Some(NonZeroUsize::new(4).unwrap()),
+            Some(NonZeroUsize::new(8).unwrap()),
+            NonZeroUsize::new(8).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_validate_specified_parallelism_rejects_parallelism_over_max() {
+        let result = DdlController::validate_specified_parallelism(
+            Some(NonZeroUsize::new(9).unwrap()),
+            None,
+            NonZeroUsize::new(8).unwrap(),
+        );
+        assert!(matches!(
+            result,
+            Err(ref e) if matches!(e.inner(), MetaErrorInner::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn test_validate_specified_parallelism_rejects_backfill_parallelism_over_max() {
+        let result = DdlController::validate_specified_parallelism(
+            None,
+            Some(NonZeroUsize::new(9).unwrap()),
+            NonZeroUsize::new(8).unwrap(),
+        );
+        assert!(matches!(
+            result,
+            Err(ref e) if matches!(e.inner(), MetaErrorInner::InvalidParameter(_))
+        ));
     }
 }

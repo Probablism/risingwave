@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_sqlparser::ast::AsOf;
 
 use super::batch::prelude::*;
-use super::utils::{Distill, childless_record, scan_ranges_as_strs, to_pb_time_travel_as_of};
+use super::utils::{Distill, childless_record, scan_ranges_as_strs, to_batch_query_epoch};
 use super::{BatchPlanRef as PlanRef, ExprRewritable, PlanBase, ToDistributedBatch, generic};
 use crate::catalog::ColumnId;
 use crate::error::Result;
@@ -46,19 +46,36 @@ impl BatchSeqScan {
         scan_ranges: Vec<ScanRange>,
         limit: Option<u64>,
     ) -> Self {
-        let order = if scan_ranges.len() > 1 {
-            Order::any()
+        let orders = if scan_ranges.len() > 1 {
+            vec![Order::any()]
         } else {
-            core.get_out_column_index_order()
+            let base_order = core.get_out_column_index_order();
+            if scan_ranges.len() == 1 && !base_order.is_any() {
+                let eq_prefix_len = scan_ranges[0].eq_conds.len();
+                if eq_prefix_len > 0 {
+                    let mut orders = vec![base_order.clone()];
+                    let max_trim = eq_prefix_len.min(base_order.column_orders.len());
+                    for trim in 1..=max_trim {
+                        orders.push(Order {
+                            column_orders: base_order.column_orders[trim..].to_vec(),
+                        });
+                    }
+                    orders
+                } else {
+                    vec![base_order]
+                }
+            } else {
+                vec![base_order]
+            }
         };
-        let base = PlanBase::new_batch_with_core(&core, dist, order);
+        let base = PlanBase::new_batch_with_core_and_orders(&core, dist, orders);
 
         {
             // validate scan_range
             scan_ranges.iter().for_each(|scan_range| {
                 assert!(!scan_range.is_full_table_scan());
                 let scan_pk_prefix_len = scan_range.eq_conds.len();
-                let order_len = core.table_desc.order_column_indices().len();
+                let order_len = core.table_catalog.pk.len();
                 assert!(
                     scan_pk_prefix_len < order_len
                         || (scan_pk_prefix_len == order_len && is_full_range(&scan_range.range)),
@@ -111,7 +128,7 @@ impl BatchSeqScan {
                         // inserted.
                         Distribution::UpstreamHashShard(
                             distribution_key,
-                            self.core.table_desc.table_id,
+                            self.core.table_catalog.id,
                         )
                     }
                 }
@@ -142,7 +159,7 @@ impl Distill for BatchSeqScan {
     fn distill<'a>(&self) -> XmlNode<'a> {
         let verbose = self.base.ctx().is_explain_verbose();
         let mut vec = Vec::with_capacity(4);
-        vec.push(("table", Pretty::from(self.core.table_name.clone())));
+        vec.push(("table", Pretty::from(self.core.table_name().to_owned())));
         vec.push(("columns", self.core.columns_pretty(verbose)));
 
         if !self.scan_ranges.is_empty() {
@@ -182,7 +199,7 @@ impl ToDistributedBatch for BatchSeqScan {
 impl TryToBatchPb for BatchSeqScan {
     fn try_to_batch_prost_body(&self) -> SchedulerResult<NodeBody> {
         Ok(NodeBody::RowSeqScan(RowSeqScanNode {
-            table_desc: Some(self.core.table_desc.try_to_protobuf()?),
+            table_desc: Some(self.core.table_catalog.table_desc().try_to_protobuf()?),
             column_ids: self
                 .core
                 .output_column_ids()
@@ -194,7 +211,7 @@ impl TryToBatchPb for BatchSeqScan {
             vnode_bitmap: None,
             ordered: !self.order().is_any(),
             limit: *self.limit(),
-            as_of: to_pb_time_travel_as_of(&self.as_of)?,
+            query_epoch: to_batch_query_epoch(&self.as_of)?,
         }))
     }
 }
@@ -204,7 +221,7 @@ impl ToLocalBatch for BatchSeqScan {
         let dist = if let Some(distribution_key) = self.core.distribution_key()
             && !distribution_key.is_empty()
         {
-            Distribution::UpstreamHashShard(distribution_key, self.core.table_desc.table_id)
+            Distribution::UpstreamHashShard(distribution_key, self.core.table_catalog.id)
         } else {
             // NOTE(kwannoel): This is a hack to force an exchange to always be inserted before
             // scan.

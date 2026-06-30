@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,14 +13,8 @@
 // limitations under the License.
 
 #![allow(clippy::derive_partial_eq_without_eq)]
-#![feature(trait_alias)]
-#![feature(type_alias_impl_trait)]
-#![feature(custom_test_frameworks)]
-#![feature(map_try_insert)]
-#![feature(btree_extract_if)]
-#![feature(let_chains)]
 #![feature(error_generic_member_access)]
-#![feature(coverage_attribute)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod error;
 pub mod meta_snapshot;
@@ -36,6 +30,7 @@ use risingwave_hummock_sdk::state_table_info::StateTableInfo;
 use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{HummockRawObjectId, HummockVersionId};
 use risingwave_pb::backup_service::{PbMetaSnapshotManifest, PbMetaSnapshotMetadata};
+use risingwave_pb::id::TableId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BackupError, BackupResult};
@@ -55,7 +50,7 @@ pub struct MetaSnapshotMetadata {
     pub format_version: u32,
     pub remarks: Option<String>,
     #[serde(default)]
-    pub state_table_info: HashMap<u32, StateTableInfo>,
+    pub state_table_info: HashMap<TableId, StateTableInfo>,
     pub rw_version: Option<String>,
 }
 
@@ -65,13 +60,15 @@ impl MetaSnapshotMetadata {
         v: &HummockVersion,
         format_version: u32,
         remarks: Option<String>,
+        table_change_log_object_ids: impl Iterator<Item = HummockRawObjectId>,
     ) -> Self {
         Self {
             id,
             hummock_version_id: v.id,
             objects: v
-                .get_object_ids(false)
+                .get_object_ids()
                 .map(|object_id| object_id.as_raw())
+                .chain(table_change_log_object_ids)
                 .collect(),
             format_version,
             remarks,
@@ -79,7 +76,7 @@ impl MetaSnapshotMetadata {
                 .state_table_info
                 .info()
                 .iter()
-                .map(|(id, info)| (id.table_id, info.into()))
+                .map(|(id, info)| (*id, info.into()))
                 .collect(),
             rw_version: Some(RW_VERSION.to_owned()),
         }
@@ -112,13 +109,13 @@ impl From<&MetaSnapshotMetadata> for PbMetaSnapshotMetadata {
     fn from(m: &MetaSnapshotMetadata) -> Self {
         Self {
             id: m.id,
-            hummock_version_id: m.hummock_version_id.to_u64(),
+            hummock_version_id: m.hummock_version_id,
             format_version: Some(m.format_version),
             remarks: m.remarks.clone(),
             state_table_info: m
                 .state_table_info
                 .iter()
-                .map(|(t, i)| (*t, i.into()))
+                .map(|(t, i)| ((*t), i.into()))
                 .collect(),
             rw_version: m.rw_version.clone(),
         }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,55 +13,97 @@
 // limitations under the License.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
-use std::mem::take;
+use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::AtomicU32;
 use std::task::Poll;
 
 use anyhow::anyhow;
 use fail::fail_point;
-use prometheus::HistogramTimer;
+use itertools::Itertools;
 use risingwave_common::catalog::{DatabaseId, TableId};
+use risingwave_common::id::JobId;
 use risingwave_common::metrics::{LabelGuardedHistogram, LabelGuardedIntGauge};
+use risingwave_common::util::epoch::EpochPair;
+use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont;
 use risingwave_meta_model::WorkerId;
-use risingwave_pb::ddl_service::DdlProgress;
+use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
+use risingwave_pb::id::{FragmentId, PartialGraphId};
+use risingwave_pb::stream_plan::DispatcherType as PbDispatcherType;
+use risingwave_pb::stream_plan::stream_node::NodeBody;
 use risingwave_pb::stream_service::BarrierCompleteResponse;
-use risingwave_pb::stream_service::streaming_control_stream_response::ResetDatabaseResponse;
-use thiserror_ext::AsReport;
+use risingwave_pb::stream_service::streaming_control_stream_response::ResetPartialGraphResponse;
 use tracing::{debug, warn};
 
-use crate::barrier::checkpoint::creating_job::{CompleteJobType, CreatingStreamingJobControl};
+use crate::barrier::cdc_progress::CdcProgress;
+use crate::barrier::checkpoint::independent_job::{
+    BatchRefreshJobTriggerContext, IndependentCheckpointJobControl,
+};
 use crate::barrier::checkpoint::recovery::{
     DatabaseRecoveringState, DatabaseStatusAction, EnterInitializing, EnterRunning,
     RecoveringStateAction,
 };
-use crate::barrier::checkpoint::state::BarrierWorkerState;
-use crate::barrier::command::CommandContext;
+use crate::barrier::checkpoint::state::{ApplyCommandInfo, BarrierWorkerState};
 use crate::barrier::complete_task::{BarrierCompleteOutput, CompleteBarrierTask};
-use crate::barrier::info::{InflightStreamingJobInfo, SharedActorInfos};
+use crate::barrier::info::{InflightDatabaseInfo, SharedActorInfos};
 use crate::barrier::notifier::Notifier;
-use crate::barrier::progress::{CreateMviewProgressTracker, TrackingCommand, TrackingJob};
-use crate::barrier::rpc::{ControlStreamManager, from_partial_graph_id};
+use crate::barrier::partial_graph::{CollectedBarrier, PartialGraphManager, PartialGraphStat};
+use crate::barrier::progress::TrackingJob;
+use crate::barrier::rpc::{from_partial_graph_id, to_partial_graph_id};
 use crate::barrier::schedule::{NewBarrier, PeriodicBarriers};
-use crate::barrier::utils::{
-    NodeToCollect, collect_creating_job_commit_epoch_info, is_valid_after_worker_err,
+use crate::barrier::utils::{BarrierItemCollector, collect_independent_job_commit_epoch_info};
+use crate::barrier::{
+    BackfillProgress, Command, CreateStreamingJobType, FragmentBackfillProgress, Reschedule,
 };
-use crate::barrier::{BarrierKind, Command, CreateStreamingJobType, InflightSubscriptionInfo};
+use crate::controller::fragment::InflightFragmentInfo;
+use crate::controller::scale::{build_no_shuffle_fragment_graph_edges, find_no_shuffle_graphs};
 use crate::manager::MetaSrvEnv;
+
+fn fragment_has_online_unreschedulable_scan(fragment: &InflightFragmentInfo) -> bool {
+    let mut has_unreschedulable_scan = false;
+    visit_stream_node_cont(&fragment.nodes, |node| {
+        if let Some(NodeBody::StreamScan(stream_scan)) = node.node_body.as_ref() {
+            let scan_type = stream_scan.stream_scan_type();
+            if !scan_type.is_reschedulable(true) {
+                has_unreschedulable_scan = true;
+                return false;
+            }
+        }
+        true
+    });
+    has_unreschedulable_scan
+}
+
+fn collect_fragment_upstream_fragment_ids(
+    fragment: &InflightFragmentInfo,
+    upstream_fragment_ids: &mut HashSet<FragmentId>,
+) {
+    visit_stream_node_cont(&fragment.nodes, |node| {
+        if let Some(NodeBody::Merge(merge)) = node.node_body.as_ref() {
+            upstream_fragment_ids.insert(merge.upstream_fragment_id);
+        }
+        true
+    });
+}
+
+use crate::model::ActorId;
 use crate::rpc::metrics::GLOBAL_META_METRICS;
-use crate::stream::fill_snapshot_backfill_epoch;
 use crate::{MetaError, MetaResult};
 
 pub(crate) struct CheckpointControl {
     pub(crate) env: MetaSrvEnv,
     pub(super) databases: HashMap<DatabaseId, DatabaseCheckpointControlStatus>,
     pub(super) hummock_version_stats: HummockVersionStats,
+    /// The max barrier nums in flight
+    pub(crate) in_flight_barrier_nums: usize,
 }
 
 impl CheckpointControl {
     pub fn new(env: MetaSrvEnv) -> Self {
         Self {
+            in_flight_barrier_nums: env.opts.in_flight_barrier_nums,
             env,
             databases: Default::default(),
             hummock_version_stats: Default::default(),
@@ -70,14 +112,14 @@ impl CheckpointControl {
 
     pub(crate) fn recover(
         databases: HashMap<DatabaseId, DatabaseCheckpointControl>,
-        failed_databases: HashSet<DatabaseId>,
-        control_stream_manager: &mut ControlStreamManager,
+        failed_databases: HashMap<DatabaseId, HashSet<PartialGraphId>>, /* `database_id` -> set of resetting partial graph ids */
         hummock_version_stats: HummockVersionStats,
         env: MetaSrvEnv,
     ) -> Self {
         env.shared_actor_infos()
-            .retain_databases(databases.keys().chain(&failed_databases).cloned());
+            .retain_databases(databases.keys().chain(failed_databases.keys()).cloned());
         Self {
+            in_flight_barrier_nums: env.opts.in_flight_barrier_nums,
             env,
             databases: databases
                 .into_iter()
@@ -87,70 +129,87 @@ impl CheckpointControl {
                         DatabaseCheckpointControlStatus::Running(control),
                     )
                 })
-                .chain(failed_databases.into_iter().map(|database_id| {
-                    (
-                        database_id,
-                        DatabaseCheckpointControlStatus::Recovering(
-                            DatabaseRecoveringState::resetting(database_id, control_stream_manager),
-                        ),
-                    )
-                }))
+                .chain(failed_databases.into_iter().map(
+                    |(database_id, resetting_partial_graphs)| {
+                        (
+                            database_id,
+                            DatabaseCheckpointControlStatus::Recovering(
+                                DatabaseRecoveringState::new_resetting(
+                                    database_id,
+                                    resetting_partial_graphs,
+                                ),
+                            ),
+                        )
+                    },
+                ))
                 .collect(),
             hummock_version_stats,
         }
     }
 
-    pub(crate) fn ack_completed(&mut self, output: BarrierCompleteOutput) {
+    pub(crate) fn ack_completed(
+        &mut self,
+        partial_graph_manager: &mut PartialGraphManager,
+        output: BarrierCompleteOutput,
+    ) {
         self.hummock_version_stats = output.hummock_version_stats;
-        for (database_id, (command_prev_epoch, creating_job_epochs)) in output.epochs_to_ack {
+        for (database_id, (command_prev_epoch, independent_job_epochs)) in output.epochs_to_ack {
             self.databases
                 .get_mut(&database_id)
                 .expect("should exist")
                 .expect_running("should have wait for completing command before enter recovery")
-                .ack_completed(command_prev_epoch, creating_job_epochs);
+                .ack_completed(
+                    partial_graph_manager,
+                    command_prev_epoch,
+                    independent_job_epochs,
+                );
         }
     }
 
     pub(crate) fn next_complete_barrier_task(
         &mut self,
-        mut context: Option<(&mut PeriodicBarriers, &mut ControlStreamManager)>,
+        periodic_barriers: &mut PeriodicBarriers,
+        partial_graph_manager: &mut PartialGraphManager,
     ) -> Option<CompleteBarrierTask> {
         let mut task = None;
         for database in self.databases.values_mut() {
             let Some(database) = database.running_state_mut() else {
                 continue;
             };
-            let context = context.as_mut().map(|(s, c)| (&mut **s, &mut **c));
-            database.next_complete_barrier_task(&mut task, context, &self.hummock_version_stats);
+            database.next_complete_barrier_task(
+                periodic_barriers,
+                partial_graph_manager,
+                &mut task,
+                &self.hummock_version_stats,
+            );
         }
         task
     }
 
     pub(crate) fn barrier_collected(
         &mut self,
-        resp: BarrierCompleteResponse,
+        partial_graph_id: PartialGraphId,
+        collected_barrier: CollectedBarrier<'_>,
         periodic_barriers: &mut PeriodicBarriers,
     ) -> MetaResult<()> {
-        let database_id = DatabaseId::new(resp.database_id);
+        let (database_id, _) = from_partial_graph_id(partial_graph_id);
         let database_status = self.databases.get_mut(&database_id).expect("should exist");
         match database_status {
             DatabaseCheckpointControlStatus::Running(database) => {
-                database.barrier_collected(resp, periodic_barriers)
+                database.barrier_collected(partial_graph_id, collected_barrier, periodic_barriers)
             }
-            DatabaseCheckpointControlStatus::Recovering(state) => {
-                state.barrier_collected(database_id, resp);
+            DatabaseCheckpointControlStatus::Recovering(_) => {
+                if cfg!(debug_assertions) {
+                    panic!(
+                        "receive collected barrier {:?} on recovering database {} from partial graph {}",
+                        collected_barrier, database_id, partial_graph_id
+                    );
+                } else {
+                    warn!(?collected_barrier, %partial_graph_id, "ignore collected barrier on recovering database");
+                }
                 Ok(())
             }
         }
-    }
-
-    pub(crate) fn can_inject_barrier(&self, in_flight_barrier_nums: usize) -> bool {
-        self.databases.values().all(|database| {
-            database
-                .running_state()
-                .map(|database| database.can_inject_barrier(in_flight_barrier_nums))
-                .unwrap_or(true)
-        })
     }
 
     pub(crate) fn recovering_databases(&self) -> impl Iterator<Item = DatabaseId> + '_ {
@@ -165,11 +224,25 @@ impl CheckpointControl {
         })
     }
 
+    pub(crate) fn database_info(&self, database_id: DatabaseId) -> Option<&InflightDatabaseInfo> {
+        self.databases
+            .get(&database_id)
+            .and_then(|database| database.running_state())
+            .map(|database| &database.database_info)
+    }
+
+    pub(crate) fn may_have_snapshot_backfilling_jobs(&self) -> bool {
+        self.databases
+            .values()
+            .any(|database| database.may_have_snapshot_backfilling_jobs())
+    }
+
     /// return Some(failed `database_id` -> `err`)
     pub(crate) fn handle_new_barrier(
         &mut self,
         new_barrier: NewBarrier,
-        control_stream_manager: &mut ControlStreamManager,
+        partial_graph_manager: &mut PartialGraphManager,
+        worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<()> {
         let NewBarrier {
             database_id,
@@ -190,7 +263,7 @@ impl CheckpointControl {
                 {
                     for database in self.databases.values() {
                         if let Some(database) = database.running_state()
-                            && database.state.inflight_graph_info.contains_job(*table_id)
+                            && database.database_info.contains_job(table_id.as_job_id())
                         {
                             if let Some(committed_epoch) = database.committed_epoch {
                                 *snapshot_epoch = Some(committed_epoch);
@@ -223,20 +296,37 @@ impl CheckpointControl {
                     .into_mut()
                     .expect_running("should not have command when not running"),
                 Entry::Vacant(entry) => match &command {
-                    Command::CreateStreamingJob {
-                        job_type: CreateStreamingJobType::Normal,
-                        ..
-                    } => {
+                    Command::CreateStreamingJob { info, job_type, .. } => {
+                        let CreateStreamingJobType::Normal = job_type else {
+                            if cfg!(debug_assertions) {
+                                panic!(
+                                    "unexpected first job of type {job_type:?} with info {info:?}"
+                                );
+                            } else {
+                                for notifier in notifiers {
+                                    notifier.notify_start_failed(anyhow!("unexpected job_type {job_type:?} for first job {} in database {database_id}", info.streaming_job.id()).into());
+                                }
+                                return Ok(());
+                            }
+                        };
                         let new_database = DatabaseCheckpointControl::new(
                             database_id,
                             self.env.shared_actor_infos().clone(),
                         );
-                        control_stream_manager.add_partial_graph(database_id, None);
+                        let adder = partial_graph_manager.add_partial_graph(
+                            to_partial_graph_id(database_id, None),
+                            DatabaseCheckpointControlMetrics::new(database_id),
+                        );
+                        adder.added();
                         entry
                             .insert(DatabaseCheckpointControlStatus::Running(new_database))
                             .expect_running("just initialized as running")
                     }
-                    Command::Flush | Command::Pause | Command::Resume => {
+                    Command::Flush
+                    | Command::Pause
+                    | Command::Resume
+                    | Command::DropStreamingJobs { .. }
+                    | Command::DropSubscription { .. } => {
                         for mut notifier in notifiers {
                             notifier.notify_started();
                             notifier.notify_collected();
@@ -244,11 +334,31 @@ impl CheckpointControl {
                         warn!(?command, "skip command for empty database");
                         return Ok(());
                     }
-                    _ => {
-                        panic!(
-                            "new database graph info can only be created for normal creating streaming job, but get command: {} {:?}",
-                            database_id, command
-                        )
+                    Command::RescheduleIntent { .. }
+                    | Command::ReplaceStreamJob(_)
+                    | Command::SourceChangeSplit(_)
+                    | Command::Throttle { .. }
+                    | Command::CreateSubscription { .. }
+                    | Command::AlterSubscriptionRetention { .. }
+                    | Command::ConnectorPropsChange(_)
+                    | Command::Refresh { .. }
+                    | Command::ListFinish { .. }
+                    | Command::LoadFinish { .. }
+                    | Command::ResetSource { .. }
+                    | Command::ResumeBackfill { .. }
+                    | Command::InjectSourceOffsets { .. } => {
+                        if cfg!(debug_assertions) {
+                            panic!(
+                                "new database graph info can only be created for normal creating streaming job, but get command: {} {:?}",
+                                database_id, command
+                            )
+                        } else {
+                            warn!(%database_id, ?command, "database not exist when handling command");
+                            for notifier in notifiers {
+                                notifier.notify_start_failed(anyhow!("database {database_id} not exist when handling command {command:?}").into());
+                            }
+                            return Ok(());
+                        }
                     }
                 },
             };
@@ -256,9 +366,10 @@ impl CheckpointControl {
             database.handle_new_barrier(
                 Some((command, notifiers)),
                 checkpoint,
-                span.clone(),
-                control_stream_manager,
+                span,
+                partial_graph_manager,
                 &self.hummock_version_stats,
+                worker_nodes,
             )
         } else {
             let database = match self.databases.entry(database_id) {
@@ -273,24 +384,24 @@ impl CheckpointControl {
                 // Skip new barrier for database which is not running.
                 return Ok(());
             };
+            if partial_graph_manager.inflight_barrier_num(database.partial_graph_id)
+                >= self.in_flight_barrier_nums
+            {
+                // Skip new barrier with no explicit command when the database should pause inject additional barrier
+                return Ok(());
+            }
             database.handle_new_barrier(
                 None,
                 checkpoint,
-                span.clone(),
-                control_stream_manager,
+                span,
+                partial_graph_manager,
                 &self.hummock_version_stats,
+                worker_nodes,
             )
         }
     }
 
-    pub(crate) fn update_barrier_nums_metrics(&self) {
-        self.databases
-            .values()
-            .flat_map(|database| database.running_state())
-            .for_each(|database| database.update_barrier_nums_metrics());
-    }
-
-    pub(crate) fn gen_ddl_progress(&self) -> HashMap<u32, DdlProgress> {
+    pub(crate) fn gen_backfill_progress(&self) -> HashMap<JobId, BackfillProgress> {
         let mut progress = HashMap::new();
         for status in self.databases.values() {
             let Some(database_checkpoint_control) = status.running_state() else {
@@ -299,19 +410,48 @@ impl CheckpointControl {
             // Progress of normal backfill
             progress.extend(
                 database_checkpoint_control
-                    .create_mview_tracker
-                    .gen_ddl_progress(),
+                    .database_info
+                    .gen_backfill_progress(),
             );
-            // Progress of snapshot backfill
-            for creating_job in database_checkpoint_control
-                .creating_streaming_job_controls
+            // Progress of independent checkpoint jobs
+            for (job_id, job) in &database_checkpoint_control.independent_checkpoint_job_controls {
+                if let Some(p) = job.gen_backfill_progress() {
+                    progress.insert(*job_id, p);
+                }
+            }
+        }
+        progress
+    }
+
+    pub(crate) fn gen_fragment_backfill_progress(&self) -> Vec<FragmentBackfillProgress> {
+        let mut progress = Vec::new();
+        for status in self.databases.values() {
+            let Some(database_checkpoint_control) = status.running_state() else {
+                continue;
+            };
+            progress.extend(
+                database_checkpoint_control
+                    .database_info
+                    .gen_fragment_backfill_progress(),
+            );
+            for job in database_checkpoint_control
+                .independent_checkpoint_job_controls
                 .values()
             {
-                progress.extend([(
-                    creating_job.job_id.table_id,
-                    creating_job.gen_ddl_progress(),
-                )]);
+                progress.extend(job.gen_fragment_backfill_progress());
             }
+        }
+        progress
+    }
+
+    pub(crate) fn gen_cdc_progress(&self) -> HashMap<JobId, CdcProgress> {
+        let mut progress = HashMap::new();
+        for status in self.databases.values() {
+            let Some(database_checkpoint_control) = status.running_state() else {
+                continue;
+            };
+            // Progress of normal backfill
+            progress.extend(database_checkpoint_control.database_info.gen_cdc_progress());
         }
         progress
     }
@@ -319,98 +459,172 @@ impl CheckpointControl {
     pub(crate) fn databases_failed_at_worker_err(
         &mut self,
         worker_id: WorkerId,
-    ) -> Vec<DatabaseId> {
-        let mut failed_databases = Vec::new();
-        for (database_id, database_status) in &mut self.databases {
-            let database_checkpoint_control = match database_status {
-                DatabaseCheckpointControlStatus::Running(control) => control,
-                DatabaseCheckpointControlStatus::Recovering(state) => {
-                    if !state.is_valid_after_worker_err(worker_id) {
-                        failed_databases.push(*database_id);
+    ) -> impl Iterator<Item = DatabaseId> + '_ {
+        self.databases
+            .iter_mut()
+            .filter_map(
+                move |(database_id, database_status)| match database_status {
+                    DatabaseCheckpointControlStatus::Running(control) => {
+                        if !control.is_valid_after_worker_err(worker_id) {
+                            Some(*database_id)
+                        } else {
+                            None
+                        }
                     }
-                    continue;
-                }
-            };
-
-            if !database_checkpoint_control.is_valid_after_worker_err(worker_id as _)
-                || database_checkpoint_control
-                    .state
-                    .inflight_graph_info
-                    .contains_worker(worker_id as _)
-                || database_checkpoint_control
-                    .creating_streaming_job_controls
-                    .values_mut()
-                    .any(|job| !job.is_valid_after_worker_err(worker_id))
-            {
-                failed_databases.push(*database_id);
-            }
-        }
-        failed_databases
+                    DatabaseCheckpointControlStatus::Recovering(state) => {
+                        if !state.is_valid_after_worker_err(worker_id) {
+                            Some(*database_id)
+                        } else {
+                            None
+                        }
+                    }
+                },
+            )
     }
 
-    pub(crate) fn clear_on_err(&mut self, err: &MetaError) {
-        for (_, node) in self.databases.values_mut().flat_map(|status| {
-            status
-                .running_state_mut()
-                .map(|database| take(&mut database.command_ctx_queue))
-                .into_iter()
-                .flatten()
-        }) {
-            for notifier in node.notifiers {
-                notifier.notify_collection_failed(err.clone());
-            }
-            node.enqueue_time.observe_duration();
-        }
-        self.databases.values_mut().for_each(|database| {
-            if let Some(database) = database.running_state_mut() {
-                database.create_mview_tracker.abort_all()
-            }
-        });
-    }
+    // ── Batch refresh trigger helpers (delegating to DatabaseCheckpointControl) ──
 
-    pub(crate) fn inflight_infos(
+    pub(crate) fn get_batch_refresh_trigger_info(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            DatabaseId,
-            &InflightSubscriptionInfo,
-            impl Iterator<Item = TableId> + '_,
-        ),
-    > + '_ {
-        self.databases.iter().flat_map(|(database_id, database)| {
+        database_id: DatabaseId,
+        job_id: JobId,
+    ) -> u64 {
+        let database = self
+            .databases
+            .get(&database_id)
+            .and_then(|s| s.running_state())
+            .expect("database should be running for batch refresh trigger");
+        database.get_batch_refresh_trigger_info(job_id)
+    }
+
+    pub(crate) fn start_batch_refresh_run(
+        &mut self,
+        database_id: DatabaseId,
+        job_id: JobId,
+        context: &BatchRefreshJobTriggerContext,
+        worker_nodes: &HashMap<WorkerId, WorkerNode>,
+        actor_id_counter: &AtomicU32,
+        partial_graph_manager: &mut PartialGraphManager,
+    ) -> MetaResult<bool> {
+        let database = self
+            .databases
+            .get_mut(&database_id)
+            .and_then(|s| s.running_state_mut())
+            .expect("database should be running");
+        database.start_batch_refresh_run(
+            job_id,
+            context,
+            worker_nodes,
+            actor_id_counter,
+            partial_graph_manager,
+        )
+    }
+
+    pub(crate) fn apply_batch_refresh_fragment_infos(
+        &mut self,
+        database_id: DatabaseId,
+        job_id: JobId,
+    ) {
+        let database = self
+            .databases
+            .get_mut(&database_id)
+            .and_then(|s| s.running_state_mut())
+            .expect("database should be running");
+        let br_job = match database
+            .independent_checkpoint_job_controls
+            .get(&job_id)
+            .expect("job should exist")
+        {
+            IndependentCheckpointJobControl::BatchRefresh(job) => job,
+            _ => panic!("expected batch refresh job"),
+        };
+        if let Some(fragment_infos) = br_job.fragment_infos() {
             database
-                .database_state()
-                .map(|(database_state, creating_jobs)| {
-                    (
-                        *database_id,
-                        &database_state.inflight_subscription_info,
-                        creating_jobs
-                            .values()
-                            .filter_map(|job| job.is_consuming().then_some(job.job_id)),
-                    )
-                })
-        })
+                .database_info
+                .shared_actor_infos
+                .upsert(database_id, fragment_infos.values().map(|f| (f, job_id)));
+        }
     }
 }
 
 pub(crate) enum CheckpointControlEvent<'a> {
     EnteringInitializing(DatabaseStatusAction<'a, EnterInitializing>),
     EnteringRunning(DatabaseStatusAction<'a, EnterRunning>),
+    /// A batch refresh job is idle and its upstream has advanced past the refresh interval.
+    /// Carries owned values so the async handler can call into context without borrowing self.
+    BatchRefreshTrigger {
+        database_id: DatabaseId,
+        job_id: JobId,
+    },
 }
 
 impl CheckpointControl {
-    pub(crate) fn on_reset_database_resp(
+    pub(crate) fn on_partial_graph_reset(
         &mut self,
-        worker_id: WorkerId,
-        resp: ResetDatabaseResponse,
+        partial_graph_id: PartialGraphId,
+        reset_resps: HashMap<WorkerId, ResetPartialGraphResponse>,
     ) {
-        let database_id = DatabaseId::new(resp.database_id);
+        let (database_id, independent_job_id) = from_partial_graph_id(partial_graph_id);
         match self.databases.get_mut(&database_id).expect("should exist") {
-            DatabaseCheckpointControlStatus::Running(_) => {
-                unreachable!("should not receive reset database resp when running")
+            DatabaseCheckpointControlStatus::Running(database) => {
+                if let Some(independent_job_id) = independent_job_id {
+                    match database
+                        .independent_checkpoint_job_controls
+                        .remove(&independent_job_id)
+                    {
+                        Some(independent_job) => {
+                            independent_job.on_partial_graph_reset();
+                        }
+                        None => {
+                            if cfg!(debug_assertions) {
+                                panic!(
+                                    "receive reset partial graph resp on non-existing independent job {independent_job_id} in database {database_id}"
+                                )
+                            }
+                            warn!(
+                                %database_id,
+                                %independent_job_id,
+                                "ignore reset partial graph resp on non-existing independent job on running database"
+                            );
+                        }
+                    }
+                } else {
+                    unreachable!("should not receive reset database resp when database running")
+                }
             }
             DatabaseCheckpointControlStatus::Recovering(state) => {
-                state.on_reset_database_resp(worker_id, resp)
+                state.on_partial_graph_reset(partial_graph_id, reset_resps);
+            }
+        }
+    }
+
+    pub(crate) fn on_partial_graph_initialized(
+        &mut self,
+        partial_graph_id: PartialGraphId,
+        partial_graph_manager: &mut PartialGraphManager,
+    ) -> MetaResult<()> {
+        let (database_id, independent_job_id) = from_partial_graph_id(partial_graph_id);
+        match self.databases.get_mut(&database_id).expect("should exist") {
+            DatabaseCheckpointControlStatus::Running(database) => {
+                let Some(independent_job_id) = independent_job_id else {
+                    unreachable!("database partial graph should not initialize when running")
+                };
+                let job = database
+                    .independent_checkpoint_job_controls
+                    .get_mut(&independent_job_id)
+                    .expect("independent job should exist");
+                match job {
+                    IndependentCheckpointJobControl::BatchRefresh(job) => {
+                        job.on_log_store_initialized(partial_graph_manager)
+                    }
+                    IndependentCheckpointJobControl::CreatingStreamingJob(_) => {
+                        unreachable!("creating streaming job should not initialize when running")
+                    }
+                }
+            }
+            DatabaseCheckpointControlStatus::Recovering(state) => {
+                state.partial_graph_initialized(partial_graph_id);
+                Ok(())
             }
         }
     }
@@ -425,7 +639,25 @@ impl CheckpointControl {
             };
             for (&database_id, database_status) in &mut this_mut.databases {
                 match database_status {
-                    DatabaseCheckpointControlStatus::Running(_) => {}
+                    DatabaseCheckpointControlStatus::Running(database) => {
+                        // Check if any idle batch refresh job should start a refresh run.
+                        if let Some(committed_epoch) = database.committed_epoch {
+                            for (job_id, job) in &database.independent_checkpoint_job_controls {
+                                if let IndependentCheckpointJobControl::BatchRefresh(br_job) = job
+                                    && br_job.should_start_refresh(committed_epoch)
+                                {
+                                    let job_id = *job_id;
+                                    let _ = this.take().expect("checked Some");
+                                    return Poll::Ready(
+                                        CheckpointControlEvent::BatchRefreshTrigger {
+                                            database_id,
+                                            job_id,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     DatabaseCheckpointControlStatus::Recovering(state) => {
                         let poll_result = state.poll_next_event(cx);
                         if let Poll::Ready(action) = poll_result {
@@ -474,18 +706,15 @@ impl DatabaseCheckpointControlStatus {
         }
     }
 
-    fn database_state(
-        &self,
-    ) -> Option<(
-        &BarrierWorkerState,
-        &HashMap<TableId, CreatingStreamingJobControl>,
-    )> {
-        match self {
-            DatabaseCheckpointControlStatus::Running(control) => {
-                Some((&control.state, &control.creating_streaming_job_controls))
-            }
-            DatabaseCheckpointControlStatus::Recovering(state) => state.database_state(),
-        }
+    fn may_have_snapshot_backfilling_jobs(&self) -> bool {
+        self.running_state()
+            .map(|database| {
+                database
+                    .independent_checkpoint_job_controls
+                    .values()
+                    .any(|job| job.is_snapshot_backfilling())
+            })
+            .unwrap_or(true) // there can be snapshot backfilling jobs when the database is recovering.
     }
 
     fn expect_running(&mut self, reason: &'static str) -> &mut DatabaseCheckpointControl {
@@ -498,15 +727,15 @@ impl DatabaseCheckpointControlStatus {
     }
 }
 
-struct DatabaseCheckpointControlMetrics {
+pub(in crate::barrier) struct DatabaseCheckpointControlMetrics {
     barrier_latency: LabelGuardedHistogram,
     in_flight_barrier_nums: LabelGuardedIntGauge,
     all_barrier_nums: LabelGuardedIntGauge,
 }
 
 impl DatabaseCheckpointControlMetrics {
-    fn new(database_id: DatabaseId) -> Self {
-        let database_id_str = database_id.database_id.to_string();
+    pub(in crate::barrier) fn new(database_id: DatabaseId) -> Self {
+        let database_id_str = database_id.to_string();
         let barrier_latency = GLOBAL_META_METRICS
             .barrier_latency
             .with_guarded_label_values(&[&database_id_str]);
@@ -524,209 +753,123 @@ impl DatabaseCheckpointControlMetrics {
     }
 }
 
-/// Controls the concurrent execution of commands.
-pub(crate) struct DatabaseCheckpointControl {
-    database_id: DatabaseId,
-    state: BarrierWorkerState,
+impl PartialGraphStat for DatabaseCheckpointControlMetrics {
+    fn observe_barrier_latency(&self, _epoch: EpochPair, barrier_latency_secs: f64) {
+        self.barrier_latency.observe(barrier_latency_secs);
+    }
 
-    /// Save the state and message of barrier in order.
-    /// Key is the `prev_epoch`.
-    command_ctx_queue: BTreeMap<u64, EpochNode>,
+    fn observe_barrier_num(&self, inflight_barrier_num: usize, collected_barrier_num: usize) {
+        self.in_flight_barrier_nums.set(inflight_barrier_num as _);
+        self.all_barrier_nums
+            .set((inflight_barrier_num + collected_barrier_num) as _);
+    }
+}
+
+/// Controls the concurrent execution of commands.
+pub(in crate::barrier) struct DatabaseCheckpointControl {
+    pub(super) database_id: DatabaseId,
+    partial_graph_id: PartialGraphId,
+    pub(super) state: BarrierWorkerState,
+
+    finishing_jobs_collector:
+        BarrierItemCollector<JobId, (Vec<BarrierCompleteResponse>, TrackingJob), ()>,
     /// The barrier that are completing.
     /// Some(`prev_epoch`)
     completing_barrier: Option<u64>,
 
     committed_epoch: Option<u64>,
-    creating_streaming_job_controls: HashMap<TableId, CreatingStreamingJobControl>,
 
-    create_mview_tracker: CreateMviewProgressTracker,
-
-    metrics: DatabaseCheckpointControlMetrics,
+    pub(super) database_info: InflightDatabaseInfo,
+    pub independent_checkpoint_job_controls: HashMap<JobId, IndependentCheckpointJobControl>,
 }
 
 impl DatabaseCheckpointControl {
     fn new(database_id: DatabaseId, shared_actor_infos: SharedActorInfos) -> Self {
         Self {
             database_id,
-            state: BarrierWorkerState::new(database_id, shared_actor_infos),
-            command_ctx_queue: Default::default(),
+            partial_graph_id: to_partial_graph_id(database_id, None),
+            state: BarrierWorkerState::new(),
+            finishing_jobs_collector: BarrierItemCollector::new(false),
             completing_barrier: None,
             committed_epoch: None,
-            creating_streaming_job_controls: Default::default(),
-            create_mview_tracker: Default::default(),
-            metrics: DatabaseCheckpointControlMetrics::new(database_id),
+            database_info: InflightDatabaseInfo::empty(database_id, shared_actor_infos),
+            independent_checkpoint_job_controls: Default::default(),
         }
     }
 
     pub(crate) fn recovery(
         database_id: DatabaseId,
-        create_mview_tracker: CreateMviewProgressTracker,
         state: BarrierWorkerState,
         committed_epoch: u64,
-        creating_streaming_job_controls: HashMap<TableId, CreatingStreamingJobControl>,
+        database_info: InflightDatabaseInfo,
+        independent_checkpoint_job_controls: HashMap<JobId, IndependentCheckpointJobControl>,
     ) -> Self {
         Self {
             database_id,
+            partial_graph_id: to_partial_graph_id(database_id, None),
             state,
-            command_ctx_queue: Default::default(),
+            finishing_jobs_collector: BarrierItemCollector::new(false),
             completing_barrier: None,
             committed_epoch: Some(committed_epoch),
-            creating_streaming_job_controls,
-            create_mview_tracker,
-            metrics: DatabaseCheckpointControlMetrics::new(database_id),
+            database_info,
+            independent_checkpoint_job_controls,
         }
     }
 
-    fn total_command_num(&self) -> usize {
-        self.command_ctx_queue.len()
-            + match &self.completing_barrier {
-                Some(_) => 1,
-                None => 0,
-            }
-    }
-
-    /// Update the metrics of barrier nums.
-    fn update_barrier_nums_metrics(&self) {
-        self.metrics.in_flight_barrier_nums.set(
-            self.command_ctx_queue
+    pub(crate) fn is_valid_after_worker_err(&self, worker_id: WorkerId) -> bool {
+        !self.database_info.contains_worker(worker_id as _)
+            && self
+                .independent_checkpoint_job_controls
                 .values()
-                .filter(|x| x.state.is_inflight())
-                .count() as i64,
-        );
-        self.metrics
-            .all_barrier_nums
-            .set(self.total_command_num() as i64);
-    }
-
-    fn jobs_to_merge(
-        &self,
-    ) -> Option<HashMap<TableId, (HashSet<TableId>, InflightStreamingJobInfo)>> {
-        let mut table_ids_to_merge = HashMap::new();
-
-        for (table_id, creating_streaming_job) in &self.creating_streaming_job_controls {
-            if let Some(graph_info) = creating_streaming_job.should_merge_to_upstream() {
-                table_ids_to_merge.insert(
-                    *table_id,
-                    (
-                        creating_streaming_job
-                            .snapshot_backfill_upstream_tables
-                            .clone(),
-                        graph_info.clone(),
-                    ),
-                );
-            }
-        }
-        if table_ids_to_merge.is_empty() {
-            None
-        } else {
-            Some(table_ids_to_merge)
-        }
+                .all(|job| {
+                    job.fragment_infos()
+                        .map(|fragment_infos| {
+                            !InflightFragmentInfo::contains_worker(
+                                fragment_infos.values(),
+                                worker_id,
+                            )
+                        })
+                        .unwrap_or(true)
+                })
     }
 
     /// Enqueue a barrier command
-    fn enqueue_command(
-        &mut self,
-        command_ctx: CommandContext,
-        notifiers: Vec<Notifier>,
-        node_to_collect: NodeToCollect,
-        creating_jobs_to_wait: HashSet<TableId>,
-    ) {
-        let timer = self.metrics.barrier_latency.start_timer();
-
-        if let Some((_, node)) = self.command_ctx_queue.last_key_value() {
-            assert_eq!(
-                command_ctx.barrier_info.prev_epoch.value(),
-                node.command_ctx.barrier_info.curr_epoch.value()
-            );
+    fn enqueue_command(&mut self, epoch: EpochPair, independent_jobs_to_wait: HashSet<JobId>) {
+        let prev_epoch = epoch.prev;
+        tracing::trace!(prev_epoch, ?independent_jobs_to_wait, "enqueue command");
+        if !independent_jobs_to_wait.is_empty() {
+            self.finishing_jobs_collector
+                .enqueue(epoch, independent_jobs_to_wait, ());
         }
-
-        tracing::trace!(
-            prev_epoch = command_ctx.barrier_info.prev_epoch(),
-            ?creating_jobs_to_wait,
-            ?node_to_collect,
-            "enqueue command"
-        );
-        self.command_ctx_queue.insert(
-            command_ctx.barrier_info.prev_epoch(),
-            EpochNode {
-                enqueue_time: timer,
-                state: BarrierEpochState {
-                    node_to_collect,
-                    resps: vec![],
-                    creating_jobs_to_wait,
-                    finished_jobs: HashMap::new(),
-                },
-                command_ctx,
-                notifiers,
-            },
-        );
     }
 
     /// Change the state of this `prev_epoch` to `Completed`. Return continuous nodes
     /// with `Completed` starting from first node [`Completed`..`InFlight`) and remove them.
     fn barrier_collected(
         &mut self,
-        resp: BarrierCompleteResponse,
+        partial_graph_id: PartialGraphId,
+        collected_barrier: CollectedBarrier<'_>,
         periodic_barriers: &mut PeriodicBarriers,
     ) -> MetaResult<()> {
-        let worker_id = resp.worker_id;
-        let prev_epoch = resp.epoch;
+        let prev_epoch = collected_barrier.epoch.prev;
         tracing::trace!(
-            worker_id,
             prev_epoch,
-            partial_graph_id = resp.partial_graph_id,
+            partial_graph_id = %partial_graph_id,
             "barrier collected"
         );
-        let creating_job_id = from_partial_graph_id(resp.partial_graph_id);
-        match creating_job_id {
-            None => {
-                if let Some(node) = self.command_ctx_queue.get_mut(&prev_epoch) {
-                    assert!(
-                        node.state
-                            .node_to_collect
-                            .remove(&(worker_id as _))
-                            .is_some()
-                    );
-                    node.state.resps.push(resp);
-                } else {
-                    panic!(
-                        "collect barrier on non-existing barrier: {}, {}",
-                        prev_epoch, worker_id
-                    );
-                }
-            }
-            Some(creating_job_id) => {
-                let should_merge_to_upstream = self
-                    .creating_streaming_job_controls
-                    .get_mut(&creating_job_id)
-                    .expect("should exist")
-                    .collect(resp);
-                if should_merge_to_upstream {
-                    periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
-                }
+        let (database_id, independent_job_id) = from_partial_graph_id(partial_graph_id);
+        assert_eq!(self.database_id, database_id);
+        if let Some(independent_job_id) = independent_job_id {
+            let job = self
+                .independent_checkpoint_job_controls
+                .get_mut(&independent_job_id)
+                .expect("should exist");
+            let should_force_checkpoint = job.collect(collected_barrier);
+            if should_force_checkpoint {
+                periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
             }
         }
         Ok(())
-    }
-
-    /// Pause inject barrier until True.
-    fn can_inject_barrier(&self, in_flight_barrier_nums: usize) -> bool {
-        self.command_ctx_queue
-            .values()
-            .filter(|x| x.state.is_inflight())
-            .count()
-            < in_flight_barrier_nums
-    }
-
-    /// Return whether the database can still work after worker failure
-    pub(crate) fn is_valid_after_worker_err(&mut self, worker_id: WorkerId) -> bool {
-        for epoch_node in self.command_ctx_queue.values_mut() {
-            if !is_valid_after_worker_err(&mut epoch_node.state.node_to_collect, worker_id) {
-                return false;
-            }
-        }
-        // TODO: include barrier in creating jobs
-        true
     }
 }
 
@@ -734,210 +877,326 @@ impl DatabaseCheckpointControl {
     /// return creating job table fragment id -> (backfill progress epoch , {`upstream_mv_table_id`})
     fn collect_backfill_pinned_upstream_log_epoch(
         &self,
-    ) -> HashMap<TableId, (u64, HashSet<TableId>)> {
-        self.creating_streaming_job_controls
+    ) -> HashMap<JobId, (u64, HashSet<TableId>)> {
+        self.independent_checkpoint_job_controls
             .iter()
-            .filter_map(|(table_id, creating_job)| {
-                creating_job
-                    .pinned_upstream_log_epoch()
-                    .map(|progress_epoch| {
-                        (
-                            *table_id,
-                            (
-                                progress_epoch,
-                                creating_job.snapshot_backfill_upstream_tables.clone(),
-                            ),
-                        )
-                    })
-            })
+            .map(|(job_id, job)| (*job_id, job.pinned_upstream_log_epoch()))
+            .collect()
+    }
+
+    fn collect_no_shuffle_fragment_relations_for_reschedule_check(
+        &self,
+    ) -> Vec<(FragmentId, FragmentId)> {
+        let mut no_shuffle_relations = Vec::new();
+        for fragment in self.database_info.fragment_infos() {
+            let downstream_fragment_id = fragment.fragment_id;
+            visit_stream_node_cont(&fragment.nodes, |node| {
+                if let Some(NodeBody::Merge(merge)) = node.node_body.as_ref()
+                    && merge.upstream_dispatcher_type == PbDispatcherType::NoShuffle as i32
+                {
+                    no_shuffle_relations.push((merge.upstream_fragment_id, downstream_fragment_id));
+                }
+                true
+            });
+        }
+
+        for job in self.independent_checkpoint_job_controls.values() {
+            if let Some(fragment_infos) = job.fragment_infos() {
+                for fragment_info in fragment_infos.values() {
+                    let downstream_fragment_id = fragment_info.fragment_id;
+                    visit_stream_node_cont(&fragment_info.nodes, |node| {
+                        if let Some(NodeBody::Merge(merge)) = node.node_body.as_ref()
+                            && merge.upstream_dispatcher_type == PbDispatcherType::NoShuffle as i32
+                        {
+                            no_shuffle_relations
+                                .push((merge.upstream_fragment_id, downstream_fragment_id));
+                        }
+                        true
+                    });
+                }
+            }
+        }
+        no_shuffle_relations
+    }
+
+    fn collect_reschedule_blocked_jobs_for_independent_jobs_inflight(
+        &self,
+    ) -> MetaResult<HashSet<JobId>> {
+        let mut initial_blocked_fragment_ids = HashSet::new();
+        for job in self.independent_checkpoint_job_controls.values() {
+            if let Some(fragment_infos) = job.fragment_infos() {
+                for fragment_info in fragment_infos.values() {
+                    if fragment_has_online_unreschedulable_scan(fragment_info) {
+                        initial_blocked_fragment_ids.insert(fragment_info.fragment_id);
+                        collect_fragment_upstream_fragment_ids(
+                            fragment_info,
+                            &mut initial_blocked_fragment_ids,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut blocked_fragment_ids = initial_blocked_fragment_ids.clone();
+        if !initial_blocked_fragment_ids.is_empty() {
+            let no_shuffle_relations =
+                self.collect_no_shuffle_fragment_relations_for_reschedule_check();
+            let (forward_edges, backward_edges) =
+                build_no_shuffle_fragment_graph_edges(no_shuffle_relations);
+            let initial_blocked_fragment_ids: Vec<_> =
+                initial_blocked_fragment_ids.iter().copied().collect();
+            for ensemble in find_no_shuffle_graphs(
+                &initial_blocked_fragment_ids,
+                &forward_edges,
+                &backward_edges,
+            )? {
+                blocked_fragment_ids.extend(ensemble.fragments());
+            }
+        }
+
+        let mut blocked_job_ids = HashSet::new();
+        blocked_job_ids.extend(
+            blocked_fragment_ids
+                .into_iter()
+                .filter_map(|fragment_id| self.database_info.job_id_by_fragment(fragment_id)),
+        );
+        Ok(blocked_job_ids)
+    }
+
+    fn collect_reschedule_blocked_job_ids(
+        &self,
+        reschedules: &HashMap<FragmentId, Reschedule>,
+        fragment_actors: &HashMap<FragmentId, HashSet<ActorId>>,
+        blocked_job_ids: &HashSet<JobId>,
+    ) -> HashSet<JobId> {
+        let mut affected_fragment_ids: HashSet<FragmentId> = reschedules.keys().copied().collect();
+        affected_fragment_ids.extend(fragment_actors.keys().copied());
+        for reschedule in reschedules.values() {
+            affected_fragment_ids.extend(reschedule.downstream_fragment_ids.iter().copied());
+            affected_fragment_ids.extend(
+                reschedule
+                    .upstream_fragment_dispatcher_ids
+                    .iter()
+                    .map(|(fragment_id, _)| *fragment_id),
+            );
+        }
+
+        affected_fragment_ids
+            .into_iter()
+            .filter_map(|fragment_id| self.database_info.job_id_by_fragment(fragment_id))
+            .filter(|job_id| blocked_job_ids.contains(job_id))
             .collect()
     }
 
     fn next_complete_barrier_task(
         &mut self,
+        periodic_barriers: &mut PeriodicBarriers,
+        partial_graph_manager: &mut PartialGraphManager,
         task: &mut Option<CompleteBarrierTask>,
-        mut context: Option<(&mut PeriodicBarriers, &mut ControlStreamManager)>,
         hummock_version_stats: &HummockVersionStats,
     ) {
         // `Vec::new` is a const fn, and do not have memory allocation, and therefore is lightweight enough
-        let mut creating_jobs_task = vec![];
-        {
+        let mut independent_jobs_task = vec![];
+        if let Some(committed_epoch) = self.committed_epoch {
             // `Vec::new` is a const fn, and do not have memory allocation, and therefore is lightweight enough
             let mut finished_jobs = Vec::new();
-            let min_upstream_inflight_barrier = self
-                .command_ctx_queue
-                .first_key_value()
-                .map(|(epoch, _)| *epoch);
-            for (table_id, job) in &mut self.creating_streaming_job_controls {
-                if let Some((epoch, resps, status)) =
-                    job.start_completing(min_upstream_inflight_barrier)
-                {
-                    let is_first_time = match status {
-                        CompleteJobType::First => true,
-                        CompleteJobType::Normal => false,
-                        CompleteJobType::Finished => {
-                            finished_jobs.push((*table_id, epoch, resps));
-                            continue;
+            let min_upstream_inflight_barrier = partial_graph_manager
+                .first_inflight_barrier(self.partial_graph_id)
+                .map(|epoch| epoch.prev);
+            for (job_id, job) in &mut self.independent_checkpoint_job_controls {
+                match job {
+                    IndependentCheckpointJobControl::CreatingStreamingJob(creating_job) => {
+                        if let Some((epoch, resps, info, is_finish_epoch)) = creating_job
+                            .start_completing(
+                                partial_graph_manager,
+                                min_upstream_inflight_barrier,
+                                committed_epoch,
+                            )
+                        {
+                            let resps = resps.into_values().collect_vec();
+                            if is_finish_epoch {
+                                assert!(info.notifiers.is_empty());
+                                finished_jobs.push((*job_id, epoch, resps));
+                                continue;
+                            };
+                            independent_jobs_task.push((*job_id, epoch, resps, info));
                         }
-                    };
-                    creating_jobs_task.push((*table_id, epoch, resps, is_first_time));
+                    }
+                    IndependentCheckpointJobControl::BatchRefresh(batch_refresh_job) => {
+                        if let Some((epoch, resps, info, tracking_job)) =
+                            batch_refresh_job.start_completing(partial_graph_manager)
+                        {
+                            let resps = resps.into_values().collect_vec();
+                            if let Some(tracking_job) = tracking_job {
+                                let task = task.get_or_insert_default();
+                                task.finished_jobs.push(tracking_job);
+                            }
+                            independent_jobs_task.push((*job_id, epoch, resps, info));
+                        }
+                    }
                 }
             }
-            if !finished_jobs.is_empty()
-                && let Some((_, control_stream_manager)) = &mut context
-            {
-                control_stream_manager.remove_partial_graph(
-                    self.database_id,
+            if !finished_jobs.is_empty() {
+                partial_graph_manager.remove_partial_graphs(
                     finished_jobs
                         .iter()
-                        .map(|(table_id, _, _)| *table_id)
+                        .map(|(job_id, ..)| to_partial_graph_id(self.database_id, Some(*job_id)))
                         .collect(),
                 );
             }
-            for (table_id, epoch, resps) in finished_jobs {
-                let epoch_state = &mut self
-                    .command_ctx_queue
-                    .get_mut(&epoch)
-                    .expect("should exist")
-                    .state;
-                assert!(epoch_state.creating_jobs_to_wait.remove(&table_id));
-                debug!(epoch, ?table_id, "finish creating job");
+            for (job_id, epoch, resps) in finished_jobs {
+                debug!(epoch, %job_id, "finish creating job");
                 // It's safe to remove the creating job, because on CompleteJobType::Finished,
                 // all previous barriers have been collected and completed.
-                let creating_streaming_job = self
-                    .creating_streaming_job_controls
-                    .remove(&table_id)
-                    .expect("should exist");
-                assert!(creating_streaming_job.is_finished());
-                assert!(epoch_state.finished_jobs.insert(table_id, resps).is_none());
+                let Some(IndependentCheckpointJobControl::CreatingStreamingJob(
+                    creating_streaming_job,
+                )) = self.independent_checkpoint_job_controls.remove(&job_id)
+                else {
+                    panic!("finished job {job_id} should be a creating streaming job");
+                };
+                let tracking_job = creating_streaming_job.into_tracking_job();
+                self.finishing_jobs_collector
+                    .collect(epoch, job_id, (resps, tracking_job));
             }
         }
-        assert!(self.completing_barrier.is_none());
-        while let Some((_, EpochNode { state, .. })) = self.command_ctx_queue.first_key_value()
-            && !state.is_inflight()
-        {
-            {
-                let (_, mut node) = self.command_ctx_queue.pop_first().expect("non-empty");
-                assert!(node.state.creating_jobs_to_wait.is_empty());
-                assert!(node.state.node_to_collect.is_empty());
-                let mut finished_jobs = self.create_mview_tracker.apply_collected_command(
-                    node.command_ctx.command.as_ref(),
-                    &node.command_ctx.barrier_info,
-                    &node.state.resps,
+        let mut observed_non_checkpoint = false;
+        self.finishing_jobs_collector.advance_collected();
+        let epoch_end_bound = self
+            .finishing_jobs_collector
+            .first_inflight_epoch()
+            .map_or(Unbounded, |epoch| Excluded(epoch.prev));
+        if let Some((epoch, resps, info)) = partial_graph_manager.start_completing(
+            self.partial_graph_id,
+            epoch_end_bound,
+            |_, resps, post_collect_command| {
+                observed_non_checkpoint = true;
+                self.handle_refresh_table_info(task, &resps);
+                self.database_info.apply_collected_command(
+                    &post_collect_command,
+                    &resps,
                     hummock_version_stats,
                 );
-                if !node.command_ctx.barrier_info.kind.is_checkpoint() {
-                    assert!(finished_jobs.is_empty());
-                    node.notifiers.into_iter().for_each(|notifier| {
-                        notifier.notify_collected();
+            },
+        ) {
+            self.handle_refresh_table_info(task, &resps);
+            self.database_info.apply_collected_command(
+                &info.post_collect_command,
+                &resps,
+                hummock_version_stats,
+            );
+            let mut resps_to_commit = resps.into_values().collect_vec();
+            let mut staging_commit_info = self.database_info.take_staging_commit_info();
+            if let Some((_, finished_jobs, _)) =
+                self.finishing_jobs_collector
+                    .take_collected_if(|collected_epoch| {
+                        assert!(epoch <= collected_epoch.prev);
+                        epoch == collected_epoch.prev
+                    })
+            {
+                finished_jobs
+                    .into_iter()
+                    .for_each(|(_, (resps, tracking_job))| {
+                        resps_to_commit.extend(resps);
+                        staging_commit_info.finished_jobs.push(tracking_job);
                     });
-                    if let Some((periodic_barriers, _)) = &mut context
-                        && self.create_mview_tracker.has_pending_finished_jobs()
-                        && self
-                            .command_ctx_queue
-                            .values()
-                            .all(|node| !node.command_ctx.barrier_info.kind.is_checkpoint())
-                    {
-                        periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
-                    }
-                    continue;
-                }
-                node.state
-                    .finished_jobs
-                    .drain()
-                    .for_each(|(job_id, resps)| {
-                        node.state.resps.extend(resps);
-                        finished_jobs.push(TrackingJob::New(TrackingCommand {
-                            job_id,
-                            replace_stream_job: None,
-                        }));
-                    });
+            }
+            {
                 let task = task.get_or_insert_default();
-                node.command_ctx.collect_commit_epoch_info(
-                    &mut task.commit_info,
-                    take(&mut node.state.resps),
+                Command::collect_commit_epoch_info(
+                    &self.database_info,
+                    &info,
+                    task,
+                    resps_to_commit,
                     self.collect_backfill_pinned_upstream_log_epoch(),
                 );
-                self.completing_barrier = Some(node.command_ctx.barrier_info.prev_epoch());
-                task.finished_jobs.extend(finished_jobs);
-                task.notifiers.extend(node.notifiers);
+                self.completing_barrier = Some(info.barrier_info.prev_epoch());
+                task.finished_jobs.extend(staging_commit_info.finished_jobs);
+                task.finished_cdc_table_backfill
+                    .extend(staging_commit_info.finished_cdc_table_backfill);
                 task.epoch_infos
-                    .try_insert(
-                        self.database_id,
-                        (Some((node.command_ctx, node.enqueue_time)), vec![]),
-                    )
+                    .try_insert(self.partial_graph_id, info)
                     .expect("non duplicate");
-                break;
+                task.commit_info
+                    .truncate_tables
+                    .extend(staging_commit_info.table_ids_to_truncate);
             }
+        } else if observed_non_checkpoint
+            && self.database_info.has_pending_finished_jobs()
+            && !partial_graph_manager.has_pending_checkpoint_barrier(self.partial_graph_id)
+        {
+            periodic_barriers.force_checkpoint_in_next_barrier(self.database_id);
         }
-        if !creating_jobs_task.is_empty() {
+        if !independent_jobs_task.is_empty() {
             let task = task.get_or_insert_default();
-            for (table_id, epoch, resps, is_first_time) in creating_jobs_task {
-                collect_creating_job_commit_epoch_info(
-                    &mut task.commit_info,
-                    epoch,
-                    resps,
-                    self.creating_streaming_job_controls[&table_id].state_table_ids(),
-                    is_first_time,
-                );
-                let (_, creating_job_epochs) =
-                    task.epoch_infos.entry(self.database_id).or_default();
-                creating_job_epochs.push((table_id, epoch));
+            for (job_id, epoch, resps, info) in independent_jobs_task {
+                collect_independent_job_commit_epoch_info(task, epoch, resps, &info);
+                task.epoch_infos
+                    .try_insert(to_partial_graph_id(self.database_id, Some(job_id)), info)
+                    .expect("non duplicate");
             }
         }
     }
 
     fn ack_completed(
         &mut self,
+        partial_graph_manager: &mut PartialGraphManager,
         command_prev_epoch: Option<u64>,
-        creating_job_epochs: Vec<(TableId, u64)>,
+        independent_job_epochs: Vec<(JobId, u64)>,
     ) {
         {
             if let Some(prev_epoch) = self.completing_barrier.take() {
                 assert_eq!(command_prev_epoch, Some(prev_epoch));
                 self.committed_epoch = Some(prev_epoch);
+                partial_graph_manager.ack_completed(self.partial_graph_id, prev_epoch);
             } else {
                 assert_eq!(command_prev_epoch, None);
             };
-            for (table_id, epoch) in creating_job_epochs {
-                self.creating_streaming_job_controls
-                    .get_mut(&table_id)
-                    .expect("should exist")
-                    .ack_completed(epoch)
+            for (job_id, epoch) in independent_job_epochs {
+                if let Some(job) = self.independent_checkpoint_job_controls.get_mut(&job_id) {
+                    job.ack_completed(partial_graph_manager, epoch);
+                }
+                // If the job is not found, it was dropped and already removed
+                // by `on_partial_graph_reset` while the completing task was running.
             }
         }
     }
-}
 
-/// The state and message of this barrier, a node for concurrent checkpoint.
-struct EpochNode {
-    /// Timer for recording barrier latency, taken after `complete_barriers`.
-    enqueue_time: HistogramTimer,
+    fn handle_refresh_table_info(
+        &self,
+        task: &mut Option<CompleteBarrierTask>,
+        resps: &HashMap<WorkerId, BarrierCompleteResponse>,
+    ) {
+        let list_finished_info = resps
+            .values()
+            .flat_map(|resp| resp.list_finished_sources.clone())
+            .collect::<Vec<_>>();
+        if !list_finished_info.is_empty() {
+            let task = task.get_or_insert_default();
+            task.list_finished_source_ids.extend(list_finished_info);
+        }
 
-    /// Whether this barrier is in-flight or completed.
-    state: BarrierEpochState,
+        let load_finished_info = resps
+            .values()
+            .flat_map(|resp| resp.load_finished_sources.clone())
+            .collect::<Vec<_>>();
+        if !load_finished_info.is_empty() {
+            let task = task.get_or_insert_default();
+            task.load_finished_source_ids.extend(load_finished_info);
+        }
 
-    /// Context of this command to generate barrier and do some post jobs.
-    command_ctx: CommandContext,
-    /// Notifiers of this barrier.
-    notifiers: Vec<Notifier>,
-}
-
-#[derive(Debug)]
-/// The state of barrier.
-struct BarrierEpochState {
-    node_to_collect: NodeToCollect,
-
-    resps: Vec<BarrierCompleteResponse>,
-
-    creating_jobs_to_wait: HashSet<TableId>,
-
-    finished_jobs: HashMap<TableId, Vec<BarrierCompleteResponse>>,
-}
-
-impl BarrierEpochState {
-    fn is_inflight(&self) -> bool {
-        !self.node_to_collect.is_empty() || !self.creating_jobs_to_wait.is_empty()
+        let refresh_finished_table_ids: Vec<JobId> = resps
+            .values()
+            .flat_map(|resp| {
+                resp.refresh_finished_tables
+                    .iter()
+                    .map(|table_id| table_id.as_job_id())
+            })
+            .collect::<Vec<_>>();
+        if !refresh_finished_table_ids.is_empty() {
+            let task = task.get_or_insert_default();
+            task.refresh_finished_table_job_ids
+                .extend(refresh_finished_table_ids);
+        }
     }
 }
 
@@ -948,58 +1207,123 @@ impl DatabaseCheckpointControl {
         command: Option<(Command, Vec<Notifier>)>,
         checkpoint: bool,
         span: tracing::Span,
-        control_stream_manager: &mut ControlStreamManager,
+        partial_graph_manager: &mut PartialGraphManager,
         hummock_version_stats: &HummockVersionStats,
+        worker_nodes: &HashMap<WorkerId, WorkerNode>,
     ) -> MetaResult<()> {
         let curr_epoch = self.state.in_flight_prev_epoch().next();
 
-        let (mut command, mut notifiers) = if let Some((command, notifiers)) = command {
+        let (command, mut notifiers) = if let Some((command, notifiers)) = command {
             (Some(command), notifiers)
         } else {
             (None, vec![])
         };
 
-        for table_to_cancel in command
-            .as_ref()
-            .map(Command::tables_to_drop)
-            .into_iter()
-            .flatten()
+        debug_assert!(
+            !matches!(
+                &command,
+                Some(Command::RescheduleIntent {
+                    reschedule_plan: None,
+                    ..
+                })
+            ),
+            "reschedule intent should be resolved before injection"
+        );
+
+        if let Some(Command::DropStreamingJobs {
+            streaming_job_ids, ..
+        }) = &command
         {
-            if self
-                .creating_streaming_job_controls
-                .contains_key(&table_to_cancel)
+            if streaming_job_ids.len() > 1 {
+                for job_to_cancel in streaming_job_ids {
+                    if self
+                        .independent_checkpoint_job_controls
+                        .contains_key(job_to_cancel)
+                    {
+                        warn!(
+                            job_id = %job_to_cancel,
+                            "ignore multi-job cancel command on creating snapshot backfill streaming job"
+                        );
+                        for notifier in notifiers {
+                            notifier
+                                .notify_start_failed(anyhow!("cannot cancel creating snapshot backfill streaming job with other jobs, \
+                                the job will continue creating until created or recovery. Please cancel the snapshot backfilling job in a single DDL ").into());
+                        }
+                        return Ok(());
+                    }
+                }
+            } else if let Some(job_to_drop) = streaming_job_ids.iter().next()
+                && let Some(job) = self
+                    .independent_checkpoint_job_controls
+                    .get_mut(job_to_drop)
             {
+                let dropped = job.drop(&mut notifiers, partial_graph_manager);
+                if dropped {
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(Command::Throttle { jobs, .. }) = &command
+            && jobs.len() > 1
+            && let Some(independent_job_id) = jobs
+                .iter()
+                .find(|job| self.independent_checkpoint_job_controls.contains_key(*job))
+        {
+            warn!(
+                job_id = %independent_job_id,
+                "ignore multi-job throttle command on independent checkpoint job"
+            );
+            for notifier in notifiers {
+                notifier.notify_start_failed(
+                    anyhow!(
+                        "cannot alter rate limit for independent checkpoint job with other jobs, \
+                                the original rate limit will be kept during recovery."
+                    )
+                    .into(),
+                );
+            }
+            return Ok(());
+        };
+
+        if let Some(Command::RescheduleIntent {
+            reschedule_plan: Some(reschedule_plan),
+            ..
+        }) = &command
+            && !self.independent_checkpoint_job_controls.is_empty()
+        {
+            let blocked_job_ids =
+                self.collect_reschedule_blocked_jobs_for_independent_jobs_inflight()?;
+            let blocked_reschedule_job_ids = self.collect_reschedule_blocked_job_ids(
+                &reschedule_plan.reschedules,
+                &reschedule_plan.fragment_actors,
+                &blocked_job_ids,
+            );
+            if !blocked_reschedule_job_ids.is_empty() {
                 warn!(
-                    table_id = table_to_cancel.table_id,
-                    "ignore cancel command on creating streaming job"
+                    blocked_reschedule_job_ids = ?blocked_reschedule_job_ids,
+                    "reject reschedule fragments related to creating unreschedulable backfill jobs"
                 );
                 for notifier in notifiers {
-                    notifier
-                        .notify_start_failed(anyhow!("cannot cancel creating streaming job, the job will continue creating until created or recovery").into());
+                    notifier.notify_start_failed(
+                        anyhow!(
+                            "cannot reschedule jobs {:?} when creating jobs with unreschedulable backfill fragments",
+                            blocked_reschedule_job_ids
+                        )
+                            .into(),
+                    );
                 }
                 return Ok(());
             }
         }
 
-        if let Some(Command::RescheduleFragment { .. }) = &command
-            && !self.creating_streaming_job_controls.is_empty()
+        if !matches!(&command, Some(Command::CreateStreamingJob { .. }))
+            && self.database_info.is_empty()
         {
-            warn!("ignore reschedule when creating streaming job with snapshot backfill");
-            for notifier in notifiers {
-                notifier.notify_start_failed(
-                    anyhow!(
-                            "cannot reschedule when creating streaming job with snapshot backfill",
-                        )
-                        .into(),
-                );
-            }
-            return Ok(());
-        }
-
-        let Some(barrier_info) =
-            self.state
-                .next_barrier_info(command.as_ref(), checkpoint, curr_epoch)
-        else {
+            assert!(
+                self.independent_checkpoint_job_controls.is_empty(),
+                "should not have snapshot backfill job when there is no normal job in database"
+            );
             // skip the command when there is nothing to do with the barrier
             for mut notifier in notifiers {
                 notifier.notify_started();
@@ -1008,134 +1332,44 @@ impl DatabaseCheckpointControl {
             return Ok(());
         };
 
-        let mut edges = self
-            .state
-            .inflight_graph_info
-            .build_edge(command.as_ref(), &*control_stream_manager);
-
-        // Insert newly added creating job
         if let Some(Command::CreateStreamingJob {
-            job_type,
-            info,
-            cross_db_snapshot_backfill_info,
-        }) = &mut command
+            job_type:
+                CreateStreamingJobType::SnapshotBackfill { .. }
+                | CreateStreamingJobType::BatchRefresh(_),
+            ..
+        }) = &command
+            && self.state.is_paused()
         {
-            match job_type {
-                CreateStreamingJobType::Normal | CreateStreamingJobType::SinkIntoTable(_) => {
-                    for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
-                        fill_snapshot_backfill_epoch(
-                            &mut fragment.nodes,
-                            None,
-                            cross_db_snapshot_backfill_info,
-                        )?;
-                    }
-                }
-                CreateStreamingJobType::SnapshotBackfill(snapshot_backfill_info) => {
-                    if self.state.is_paused() {
-                        warn!("cannot create streaming job with snapshot backfill when paused");
-                        for notifier in notifiers {
-                            notifier.notify_start_failed(
-                                anyhow!("cannot create streaming job with snapshot backfill when paused",)
-                                    .into(),
-                            );
-                        }
-                        return Ok(());
-                    }
-                    // set snapshot epoch of upstream table for snapshot backfill
-                    for snapshot_backfill_epoch in snapshot_backfill_info
-                        .upstream_mv_table_id_to_backfill_epoch
-                        .values_mut()
-                    {
-                        assert_eq!(
-                            snapshot_backfill_epoch.replace(barrier_info.prev_epoch()),
-                            None,
-                            "must not set previously"
-                        );
-                    }
-                    for fragment in info.stream_job_fragments.inner.fragments.values_mut() {
-                        if let Err(e) = fill_snapshot_backfill_epoch(
-                            &mut fragment.nodes,
-                            Some(snapshot_backfill_info),
-                            cross_db_snapshot_backfill_info,
-                        ) {
-                            warn!(e = %e.as_report(), "failed to fill snapshot backfill epoch");
-                            for notifier in notifiers {
-                                notifier.notify_start_failed(e.clone());
-                            }
-                            return Ok(());
-                        };
-                    }
-                    let job_id = info.stream_job_fragments.stream_job_id();
-                    let snapshot_backfill_upstream_tables = snapshot_backfill_info
-                        .upstream_mv_table_id_to_backfill_epoch
-                        .keys()
-                        .cloned()
-                        .collect();
-
-                    let job = CreatingStreamingJobControl::new(
-                        info,
-                        snapshot_backfill_upstream_tables,
-                        barrier_info.prev_epoch(),
-                        hummock_version_stats,
-                        control_stream_manager,
-                        edges.as_mut().expect("should exist"),
-                    )?;
-
-                    self.state
-                        .inflight_graph_info
-                        .shared_actor_infos
-                        .upsert(self.database_id, job.graph_info().fragment_infos.values());
-
-                    self.creating_streaming_job_controls.insert(job_id, job);
-                }
+            warn!("cannot create streaming job with snapshot backfill when paused");
+            for notifier in notifiers {
+                notifier.notify_start_failed(
+                    anyhow!("cannot create streaming job with snapshot backfill when paused",)
+                        .into(),
+                );
             }
+            return Ok(());
         }
 
-        // Collect the jobs to finish
-        if let (BarrierKind::Checkpoint(_), None) = (&barrier_info.kind, &command) {
-            if let Some(jobs_to_merge) = self.jobs_to_merge() {
-                command = Some(Command::MergeSnapshotBackfillStreamingJobs(jobs_to_merge));
-            } else {
-                let pending_backfill_nodes =
-                    self.create_mview_tracker.take_pending_backfill_nodes();
-                if !pending_backfill_nodes.is_empty() {
-                    command = Some(Command::StartFragmentBackfill {
-                        fragment_ids: pending_backfill_nodes,
-                    });
-                }
-            }
-        }
-
-        let command = command;
-
-        let (
-            pre_applied_graph_info,
-            pre_applied_subscription_info,
-            table_ids_to_commit,
-            jobs_to_wait,
-            prev_paused_reason,
-        ) = self.state.apply_command(command.as_ref());
-
+        let barrier_info = self.state.next_barrier_info(checkpoint, curr_epoch);
         // Tracing related stuff
         barrier_info.prev_epoch.span().in_scope(|| {
-            tracing::info!(target: "rw_tracing", epoch = barrier_info.curr_epoch.value().0, "new barrier enqueued");
+            tracing::info!(target: "rw_tracing", epoch = barrier_info.curr_epoch(), "new barrier enqueued");
         });
-        span.record("epoch", barrier_info.curr_epoch.value().0);
+        span.record("epoch", barrier_info.curr_epoch());
 
-        for creating_job in &mut self.creating_streaming_job_controls.values_mut() {
-            creating_job.on_new_command(control_stream_manager, command.as_ref(), &barrier_info)?;
-        }
-
-        let node_to_collect = match control_stream_manager.inject_command_ctx_barrier(
-            self.database_id,
-            command.as_ref(),
-            &barrier_info,
-            prev_paused_reason,
-            &pre_applied_graph_info,
-            &self.state.inflight_graph_info,
-            &mut edges,
+        let epoch = barrier_info.epoch();
+        let ApplyCommandInfo { jobs_to_wait } = match self.apply_command(
+            command,
+            &mut notifiers,
+            barrier_info,
+            partial_graph_manager,
+            hummock_version_stats,
+            worker_nodes,
         ) {
-            Ok(node_to_collect) => node_to_collect,
+            Ok(info) => {
+                assert!(notifiers.is_empty());
+                info
+            }
             Err(err) => {
                 for notifier in notifiers {
                     notifier.notify_start_failed(err.clone());
@@ -1145,20 +1379,51 @@ impl DatabaseCheckpointControl {
             }
         };
 
-        // Notify about the injection.
-        notifiers.iter_mut().for_each(|n| n.notify_started());
-
-        let command_ctx = CommandContext::new(
-            barrier_info,
-            pre_applied_subscription_info,
-            table_ids_to_commit.clone(),
-            command,
-            span,
-        );
-
         // Record the in-flight barrier.
-        self.enqueue_command(command_ctx, notifiers, node_to_collect, jobs_to_wait);
+        self.enqueue_command(epoch, jobs_to_wait);
 
         Ok(())
+    }
+
+    // ── Batch refresh trigger helpers ────────────────────────────────────────
+
+    /// Get the last committed epoch for a batch refresh job.
+    pub(crate) fn get_batch_refresh_trigger_info(&self, job_id: JobId) -> u64 {
+        let job = self
+            .independent_checkpoint_job_controls
+            .get(&job_id)
+            .expect("batch refresh job should exist");
+        match job {
+            IndependentCheckpointJobControl::BatchRefresh(br_job) => br_job
+                .last_committed_epoch()
+                .expect("idle job must have a last_committed_epoch"),
+            _ => panic!("job {} should be a batch refresh job", job_id),
+        }
+    }
+
+    /// Whether the batch refresh job already has its cached context populated.
+    /// Start a batch refresh logstore consumption run.
+    /// Returns true if a run was started, false if no log epochs to consume.
+    pub(crate) fn start_batch_refresh_run(
+        &mut self,
+        job_id: JobId,
+        context: &BatchRefreshJobTriggerContext,
+        worker_nodes: &HashMap<WorkerId, WorkerNode>,
+        actor_id_counter: &AtomicU32,
+        partial_graph_manager: &mut PartialGraphManager,
+    ) -> MetaResult<bool> {
+        let job = self
+            .independent_checkpoint_job_controls
+            .get_mut(&job_id)
+            .expect("batch refresh job should exist");
+        match job {
+            IndependentCheckpointJobControl::BatchRefresh(br_job) => br_job.start_refresh_run(
+                context,
+                worker_nodes,
+                actor_id_counter,
+                partial_graph_manager,
+            ),
+            _ => panic!("job {} should be a batch refresh job", job_id),
+        }
     }
 }

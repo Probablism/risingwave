@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ use std::future::Future;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 use std::sync::Arc;
+use std::time::Duration;
 
 use await_tree::{InstrumentAwait, SpanExt};
 use bytes::{Bytes, BytesMut};
@@ -30,18 +31,21 @@ use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::{ColumnDesc, ColumnId, Schema, TableId, TableOption};
 use risingwave_common::hash::{VirtualNode, VnodeBitmapExt};
 use risingwave_common::row::{self, OwnedRow, Row, RowExt};
-use risingwave_common::types::ToOwnedDatum;
+use risingwave_common::types::{DataType, ToOwnedDatum};
 use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::row_serde::*;
 use risingwave_common::util::sort_util::OrderType;
 use risingwave_common::util::value_encoding::column_aware_row_encoding::ColumnAwareSerde;
-use risingwave_common::util::value_encoding::{BasicSerde, EitherSerde};
+use risingwave_common::util::value_encoding::{BasicSerde, EitherSerde, deserialize_datum};
 use risingwave_hummock_sdk::HummockReadEpoch;
 use risingwave_hummock_sdk::key::{
     CopyFromSlice, TableKeyRange, end_bound_of_prefix, next_key, prefixed_range_with_vnode,
 };
+use risingwave_pb::batch_plan::{PbScanRange, scan_range};
 use risingwave_pb::plan_common::StorageTableDesc;
 use tracing::trace;
+mod vector_index_reader;
+pub use vector_index_reader::VectorIndexReader;
 
 use crate::StateStore;
 use crate::error::{StorageError, StorageResult};
@@ -49,12 +53,211 @@ use crate::hummock::CachePolicy;
 use crate::row_serde::row_serde_util::{serialize_pk, serialize_pk_with_vnode};
 use crate::row_serde::value_serde::{ValueRowSerde, ValueRowSerdeNew};
 use crate::row_serde::{ColumnMapping, find_columns_by_ids};
+use crate::store::timeout_auto_rebuild::iter_with_timeout_rebuild;
 use crate::store::{
     NewReadSnapshotOptions, NextEpochOptions, PrefetchOptions, ReadLogOptions, ReadOptions,
     StateStoreGet, StateStoreIter, StateStoreIterExt, StateStoreRead, TryWaitEpochOptions,
 };
 use crate::table::merge_sort::NodePeek;
-use crate::table::{ChangeLogRow, KeyedRow, TableDistribution, TableIter};
+use crate::table::{
+    ChangeLogRow, KeyedRow, TableDistribution, TableIter, should_calculate_prefix_hint,
+};
+
+pub type PkRangeBounds = (Bound<OwnedRow>, Bound<OwnedRow>);
+
+/// Primary-key scan range decoded from the batch plan scan-range protobuf.
+///
+/// This is shared by batch row scans and snapshot backfill so the protobuf decoding, full-scan
+/// default, and batch range-bound conversion stay in one place.
+#[derive(Clone, Debug)]
+pub struct PkScanRange {
+    /// Equality prefix of the primary key.
+    pub pk_prefix: OwnedRow,
+
+    /// Logical range bounds of the next primary-key column after `pk_prefix`.
+    pub range_bounds: PkRangeBounds,
+}
+
+impl PkScanRange {
+    fn pk_type_at(pk_types: &[DataType], index: usize) -> StorageResult<&DataType> {
+        pk_types.get(index).ok_or_else(|| {
+            StorageError::from(memcomparable::Error::Message(format!(
+                "invalid scan range: primary key index {} exceeds primary key length {}",
+                index,
+                pk_types.len()
+            )))
+        })
+    }
+
+    /// Decode a scan range from the protobuf representation and the primary-key column types.
+    pub fn new(scan_range: PbScanRange, pk_types: Vec<DataType>) -> StorageResult<Self> {
+        let mut index = 0;
+        let pk_prefix = OwnedRow::new(
+            scan_range
+                .eq_conds
+                .iter()
+                .map(|v| -> StorageResult<_> {
+                    let ty = Self::pk_type_at(&pk_types, index)?;
+                    index += 1;
+                    Ok(deserialize_datum(v.as_slice(), ty)?)
+                })
+                .try_collect()?,
+        );
+        if scan_range.lower_bound.is_none() && scan_range.upper_bound.is_none() {
+            return Ok(Self {
+                pk_prefix,
+                ..Self::full()
+            });
+        }
+
+        let build_bound =
+            |bound: &scan_range::Bound, mut index| -> StorageResult<Bound<OwnedRow>> {
+                let range_bound = OwnedRow::new(
+                    bound
+                        .value
+                        .iter()
+                        .map(|v| -> StorageResult<_> {
+                            let ty = Self::pk_type_at(&pk_types, index)?;
+                            index += 1;
+                            Ok(deserialize_datum(v.as_slice(), ty)?)
+                        })
+                        .try_collect()?,
+                );
+                if bound.inclusive {
+                    Ok(Bound::Included(range_bound))
+                } else {
+                    Ok(Bound::Excluded(range_bound))
+                }
+            };
+
+        let range_bounds = match (
+            scan_range.lower_bound.as_ref(),
+            scan_range.upper_bound.as_ref(),
+        ) {
+            (Some(lb), Some(ub)) => (build_bound(lb, index)?, build_bound(ub, index)?),
+            (None, Some(ub)) => (Bound::Unbounded, build_bound(ub, index)?),
+            (Some(lb), None) => (build_bound(lb, index)?, Bound::Unbounded),
+            (None, None) => unreachable!(),
+        };
+        Ok(Self {
+            pk_prefix,
+            range_bounds,
+        })
+    }
+
+    /// Create a scan range for full table scan.
+    pub fn full() -> Self {
+        Self {
+            pk_prefix: OwnedRow::default(),
+            range_bounds: (Bound::Unbounded, Bound::Unbounded),
+        }
+    }
+
+    pub fn build_from_protobuf(
+        scan_ranges: &[PbScanRange],
+        table_desc: &StorageTableDesc,
+    ) -> StorageResult<Vec<Self>> {
+        if scan_ranges.is_empty() {
+            Ok(vec![Self::full()])
+        } else {
+            scan_ranges
+                .iter()
+                .map(|scan_range| Self::from_protobuf(scan_range, table_desc))
+                .try_collect()
+        }
+    }
+
+    pub fn from_protobuf(
+        scan_range: &PbScanRange,
+        table_desc: &StorageTableDesc,
+    ) -> StorageResult<Self> {
+        let pk_types = table_desc
+            .pk
+            .iter()
+            .map(|order| {
+                DataType::from(
+                    table_desc.columns[order.column_index as usize]
+                        .column_type
+                        .as_ref()
+                        .unwrap(),
+                )
+            })
+            .collect_vec();
+        Self::new(scan_range.clone(), pk_types)
+    }
+
+    pub fn convert_to_range_bounds<S: StateStore, SD: ValueRowSerde>(
+        self,
+        table: &BatchTableInner<S, SD>,
+    ) -> PkRangeBounds {
+        let PkScanRange {
+            pk_prefix,
+            range_bounds,
+        } = self;
+
+        // The len of a valid pk_prefix should be less than or equal pk's num.
+        let Some(order_type) = table.pk_serializer().get_order_types().get(pk_prefix.len()) else {
+            return range_bounds;
+        };
+        let (start_bound, end_bound) = if order_type.is_ascending() {
+            (range_bounds.0, range_bounds.1)
+        } else {
+            (range_bounds.1, range_bounds.0)
+        };
+
+        let start_bound_is_bounded = !matches!(start_bound, Bound::Unbounded);
+        let end_bound_is_bounded = !matches!(end_bound, Bound::Unbounded);
+
+        let build_bound = |other_bound_is_bounded: bool, bound, order_type_nulls| match bound {
+            Bound::Unbounded => {
+                if other_bound_is_bounded && order_type_nulls {
+                    // `NULL`s are at the start bound side, we should exclude them to meet SQL
+                    // semantics.
+                    Bound::Excluded(OwnedRow::new(vec![None]))
+                } else {
+                    // Both start and end are unbounded, so we need to select all rows.
+                    Bound::Unbounded
+                }
+            }
+            Bound::Included(x) => Bound::Included(x),
+            Bound::Excluded(x) => Bound::Excluded(x),
+        };
+        let start_bound = build_bound(
+            end_bound_is_bounded,
+            start_bound,
+            order_type.nulls_are_first(),
+        );
+        let end_bound = build_bound(
+            start_bound_is_bounded,
+            end_bound,
+            order_type.nulls_are_last(),
+        );
+        (start_bound, end_bound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pk_scan_range_rejects_out_of_bounds_pk_index() {
+        let scan_range = PbScanRange {
+            eq_conds: vec![vec![]],
+            ..Default::default()
+        };
+        assert!(PkScanRange::new(scan_range, vec![]).is_err());
+
+        let scan_range = PbScanRange {
+            lower_bound: Some(scan_range::Bound {
+                value: vec![vec![]],
+                inclusive: false,
+            }),
+            ..Default::default()
+        };
+        assert!(PkScanRange::new(scan_range, vec![]).is_err());
+    }
+}
 
 /// [`BatchTableInner`] is the interface accessing relational data in KV(`StateStore`) with
 /// row-based encoding format, and is used in batch mode.
@@ -135,9 +338,7 @@ impl<S: StateStore> BatchTableInner<S, EitherSerde> {
         vnodes: Option<Arc<Bitmap>>,
         table_desc: &StorageTableDesc,
     ) -> Self {
-        let table_id = TableId {
-            table_id: table_desc.table_id,
-        };
+        let table_id = table_desc.table_id;
         let column_descs = table_desc
             .columns
             .iter()
@@ -385,16 +586,15 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         );
         assert!(pk.len() <= self.pk_indices.len());
 
-        let prefix_hint = if self.read_prefix_len_hint != 0 && self.read_prefix_len_hint == pk.len()
-        {
-            Some(serialized_pk.slice(VirtualNode::SIZE..))
-        } else {
-            None
-        };
+        let prefix_hint =
+            if should_calculate_prefix_hint(self.read_prefix_len_hint, pk.len(), false) {
+                Some(serialized_pk.slice(VirtualNode::SIZE..))
+            } else {
+                None
+            };
 
         let read_options = ReadOptions {
             prefix_hint,
-            retention_seconds: self.table_option.retention_seconds,
             cache_policy: CachePolicy::Fill(Hint::Normal),
             ..Default::default()
         };
@@ -404,14 +604,13 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                 wait_epoch,
                 NewReadSnapshotOptions {
                     table_id: self.table_id,
+                    table_option: self.table_option,
                 },
             )
             .await?;
-        // TODO: may avoid the clone here when making the `on_key_value_fn` non-static
-        let row_serde = self.row_serde.clone();
         match read_snapshot
             .on_key_value(serialized_pk, read_options, move |key, value| {
-                let row = row_serde.deserialize(value)?;
+                let row = self.row_serde.deserialize(value)?;
                 Ok((key.epoch_with_gap.pure_epoch(), row))
             })
             .await?
@@ -628,6 +827,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                 wait_epoch,
                 NewReadSnapshotOptions {
                     table_id: self.table_id,
+                    table_option: self.table_option,
                 },
             )
             .await?;
@@ -666,6 +866,20 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         prefetch_options: PrefetchOptions,
     ) -> StorageResult<impl Stream<Item = StorageResult<(K, OwnedRow)>> + Send + use<K, S, SD>>
     {
+        let (table_key_range, read_options, pk_serializer) =
+            self.vnode_read_context(prefix_hint, encoded_key_range, vnode, prefetch_options);
+
+        let iter = read_snapshot.iter(table_key_range, read_options).await?;
+        Ok(self.iter_stream_from_state_store_iter::<K, _>(iter, pk_serializer))
+    }
+
+    fn vnode_read_context(
+        &self,
+        prefix_hint: Option<Bytes>,
+        encoded_key_range: (Bound<&Bytes>, Bound<&Bytes>),
+        vnode: VirtualNode,
+        prefetch_options: PrefetchOptions,
+    ) -> (TableKeyRange, ReadOptions, Option<Arc<OrderedRowSerde>>) {
         let cache_policy = match &encoded_key_range {
             // To prevent unbounded range scan queries from polluting the block cache, use the
             // low priority fill policy.
@@ -674,13 +888,10 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         };
 
         let table_key_range = prefixed_range_with_vnode::<&Bytes>(encoded_key_range, vnode);
-
         {
-            let prefix_hint = prefix_hint.clone();
             {
                 let read_options = ReadOptions {
                     prefix_hint,
-                    retention_seconds: self.table_option.retention_seconds,
                     prefetch_options,
                     cache_policy,
                 };
@@ -688,24 +899,29 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
                     true => None,
                     false => Some(Arc::new(self.pk_serializer.clone())),
                 };
-                let iter = BatchTableInnerIterInner::new(
-                    read_snapshot,
-                    self.mapping.clone(),
-                    self.epoch_idx,
-                    pk_serializer,
-                    self.output_indices.clone(),
-                    self.key_output_indices.clone(),
-                    self.value_output_indices.clone(),
-                    self.output_row_in_key_indices.clone(),
-                    self.row_serde.clone(),
-                    table_key_range,
-                    read_options,
-                )
-                .await?
-                .into_stream::<K>();
-                Ok(iter)
+
+                (table_key_range, read_options, pk_serializer)
             }
         }
+    }
+
+    fn iter_stream_from_state_store_iter<K: CopyFromSlice, SI: StateStoreIter + Send>(
+        &self,
+        iter: SI,
+        pk_serializer: Option<Arc<OrderedRowSerde>>,
+    ) -> impl Stream<Item = StorageResult<(K, OwnedRow)>> + Send + use<K, SI, S, SD> {
+        BatchTableInnerIterInner {
+            iter,
+            mapping: self.mapping.clone(),
+            epoch_idx: self.epoch_idx,
+            row_deserializer: self.row_serde.clone(),
+            pk_serializer,
+            output_indices: self.output_indices.clone(),
+            key_output_indices: self.key_output_indices.clone(),
+            value_output_indices: self.value_output_indices.clone(),
+            output_row_in_key_indices: self.output_row_in_key_indices.clone(),
+        }
+        .into_stream::<K>()
     }
 
     // TODO: directly use `prefixed_range`.
@@ -774,9 +990,11 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             .map(|index| self.pk_indices[index])
             .collect_vec();
 
-        let prefix_hint = if self.read_prefix_len_hint != 0
-            && self.read_prefix_len_hint <= pk_prefix.len()
-        {
+        let prefix_hint = if should_calculate_prefix_hint(
+            self.read_prefix_len_hint,
+            pk_prefix.len(),
+            true,
+        ) {
             let encoded_prefix = if let Bound::Included(start_key) = start_key.as_ref() {
                 start_key
             } else {
@@ -904,41 +1122,111 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
             .await
     }
 
-    pub async fn batch_iter_vnode(
-        &self,
-        epoch: HummockReadEpoch,
-        start_pk: Option<&OwnedRow>,
-        vnode: VirtualNode,
-        prefetch_options: PrefetchOptions,
-    ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send + 'static + use<S, SD>>
-    {
-        let start_bound = if let Some(start_pk) = start_pk {
+    fn start_bound_from_pk(&self, start_pk: Option<&OwnedRow>) -> Bound<Bytes> {
+        if let Some(start_pk) = start_pk {
             let mut bytes = BytesMut::new();
             self.pk_serializer.serialize(start_pk, &mut bytes);
             let bytes = bytes.freeze();
             Included(bytes)
         } else {
             Unbounded
+        }
+    }
+
+    pub async fn batch_iter_vnode(
+        &self,
+        epoch: HummockReadEpoch,
+        start_pk: Option<&OwnedRow>,
+        vnode: VirtualNode,
+        prefetch_options: PrefetchOptions,
+        rebuild_interval: Duration,
+    ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send + 'static + use<S, SD>>
+    {
+        let full_pk_prefix = OwnedRow::default();
+        let full_range = (Bound::Unbounded, Bound::Unbounded);
+        self.batch_iter_vnode_with_pk_range(
+            epoch,
+            start_pk,
+            &full_pk_prefix,
+            &full_range,
+            vnode,
+            prefetch_options,
+            rebuild_interval,
+        )
+        .await
+    }
+
+    /// Iterates data from the given vnode, optionally restricted by a primary-key
+    /// equality prefix and range bounds on the next primary-key column.
+    pub async fn batch_iter_vnode_with_pk_range(
+        &self,
+        epoch: HummockReadEpoch,
+        start_pk: Option<&OwnedRow>,
+        pk_prefix: &OwnedRow,
+        range_bounds: &(Bound<OwnedRow>, Bound<OwnedRow>),
+        vnode: VirtualNode,
+        prefetch_options: PrefetchOptions,
+        rebuild_interval: Duration,
+    ) -> StorageResult<impl Stream<Item = StorageResult<OwnedRow>> + Send + 'static + use<S, SD>>
+    {
+        assert!(
+            !rebuild_interval.is_zero(),
+            "rebuild_interval should be positive"
+        );
+
+        let normalized_range_bounds = PkScanRange {
+            pk_prefix: pk_prefix.clone(),
+            range_bounds: range_bounds.clone(),
+        }
+        .convert_to_range_bounds(self);
+
+        let start_key = if let Some(start_pk) = start_pk {
+            self.start_bound_from_pk(Some(start_pk))
+        } else {
+            self.serialize_pk_bound(pk_prefix, normalized_range_bounds.start_bound(), true)
         };
-        let read_snapshot = self
-            .store
-            .new_read_snapshot(
-                epoch,
-                NewReadSnapshotOptions {
-                    table_id: self.table_id,
-                },
-            )
-            .await?;
-        Ok(self
-            .iter_vnode_with_encoded_key_range::<()>(
-                &read_snapshot,
-                None,
-                (start_bound.as_ref(), Unbounded),
-                vnode,
-                prefetch_options,
-            )
-            .await?
-            .map_ok(|(_, row)| row))
+        let end_key =
+            self.serialize_pk_bound(pk_prefix, normalized_range_bounds.end_bound(), false);
+
+        let prefix_hint =
+            if self.read_prefix_len_hint != 0 && self.read_prefix_len_hint <= pk_prefix.len() {
+                let pk_prefix_serializer = self.pk_serializer.prefix(pk_prefix.len());
+                let serialized_pk_prefix = serialize_pk(pk_prefix, &pk_prefix_serializer);
+                let prefix_len = self
+                    .pk_serializer
+                    .deserialize_prefix_len(&serialized_pk_prefix, self.read_prefix_len_hint)?;
+                Some(Bytes::from(serialized_pk_prefix[..prefix_len].to_vec()))
+            } else {
+                None
+            };
+
+        let snapshot = Arc::new(
+            self.store
+                .new_read_snapshot(
+                    epoch,
+                    NewReadSnapshotOptions {
+                        table_id: self.table_id,
+                        table_option: self.table_option,
+                    },
+                )
+                .await?,
+        );
+        let (table_key_range, read_options, pk_serializer) = self.vnode_read_context(
+            prefix_hint,
+            (start_key.as_ref(), end_key.as_ref()),
+            vnode,
+            prefetch_options,
+        );
+        let iter = iter_with_timeout_rebuild(
+            snapshot,
+            table_key_range,
+            self.table_id,
+            read_options,
+            rebuild_interval,
+        )
+        .await?;
+        let iter = self.iter_stream_from_state_store_iter::<(), _>(iter, pk_serializer);
+        Ok(iter.map_ok(|(_, row)| row))
     }
 
     pub async fn next_epoch(&self, epoch: u64) -> StorageResult<u64> {
@@ -960,14 +1248,7 @@ impl<S: StateStore, SD: ValueRowSerde> BatchTableInner<S, SD> {
         vnode: VirtualNode,
     ) -> StorageResult<impl Stream<Item = StorageResult<ChangeLogRow>> + Send + 'static + use<S, SD>>
     {
-        let start_bound = if let Some(start_pk) = start_pk {
-            let mut bytes = BytesMut::new();
-            self.pk_serializer.serialize(start_pk, &mut bytes);
-            let bytes = bytes.freeze();
-            Included(bytes)
-        } else {
-            Unbounded
-        };
+        let start_bound = self.start_bound_from_pk(start_pk);
         let stream = self
             .batch_iter_log_inner::<()>(
                 start_epoch,
@@ -1097,39 +1378,6 @@ struct BatchTableInnerIterInner<SI: StateStoreIter, SD: ValueRowSerde> {
 }
 
 impl<SI: StateStoreIter, SD: ValueRowSerde> BatchTableInnerIterInner<SI, SD> {
-    /// If `wait_epoch` is true, it will wait for the given epoch to be committed before iteration.
-    #[allow(clippy::too_many_arguments)]
-    async fn new<S>(
-        store: &S,
-        mapping: Arc<ColumnMapping>,
-        epoch_idx: Option<usize>,
-        pk_serializer: Option<Arc<OrderedRowSerde>>,
-        output_indices: Vec<usize>,
-        key_output_indices: Option<Vec<usize>>,
-        value_output_indices: Vec<usize>,
-        output_row_in_key_indices: Vec<usize>,
-        row_deserializer: Arc<SD>,
-        table_key_range: TableKeyRange,
-        read_options: ReadOptions,
-    ) -> StorageResult<Self>
-    where
-        S: StateStoreRead<Iter = SI>,
-    {
-        let iter = store.iter(table_key_range, read_options).await?;
-        let iter = Self {
-            iter,
-            mapping,
-            epoch_idx,
-            row_deserializer,
-            pk_serializer,
-            output_indices,
-            key_output_indices,
-            value_output_indices,
-            output_row_in_key_indices,
-        };
-        Ok(iter)
-    }
-
     /// Yield a row with its primary key.
     #[try_stream(ok = (K, OwnedRow), error = StorageError)]
     async fn into_stream<K: CopyFromSlice>(mut self) {

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,23 +13,26 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::iter::repeat_with;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use anyhow::anyhow;
-use futures::{FutureExt, TryStreamExt};
+use futures::FutureExt;
 use itertools::Itertools;
 use risingwave_common::array::Op;
 use risingwave_common::bitmap::BitmapBuilder;
+use risingwave_common::config::StreamingConfig;
 use risingwave_common::hash::{ActorMapping, ExpandedActorMapping, VirtualNode};
 use risingwave_common::metrics::LabelGuardedIntCounter;
+use risingwave_common::row::RowExt;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::stream_plan::update_mutation::PbDispatcherUpdate;
 use risingwave_pb::stream_plan::{self, PbDispatcher};
 use smallvec::{SmallVec, smallvec};
+use thiserror_ext::AsReport;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::consume_budget;
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_stream::adapters::Peekable;
@@ -40,12 +43,18 @@ use super::{
     AddMutation, DispatcherBarriers, DispatcherMessageBatch, MessageBatch, TroublemakerExecutor,
     UpdateMutation,
 };
-use crate::executor::StreamConsumer;
 use crate::executor::prelude::*;
-use crate::task::{DispatcherId, LocalBarrierManager, NewOutputRequest};
+use crate::executor::{StopMutation, StreamConsumer};
+use crate::task::{DispatcherId, NewOutputRequest};
 
+mod dispatch_sync_log_store;
 mod output_mapping;
+
+pub use dispatch_sync_log_store::SyncLogStoreDispatchExecutor;
 pub use output_mapping::DispatchOutputMapping;
+use risingwave_common::id::FragmentId;
+
+use crate::error::StreamError;
 
 /// [`DispatchExecutor`] consumes messages and send them into downstream actors. Usually,
 /// data chunks will be dispatched with some specified policy, while control message
@@ -57,14 +66,7 @@ pub struct DispatchExecutor {
 
 struct DispatcherWithMetrics {
     dispatcher: DispatcherImpl,
-    actor_output_buffer_blocking_duration_ns: LabelGuardedIntCounter,
-}
-
-impl DispatcherWithMetrics {
-    pub fn record_output_buffer_blocking_duration(&self, duration: Duration) {
-        let ns = duration.as_nanos() as u64;
-        self.actor_output_buffer_blocking_duration_ns.inc_by(ns);
-    }
+    pub actor_output_buffer_blocking_duration_ns: LabelGuardedIntCounter,
 }
 
 impl Debug for DispatcherWithMetrics {
@@ -103,17 +105,17 @@ impl DispatchExecutorMetrics {
                 .with_guarded_label_values(&[
                     self.actor_id_str.as_str(),
                     self.fragment_id_str.as_str(),
-                    dispatcher.dispatcher_id_str(),
+                    dispatcher.dispatcher_id().to_string().as_str(),
                 ]),
             dispatcher,
         }
     }
 }
 
-struct DispatchExecutorInner {
+pub struct DispatchExecutorInner {
     dispatchers: Vec<DispatcherWithMetrics>,
-    actor_id: u32,
-    local_barrier_manager: LocalBarrierManager,
+    actor_id: ActorId,
+    actor_config: Arc<StreamingConfig>,
     metrics: DispatchExecutorMetrics,
     new_output_request_rx: UnboundedReceiver<(ActorId, NewOutputRequest)>,
     pending_new_output_requests: HashMap<ActorId, NewOutputRequest>,
@@ -131,10 +133,10 @@ impl DispatchExecutorInner {
             Output::new(downstream_actor, tx)
         }
         let mut outputs = Vec::with_capacity(downstream_actors.len());
-        for downstream_actor in downstream_actors {
+        for &downstream_actor in downstream_actors {
             let output =
-                if let Some(request) = self.pending_new_output_requests.remove(downstream_actor) {
-                    resolve_output(*downstream_actor, request)
+                if let Some(request) = self.pending_new_output_requests.remove(&downstream_actor) {
+                    resolve_output(downstream_actor, request)
                 } else {
                     loop {
                         let (requested_actor, request) = self
@@ -142,7 +144,7 @@ impl DispatchExecutorInner {
                             .recv()
                             .await
                             .ok_or_else(|| anyhow!("end of new output request"))?;
-                        if requested_actor == *downstream_actor {
+                        if requested_actor == downstream_actor {
                             break resolve_output(requested_actor, request);
                         } else {
                             assert!(
@@ -161,12 +163,43 @@ impl DispatchExecutorInner {
     }
 
     async fn dispatch(&mut self, msg: MessageBatch) -> StreamResult<()> {
-        let limit = self
-            .local_barrier_manager
-            .env
-            .config()
-            .developer
-            .exchange_concurrent_dispatchers;
+        if self.dispatchers.is_empty() {
+            // Our dispatcher internal implementation calls tokio method, which already involves cooperative scheduling
+            // with tokio runtime.
+            //
+            // When there is no dispatcher, we should do the cooperative scheduling together.
+            consume_budget().await;
+        }
+        async fn await_with_metrics(
+            future: impl Future<Output = ()>,
+            metrics: &LabelGuardedIntCounter,
+        ) {
+            let mut start_time = Instant::now();
+            let interval_duration = Duration::from_secs(15);
+            let mut interval =
+                tokio::time::interval_at(start_time + interval_duration, interval_duration);
+
+            let mut fut = pin!(future);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _res = &mut fut => {
+                        let ns = start_time.elapsed().as_nanos() as u64;
+                        metrics.inc_by(ns);
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        start_time = Instant::now();
+                        metrics.inc_by(interval_duration.as_nanos() as u64);
+                    }
+                };
+            }
+        }
+
+        use futures::StreamExt;
+
+        let limit = self.actor_config.developer.exchange_concurrent_dispatchers;
         // Only barrier can be batched for now.
         match msg {
             MessageBatch::BarrierBatch(barrier_batch) => {
@@ -177,51 +210,53 @@ impl DispatchExecutorInner {
                 let mutation = barrier_batch[0].mutation.clone();
                 self.pre_mutate_dispatchers(&mutation).await?;
                 futures::stream::iter(self.dispatchers.iter_mut())
-                    .map(Ok)
-                    .try_for_each_concurrent(limit, |dispatcher| async {
-                        let start_time = Instant::now();
-                        dispatcher
-                            .dispatch_barriers(
-                                barrier_batch
-                                    .iter()
-                                    .cloned()
-                                    .map(|b| b.into_dispatcher())
-                                    .collect(),
-                            )
-                            .await?;
-                        dispatcher.record_output_buffer_blocking_duration(start_time.elapsed());
-                        StreamResult::Ok(())
+                    .for_each_concurrent(limit, |dispatcher| async {
+                        let metrics = &dispatcher.actor_output_buffer_blocking_duration_ns;
+                        let dispatcher_output = &mut dispatcher.dispatcher;
+                        let fut = dispatcher_output.dispatch_barriers(
+                            barrier_batch
+                                .iter()
+                                .cloned()
+                                .map(|b| b.into_dispatcher())
+                                .collect(),
+                        );
+                        await_with_metrics(fut, metrics).await;
                     })
-                    .await?;
+                    .await;
                 self.post_mutate_dispatchers(&mutation)?;
             }
             MessageBatch::Watermark(watermark) => {
                 futures::stream::iter(self.dispatchers.iter_mut())
-                    .map(Ok)
-                    .try_for_each_concurrent(limit, |dispatcher| async {
-                        let start_time = Instant::now();
-                        dispatcher.dispatch_watermark(watermark.clone()).await?;
-                        dispatcher.record_output_buffer_blocking_duration(start_time.elapsed());
-                        StreamResult::Ok(())
+                    .for_each_concurrent(limit, |dispatcher| async {
+                        let metrics = &dispatcher.actor_output_buffer_blocking_duration_ns;
+                        let dispatcher_output = &mut dispatcher.dispatcher;
+                        let fut = dispatcher_output.dispatch_watermark(watermark.clone());
+                        await_with_metrics(fut, metrics).await;
                     })
-                    .await?;
+                    .await;
             }
             MessageBatch::Chunk(chunk) => {
                 futures::stream::iter(self.dispatchers.iter_mut())
-                    .map(Ok)
-                    .try_for_each_concurrent(limit, |dispatcher| async {
-                        let start_time = Instant::now();
-                        dispatcher.dispatch_data(chunk.clone()).await?;
-                        dispatcher.record_output_buffer_blocking_duration(start_time.elapsed());
-                        StreamResult::Ok(())
+                    .for_each_concurrent(limit, |dispatcher| async {
+                        let metrics = &dispatcher.actor_output_buffer_blocking_duration_ns;
+                        let dispatcher_output = &mut dispatcher.dispatcher;
+                        let fut = dispatcher_output.dispatch_data(chunk.clone());
+                        await_with_metrics(fut, metrics).await;
                     })
-                    .await?;
+                    .await;
 
                 self.metrics
                     .actor_out_record_cnt
                     .inc_by(chunk.cardinality() as _);
             }
         }
+        self.dispatchers.retain(|dispatcher| match &**dispatcher {
+            DispatcherImpl::Failed(dispatcher_id, e) => {
+                warn!(%dispatcher_id, err = %e.as_report(), actor_id = %self.actor_id, "dispatch fail");
+                false
+            }
+            _ => true,
+        });
         Ok(())
     }
 
@@ -251,11 +286,11 @@ impl DispatchExecutorInner {
         Ok(())
     }
 
-    fn find_dispatcher(&mut self, dispatcher_id: DispatcherId) -> &mut DispatcherImpl {
+    fn find_dispatcher(&mut self, dispatcher_id: DispatcherId) -> Option<&mut DispatcherImpl> {
         self.dispatchers
             .iter_mut()
             .find(|d| d.dispatcher_id() == dispatcher_id)
-            .unwrap_or_else(|| panic!("dispatcher {}:{} not found", self.actor_id, dispatcher_id))
+            .map(DerefMut::deref_mut)
     }
 
     /// Update the dispatcher BEFORE we actually dispatch this barrier. We'll only add the new
@@ -265,7 +300,10 @@ impl DispatchExecutorInner {
             .collect_outputs(&update.added_downstream_actor_id)
             .await?;
 
-        let dispatcher = self.find_dispatcher(update.dispatcher_id);
+        let Some(dispatcher) = self.find_dispatcher(update.dispatcher_id) else {
+            warn!(dispatcher_id = %update.dispatcher_id, added = ?update.added_downstream_actor_id, removed = ?update.removed_downstream_actor_id, actor_id = %self.actor_id, "ignore dispatcher update");
+            return Ok(());
+        };
         dispatcher.add_outputs(outputs);
 
         Ok(())
@@ -276,7 +314,10 @@ impl DispatchExecutorInner {
     fn post_update_dispatcher(&mut self, update: &PbDispatcherUpdate) -> StreamResult<()> {
         let ids = update.removed_downstream_actor_id.iter().copied().collect();
 
-        let dispatcher = self.find_dispatcher(update.dispatcher_id);
+        let Some(dispatcher) = self.find_dispatcher(update.dispatcher_id) else {
+            warn!(dispatcher_id = %update.dispatcher_id, added = ?update.added_downstream_actor_id, removed = ?update.removed_downstream_actor_id, actor_id = %self.actor_id, "ignore dispatcher update");
+            return Ok(());
+        };
         dispatcher.remove_outputs(&ids);
 
         // The hash mapping is only used by the hash dispatcher.
@@ -323,28 +364,6 @@ impl DispatchExecutorInner {
                     }
                 }
             }
-            Mutation::AddAndUpdate(
-                AddMutation { adds, .. },
-                UpdateMutation {
-                    dispatchers,
-                    actor_new_dispatchers: actor_dispatchers,
-                    ..
-                },
-            ) => {
-                if let Some(new_dispatchers) = adds.get(&self.actor_id) {
-                    self.add_dispatchers(new_dispatchers).await?;
-                }
-
-                if let Some(new_dispatchers) = actor_dispatchers.get(&self.actor_id) {
-                    self.add_dispatchers(new_dispatchers).await?;
-                }
-
-                if let Some(updates) = dispatchers.get(&self.actor_id) {
-                    for update in updates {
-                        self.pre_update_dispatcher(update).await?;
-                    }
-                }
-            }
             _ => {}
         }
 
@@ -358,11 +377,11 @@ impl DispatchExecutorInner {
         };
 
         match mutation {
-            Mutation::Stop(stops) => {
+            Mutation::Stop(StopMutation { dropped_actors, .. }) => {
                 // Remove outputs only if this actor itself is not to be stopped.
-                if !stops.contains(&self.actor_id) {
+                if !dropped_actors.contains(&self.actor_id) {
                     for dispatcher in &mut self.dispatchers {
-                        dispatcher.remove_outputs(stops);
+                        dispatcher.remove_outputs(dropped_actors);
                     }
                 }
             }
@@ -370,15 +389,7 @@ impl DispatchExecutorInner {
                 dispatchers,
                 dropped_actors,
                 ..
-            })
-            | Mutation::AddAndUpdate(
-                _,
-                UpdateMutation {
-                    dispatchers,
-                    dropped_actors,
-                    ..
-                },
-            ) => {
+            }) => {
                 if let Some(updates) = dispatchers.get(&self.actor_id) {
                     for update in updates {
                         self.post_update_dispatcher(update)?;
@@ -407,19 +418,16 @@ impl DispatchExecutor {
         input: Executor,
         new_output_request_rx: UnboundedReceiver<(ActorId, NewOutputRequest)>,
         dispatchers: Vec<stream_plan::Dispatcher>,
-        actor_id: u32,
-        fragment_id: u32,
-        local_barrier_manager: LocalBarrierManager,
-        metrics: Arc<StreamingMetrics>,
+        actor_context: &ActorContextRef,
     ) -> StreamResult<Self> {
         let mut executor = Self::new_inner(
             input,
             new_output_request_rx,
             vec![],
-            actor_id,
-            fragment_id,
-            local_barrier_manager,
-            metrics,
+            actor_context.id,
+            actor_context.fragment_id,
+            actor_context.config.clone(),
+            actor_context.streaming_metrics.clone(),
         );
         let inner = &mut executor.inner;
         for dispatcher in dispatchers {
@@ -437,9 +445,9 @@ impl DispatchExecutor {
     pub(crate) fn for_test(
         input: Executor,
         dispatchers: Vec<DispatcherImpl>,
-        actor_id: u32,
-        fragment_id: u32,
-        local_barrier_manager: LocalBarrierManager,
+        actor_id: ActorId,
+        fragment_id: FragmentId,
+        actor_config: Arc<StreamingConfig>,
         metrics: Arc<StreamingMetrics>,
     ) -> (
         Self,
@@ -454,7 +462,7 @@ impl DispatchExecutor {
                 dispatchers,
                 actor_id,
                 fragment_id,
-                local_barrier_manager,
+                actor_config,
                 metrics,
             ),
             tx,
@@ -465,17 +473,16 @@ impl DispatchExecutor {
         mut input: Executor,
         new_output_request_rx: UnboundedReceiver<(ActorId, NewOutputRequest)>,
         dispatchers: Vec<DispatcherImpl>,
-        actor_id: u32,
-        fragment_id: u32,
-        local_barrier_manager: LocalBarrierManager,
+        actor_id: ActorId,
+        fragment_id: FragmentId,
+        actor_config: Arc<StreamingConfig>,
         metrics: Arc<StreamingMetrics>,
     ) -> Self {
-        let chunk_size = local_barrier_manager.env.config().developer.chunk_size;
         if crate::consistency::insane() {
             // make some trouble before dispatching to avoid generating invalid dist key.
             let mut info = input.info().clone();
             info.identity = format!("{} (embedded trouble)", info.identity);
-            let troublemaker = TroublemakerExecutor::new(input, chunk_size);
+            let troublemaker = TroublemakerExecutor::new(input, actor_config.developer.chunk_size);
             input = (info, troublemaker).into();
         }
 
@@ -494,12 +501,13 @@ impl DispatchExecutor {
             .into_iter()
             .map(|dispatcher| metrics.monitor_dispatcher(dispatcher))
             .collect();
+
         Self {
             input,
             inner: DispatchExecutorInner {
                 dispatchers,
                 actor_id,
-                local_barrier_manager,
+                actor_config,
                 metrics,
                 new_output_request_rx,
                 pending_new_output_requests: Default::default(),
@@ -508,17 +516,52 @@ impl DispatchExecutor {
     }
 }
 
+/// Dispatches a message batch downstream and returns the barriers that should be yielded by the
+/// barrier stream.
+async fn dispatch_message_batch(
+    inner: &mut DispatchExecutorInner,
+    batch: MessageBatch,
+) -> StreamResult<Option<Vec<Barrier>>> {
+    match batch {
+        MessageBatch::Chunk(chunk) => {
+            inner
+                .dispatch(MessageBatch::Chunk(chunk))
+                .instrument(tracing::info_span!("dispatch_chunk"))
+                .instrument_await("dispatch_chunk")
+                .await?;
+            Ok(None)
+        }
+        MessageBatch::BarrierBatch(barrier_batch) => {
+            assert!(!barrier_batch.is_empty());
+            let yielded_barriers = barrier_batch.clone();
+            inner
+                .dispatch(MessageBatch::BarrierBatch(barrier_batch))
+                .instrument(tracing::info_span!("dispatch_barrier_batch"))
+                .instrument_await("dispatch_barrier_batch")
+                .await?;
+            inner
+                .metrics
+                .metrics
+                .barrier_batch_size
+                .observe(yielded_barriers.len() as f64);
+            Ok(Some(yielded_barriers))
+        }
+        MessageBatch::Watermark(watermark) => {
+            inner
+                .dispatch(MessageBatch::Watermark(watermark))
+                .instrument(tracing::info_span!("dispatch_watermark"))
+                .instrument_await("dispatch_watermark")
+                .await?;
+            Ok(None)
+        }
+    }
+}
+
 impl StreamConsumer for DispatchExecutor {
     type BarrierStream = impl Stream<Item = StreamResult<Barrier>> + Send;
 
     fn execute(mut self: Box<Self>) -> Self::BarrierStream {
-        let max_barrier_count_per_batch = self
-            .inner
-            .local_barrier_manager
-            .env
-            .config()
-            .developer
-            .max_barrier_batch_size;
+        let max_barrier_count_per_batch = self.inner.actor_config.developer.max_barrier_batch_size;
         #[try_stream]
         async move {
             let mut input = self.input.execute().peekable();
@@ -529,36 +572,11 @@ impl StreamConsumer for DispatchExecutor {
                     // end_of_stream
                     break;
                 };
-                match message {
-                    chunk @ MessageBatch::Chunk(_) => {
-                        self.inner
-                            .dispatch(chunk)
-                            .instrument(tracing::info_span!("dispatch_chunk"))
-                            .instrument_await("dispatch_chunk")
-                            .await?;
-                    }
-                    MessageBatch::BarrierBatch(barrier_batch) => {
-                        assert!(!barrier_batch.is_empty());
-                        self.inner
-                            .dispatch(MessageBatch::BarrierBatch(barrier_batch.clone()))
-                            .instrument(tracing::info_span!("dispatch_barrier_batch"))
-                            .instrument_await("dispatch_barrier_batch")
-                            .await?;
-                        self.inner
-                            .metrics
-                            .metrics
-                            .barrier_batch_size
-                            .observe(barrier_batch.len() as f64);
-                        for barrier in barrier_batch {
-                            yield barrier;
-                        }
-                    }
-                    watermark @ MessageBatch::Watermark(_) => {
-                        self.inner
-                            .dispatch(watermark)
-                            .instrument(tracing::info_span!("dispatch_watermark"))
-                            .instrument_await("dispatch_watermark")
-                            .await?;
+                if let Some(barrier_batch) =
+                    dispatch_message_batch(&mut self.inner, message).await?
+                {
+                    for barrier in barrier_batch {
+                        yield barrier;
                     }
                 }
             }
@@ -624,11 +642,15 @@ async fn try_batch_barriers(
 }
 
 #[derive(Debug)]
-pub enum DispatcherImpl {
+pub(crate) enum DispatcherImpl {
     Hash(HashDataDispatcher),
     Broadcast(BroadcastDispatcher),
     Simple(SimpleDispatcher),
+    #[cfg_attr(not(test), expect(dead_code))]
     RoundRobin(RoundRobinDataDispatcher),
+    /// The dispatcher has failed to dispatch to downstream and gets pending
+    /// Should be clean up later.
+    Failed(DispatcherId, StreamError),
 }
 
 impl DispatcherImpl {
@@ -680,51 +702,58 @@ impl DispatcherImpl {
 macro_rules! impl_dispatcher {
     ($( { $variant_name:ident } ),*) => {
         impl DispatcherImpl {
-            pub async fn dispatch_data(&mut self, chunk: StreamChunk) -> StreamResult<()> {
-                match self {
+            pub async fn dispatch_data(&mut self, chunk: StreamChunk) {
+                if let Err(e) = match self {
                     $( Self::$variant_name(inner) => inner.dispatch_data(chunk).await, )*
+                    Self::Failed(..) => unreachable!(),
+                } {
+                    *self = Self::Failed(self.dispatcher_id(), e);
                 }
             }
 
-            pub async fn dispatch_barriers(&mut self, barriers: DispatcherBarriers) -> StreamResult<()> {
-                match self {
+            pub async fn dispatch_barriers(&mut self, barriers: DispatcherBarriers) {
+                if let Err(e) = match self {
                     $( Self::$variant_name(inner) => inner.dispatch_barriers(barriers).await, )*
+                    Self::Failed(..) => unreachable!(),
+                } {
+                    *self = Self::Failed(self.dispatcher_id(), e);
                 }
             }
 
-            pub async fn dispatch_watermark(&mut self, watermark: Watermark) -> StreamResult<()> {
-                match self {
+            pub async fn dispatch_watermark(&mut self, watermark: Watermark) {
+                if let Err(e) = match self {
                     $( Self::$variant_name(inner) => inner.dispatch_watermark(watermark).await, )*
+                    Self::Failed(..) => unreachable!(),
+                } {
+                    *self = Self::Failed(self.dispatcher_id(), e);
                 }
             }
 
             pub fn add_outputs(&mut self, outputs: impl IntoIterator<Item = Output>) {
                 match self {
                     $(Self::$variant_name(inner) => inner.add_outputs(outputs), )*
+                    Self::Failed(..) => {},
                 }
             }
 
             pub fn remove_outputs(&mut self, actor_ids: &HashSet<ActorId>) {
                 match self {
                     $(Self::$variant_name(inner) => inner.remove_outputs(actor_ids), )*
+                    Self::Failed(..) => {},
                 }
             }
 
             pub fn dispatcher_id(&self) -> DispatcherId {
                 match self {
                     $(Self::$variant_name(inner) => inner.dispatcher_id(), )*
-                }
-            }
-
-            pub fn dispatcher_id_str(&self) -> &str {
-                match self {
-                    $(Self::$variant_name(inner) => inner.dispatcher_id_str(), )*
+                    Self::Failed(dispatcher_id, ..) => *dispatcher_id,
                 }
             }
 
             pub fn is_empty(&self) -> bool {
                 match self {
                     $(Self::$variant_name(inner) => inner.is_empty(), )*
+                    Self::Failed(..) => true,
                 }
             }
         }
@@ -746,7 +775,7 @@ for_all_dispatcher_variants! { impl_dispatcher }
 
 pub trait DispatchFuture<'a> = Future<Output = StreamResult<()>> + Send;
 
-pub trait Dispatcher: Debug + 'static {
+trait Dispatcher: Debug + 'static {
     /// Dispatch a data chunk to downstream actors.
     fn dispatch_data(&mut self, chunk: StreamChunk) -> impl DispatchFuture<'_>;
     /// Dispatch barriers to downstream actors, generally by broadcasting it.
@@ -765,9 +794,6 @@ pub trait Dispatcher: Debug + 'static {
     /// Note that the dispatcher id is always equal to the downstream fragment id.
     /// See also `proto/stream_plan.proto`.
     fn dispatcher_id(&self) -> DispatcherId;
-
-    /// Dispatcher id in string. See [`Dispatcher::dispatcher_id`].
-    fn dispatcher_id_str(&self) -> &str;
 
     /// Whether the dispatcher has no outputs. If so, it'll be cleaned up from the
     /// [`DispatchExecutor`].
@@ -797,10 +823,10 @@ pub struct RoundRobinDataDispatcher {
     output_mapping: DispatchOutputMapping,
     cur: usize,
     dispatcher_id: DispatcherId,
-    dispatcher_id_str: String,
 }
 
 impl RoundRobinDataDispatcher {
+    #[cfg_attr(not(test), expect(dead_code))]
     pub fn new(
         outputs: Vec<Output>,
         output_mapping: DispatchOutputMapping,
@@ -811,7 +837,6 @@ impl RoundRobinDataDispatcher {
             output_mapping,
             cur: 0,
             dispatcher_id,
-            dispatcher_id_str: dispatcher_id.to_string(),
         }
     }
 }
@@ -864,10 +889,6 @@ impl Dispatcher for RoundRobinDataDispatcher {
         self.dispatcher_id
     }
 
-    fn dispatcher_id_str(&self) -> &str {
-        &self.dispatcher_id_str
-    }
-
     fn is_empty(&self) -> bool {
         self.outputs.is_empty()
     }
@@ -881,7 +902,6 @@ pub struct HashDataDispatcher {
     /// different downstream actors.
     hash_mapping: ExpandedActorMapping,
     dispatcher_id: DispatcherId,
-    dispatcher_id_str: String,
 }
 
 impl Debug for HashDataDispatcher {
@@ -908,7 +928,6 @@ impl HashDataDispatcher {
             output_mapping,
             hash_mapping,
             dispatcher_id,
-            dispatcher_id_str: dispatcher_id.to_string(),
         }
     }
 }
@@ -954,17 +973,15 @@ impl Dispatcher for HashDataDispatcher {
         let mut vis_maps = repeat_with(|| BitmapBuilder::with_capacity(chunk.capacity()))
             .take(num_outputs)
             .collect_vec();
-        let mut last_vnode_when_update_delete = None;
+        let mut last_update_delete_row_idx = None;
         let mut new_ops: Vec<Op> = Vec::with_capacity(chunk.capacity());
 
-        // Apply output indices after calculating the vnode.
-        let chunk = self.output_mapping.apply(chunk);
-
-        for ((vnode, &op), visible) in vnodes
+        for (row_idx, ((vnode, &op), visible)) in vnodes
             .iter()
             .copied()
             .zip_eq_fast(chunk.ops())
             .zip_eq_fast(chunk.visibility().iter())
+            .enumerate()
         {
             // Build visibility map for every output chunk.
             for (output, vis_map) in self.outputs.iter().zip_eq_fast(vis_maps.iter_mut()) {
@@ -972,25 +989,27 @@ impl Dispatcher for HashDataDispatcher {
             }
 
             if !visible {
-                assert!(
-                    last_vnode_when_update_delete.is_none(),
-                    "invisible row between U- and U+, op = {op:?}",
-                );
                 new_ops.push(op);
                 continue;
             }
 
-            // The 'update' message, noted by an `UpdateDelete` and a successive `UpdateInsert`,
-            // need to be rewritten to common `Delete` and `Insert` if they were dispatched to
-            // different actors.
+            // The `Update` message, noted by an `UpdateDelete` and a successive `UpdateInsert`,
+            // need to be rewritten to common `Delete` and `Insert` if the distribution key
+            // columns are changed, since the distribution key will eventually be part of the
+            // stream key of the downstream executor, and there's an invariant that stream key
+            // must be the same for rows within an `Update` pair.
             if op == Op::UpdateDelete {
-                last_vnode_when_update_delete = Some(vnode);
+                last_update_delete_row_idx = Some(row_idx);
             } else if op == Op::UpdateInsert {
-                if vnode
-                    != last_vnode_when_update_delete
-                        .take()
-                        .expect("missing U- before U+")
-                {
+                let delete_row_idx = last_update_delete_row_idx
+                    .take()
+                    .expect("missing U- before U+");
+
+                // Check if any distribution key column value changed
+                let dist_key_changed = chunk.row_at(delete_row_idx).1.project(&self.keys)
+                    != chunk.row_at(row_idx).1.project(&self.keys);
+
+                if dist_key_changed {
                     new_ops.push(Op::Delete);
                     new_ops.push(Op::Insert);
                 } else {
@@ -1001,12 +1020,37 @@ impl Dispatcher for HashDataDispatcher {
                 new_ops.push(op);
             }
         }
-        assert!(
-            last_vnode_when_update_delete.is_none(),
-            "missing U+ after U-"
-        );
+        assert!(last_update_delete_row_idx.is_none(), "missing U+ after U-");
 
-        let ops = new_ops;
+        // Apply output mapping after calculating the vnode and new visibility maps.
+        // The output mapping may project columns and eliminate noop updates.
+        let chunk = self.output_mapping.apply(chunk);
+        // Get the visibility after noop update elimination to incorporate into the final visibility.
+        let chunk_vis = chunk.visibility();
+
+        // The noop elimination in `output_mapping.apply()` may normalize partially-visible
+        // update pairs (e.g., U- → Delete, U+ → Insert). We must adopt these normalized ops,
+        // otherwise the downstream will see an orphan U+ and panic.
+        // Meanwhile, `new_ops` contains dist-key-changed rewrites (U-/U+ → Delete/Insert)
+        // that are not reflected in `chunk.ops()`. Merge both: prefer `new_ops` when it already
+        // did a rewrite, otherwise take the (possibly normalized) op from the chunk.
+        let chunk_ops = chunk.ops();
+        let ops: Vec<Op> = new_ops
+            .iter()
+            .zip_eq_fast(chunk_ops.iter())
+            .map(|(&new_op, &elim_op)| {
+                // If new_ops already rewrote U-/U+ to Delete/Insert (dist_key_changed), keep it.
+                // Otherwise, use the post-elimination op which may have been normalized.
+                match (new_op, elim_op) {
+                    // dist_key_changed rewrite: new_ops turned U- into Delete
+                    (Op::Delete, Op::UpdateDelete) => Op::Delete,
+                    // dist_key_changed rewrite: new_ops turned U+ into Insert
+                    (Op::Insert, Op::UpdateInsert) => Op::Insert,
+                    // For all other cases, use the post-elimination op (which includes normalize).
+                    _ => elim_op,
+                }
+            })
+            .collect();
 
         // individually output StreamChunk integrated with vis_map
         futures::future::try_join_all(
@@ -1015,14 +1059,21 @@ impl Dispatcher for HashDataDispatcher {
                 .zip_eq_fast(self.outputs.iter_mut())
                 .map(|(vis_map, output)| async {
                     let vis_map = vis_map.finish();
-                    // columns is not changed in this function
-                    let new_stream_chunk =
-                        StreamChunk::with_visibility(ops.clone(), chunk.columns().into(), vis_map);
+                    // Combine hash routing visibility with noop update elimination visibility.
+                    // A row is visible only if it passes BOTH:
+                    // 1. Hash routing (the row should go to this output)
+                    // 2. Noop update elimination (the row was not eliminated as a noop)
+                    let combined_vis = &vis_map & chunk_vis;
+                    let new_stream_chunk = StreamChunk::with_visibility(
+                        ops.clone(),
+                        chunk.columns().into(),
+                        combined_vis,
+                    );
                     if new_stream_chunk.cardinality() > 0 {
                         event!(
                             tracing::Level::TRACE,
                             msg = "chunk",
-                            downstream = output.actor_id(),
+                            downstream = %output.actor_id(),
                             "send = \n{:#?}",
                             new_stream_chunk
                         );
@@ -1048,10 +1099,6 @@ impl Dispatcher for HashDataDispatcher {
         self.dispatcher_id
     }
 
-    fn dispatcher_id_str(&self) -> &str {
-        &self.dispatcher_id_str
-    }
-
     fn is_empty(&self) -> bool {
         self.outputs.is_empty()
     }
@@ -1063,7 +1110,6 @@ pub struct BroadcastDispatcher {
     outputs: HashMap<ActorId, Output>,
     output_mapping: DispatchOutputMapping,
     dispatcher_id: DispatcherId,
-    dispatcher_id_str: String,
 }
 
 impl BroadcastDispatcher {
@@ -1076,7 +1122,6 @@ impl BroadcastDispatcher {
             outputs: Self::into_pairs(outputs).collect(),
             output_mapping,
             dispatcher_id,
-            dispatcher_id_str: dispatcher_id.to_string(),
         }
     }
 
@@ -1134,10 +1179,6 @@ impl Dispatcher for BroadcastDispatcher {
         self.dispatcher_id
     }
 
-    fn dispatcher_id_str(&self) -> &str {
-        &self.dispatcher_id_str
-    }
-
     fn is_empty(&self) -> bool {
         self.outputs.is_empty()
     }
@@ -1162,7 +1203,6 @@ pub struct SimpleDispatcher {
     output: SmallVec<[Output; 2]>,
     output_mapping: DispatchOutputMapping,
     dispatcher_id: DispatcherId,
-    dispatcher_id_str: String,
 }
 
 impl SimpleDispatcher {
@@ -1175,7 +1215,6 @@ impl SimpleDispatcher {
             output: smallvec![output],
             output_mapping,
             dispatcher_id,
-            dispatcher_id_str: dispatcher_id.to_string(),
         }
     }
 }
@@ -1197,22 +1236,16 @@ impl Dispatcher for SimpleDispatcher {
     }
 
     async fn dispatch_data(&mut self, chunk: StreamChunk) -> StreamResult<()> {
-        let output = self
-            .output
-            .iter_mut()
-            .exactly_one()
-            .expect("expect exactly one output");
+        let output =
+            Itertools::exactly_one(self.output.iter_mut()).expect("expect exactly one output");
 
         let chunk = self.output_mapping.apply(chunk);
         output.send(DispatcherMessageBatch::Chunk(chunk)).await
     }
 
     async fn dispatch_watermark(&mut self, watermark: Watermark) -> StreamResult<()> {
-        let output = self
-            .output
-            .iter_mut()
-            .exactly_one()
-            .expect("expect exactly one output");
+        let output =
+            Itertools::exactly_one(self.output.iter_mut()).expect("expect exactly one output");
 
         if let Some(watermark) = self.output_mapping.apply_watermark(watermark) {
             output
@@ -1231,10 +1264,6 @@ impl Dispatcher for SimpleDispatcher {
         self.dispatcher_id
     }
 
-    fn dispatcher_id_str(&self) -> &str {
-        &self.dispatcher_id_str
-    }
-
     fn is_empty(&self) -> bool {
         self.output.is_empty()
     }
@@ -1245,28 +1274,28 @@ mod tests {
     use std::hash::{BuildHasher, Hasher};
 
     use futures::pin_mut;
+    use multimap::MultiMap;
     use risingwave_common::array::stream_chunk::StreamChunkTestExt;
     use risingwave_common::array::{Array, ArrayBuilder, I32ArrayBuilder};
+    use risingwave_common::catalog::{Field, Schema};
+    use risingwave_common::types::DataType;
     use risingwave_common::util::epoch::test_epoch;
     use risingwave_common::util::hash_util::Crc32FastBuilder;
+    use risingwave_expr::expr::{InputRefExpression, NonStrictExpression};
     use risingwave_pb::stream_plan::{DispatcherType, PbDispatchOutputMapping};
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::executor::exchange::output::Output;
     use crate::executor::exchange::permit::channel_for_test;
+    use crate::executor::project::ProjectExecutor;
     use crate::executor::receiver::ReceiverExecutor;
-    use crate::executor::{BarrierInner as Barrier, MessageInner as Message};
+    use crate::executor::test_utils::{MockSource, StreamExecutorTestExt};
+    use crate::executor::{ActorContext, BarrierInner as Barrier, MessageInner as Message};
     use crate::task::barrier_test_utils::LocalBarrierTestEnv;
 
-    // TODO: this test contains update being shuffled to different partitions, which is not
-    // supported for now.
     #[tokio::test]
     async fn test_hash_dispatcher_complex() {
-        test_hash_dispatcher_complex_inner().await
-    }
-
-    async fn test_hash_dispatcher_complex_inner() {
         // This test only works when vnode count is 256.
         assert_eq!(VirtualNode::COUNT_FOR_TEST, 256);
 
@@ -1277,18 +1306,21 @@ mod tests {
         let outputs = output_tx_vecs
             .into_iter()
             .enumerate()
-            .map(|(actor_id, tx)| Output::new(1 + actor_id as u32, tx))
+            .map(|(actor_id, tx)| Output::new(ActorId::new(actor_id as u32 + 1), tx))
             .collect::<Vec<_>>();
         let mut hash_mapping = (1..num_outputs + 1)
-            .flat_map(|id| vec![id as ActorId; VirtualNode::COUNT_FOR_TEST / num_outputs])
+            .flat_map(|id| vec![ActorId::new(id as u32); VirtualNode::COUNT_FOR_TEST / num_outputs])
             .collect_vec();
-        hash_mapping.resize(VirtualNode::COUNT_FOR_TEST, num_outputs as u32);
+        hash_mapping.resize(
+            VirtualNode::COUNT_FOR_TEST,
+            ActorId::new(num_outputs as u32),
+        );
         let mut hash_dispatcher = HashDataDispatcher::new(
             outputs,
             key_indices.to_vec(),
             DispatchOutputMapping::Simple(vec![0, 1, 2]),
             hash_mapping,
-            0,
+            0.into(),
         );
 
         let chunk = StreamChunk::from_pretty(
@@ -1338,17 +1370,15 @@ mod tests {
     async fn test_configuration_change() {
         let _schema = Schema { fields: vec![] };
         let (tx, rx) = channel_for_test();
-        let actor_id = 233;
-        let fragment_id = 666;
+        let actor_id = 233.into();
         let barrier_test_env = LocalBarrierTestEnv::for_test().await;
-        let metrics = Arc::new(StreamingMetrics::unused());
 
-        let (untouched, old, new) = (234, 235, 238); // broadcast downstream actors
-        let (old_simple, new_simple) = (114, 514); // simple downstream actors
+        let (untouched, old, new) = (234.into(), 235.into(), 238.into()); // broadcast downstream actors
+        let (old_simple, new_simple) = (114.into(), 514.into()); // simple downstream actors
 
         // actor_id -> untouched, old, new, old_simple, new_simple
 
-        let broadcast_dispatcher_id = 666;
+        let broadcast_dispatcher_id = 666.into();
         let broadcast_dispatcher = PbDispatcher {
             r#type: DispatcherType::Broadcast as _,
             dispatcher_id: broadcast_dispatcher_id,
@@ -1357,7 +1387,7 @@ mod tests {
             ..Default::default()
         };
 
-        let simple_dispatcher_id = 888;
+        let simple_dispatcher_id = 888.into();
         let simple_dispatcher = PbDispatcher {
             r#type: DispatcherType::Simple as _,
             dispatcher_id: simple_dispatcher_id,
@@ -1378,12 +1408,7 @@ mod tests {
         let b1 = Barrier::new_test_barrier(test_epoch(1)).with_mutation(Mutation::Update(
             UpdateMutation {
                 dispatchers: dispatcher_updates,
-                merges: Default::default(),
-                vnode_bitmaps: Default::default(),
-                dropped_actors: Default::default(),
-                actor_splits: Default::default(),
-                actor_new_dispatchers: Default::default(),
-                actor_cdc_table_snapshot_splits: Default::default(),
+                ..Default::default()
             },
         ));
         barrier_test_env.inject_barrier(&b1, [actor_id]);
@@ -1417,10 +1442,7 @@ mod tests {
                 input,
                 new_output_request_rx,
                 vec![broadcast_dispatcher, simple_dispatcher],
-                actor_id,
-                fragment_id,
-                barrier_test_env.local_barrier_manager.clone(),
-                metrics,
+                &ActorContext::for_test(actor_id),
             )
             .await
             .unwrap(),
@@ -1491,12 +1513,7 @@ mod tests {
         let b3 = Barrier::new_test_barrier(test_epoch(3)).with_mutation(Mutation::Update(
             UpdateMutation {
                 dispatchers: dispatcher_updates,
-                merges: Default::default(),
-                vnode_bitmaps: Default::default(),
-                dropped_actors: Default::default(),
-                actor_splits: Default::default(),
-                actor_new_dispatchers: Default::default(),
-                actor_cdc_table_snapshot_splits: Default::default(),
+                ..Default::default()
             },
         ));
         barrier_test_env.inject_barrier(&b3, [actor_id]);
@@ -1538,18 +1555,21 @@ mod tests {
         let outputs = output_tx_vecs
             .into_iter()
             .enumerate()
-            .map(|(actor_id, tx)| Output::new(1 + actor_id as u32, tx))
+            .map(|(actor_id, tx)| Output::new(ActorId::new(1 + actor_id as u32), tx))
             .collect::<Vec<_>>();
         let mut hash_mapping = (1..num_outputs + 1)
-            .flat_map(|id| vec![id as ActorId; VirtualNode::COUNT_FOR_TEST / num_outputs])
+            .flat_map(|id| vec![ActorId::new(id as _); VirtualNode::COUNT_FOR_TEST / num_outputs])
             .collect_vec();
-        hash_mapping.resize(VirtualNode::COUNT_FOR_TEST, num_outputs as u32);
+        hash_mapping.resize(
+            VirtualNode::COUNT_FOR_TEST,
+            ActorId::new(num_outputs as u32),
+        );
         let mut hash_dispatcher = HashDataDispatcher::new(
             outputs,
             key_indices.to_vec(),
             DispatchOutputMapping::Simple((0..dimension).collect()),
             hash_mapping.clone(),
-            0,
+            0.into(),
         );
 
         let mut ops = Vec::new();
@@ -1576,8 +1596,9 @@ mod tests {
                 let bytes = val.to_le_bytes();
                 hasher.update(&bytes);
             }
-            let output_idx =
-                hash_mapping[hasher.finish() as usize % VirtualNode::COUNT_FOR_TEST] as usize - 1;
+            let output_idx = hash_mapping[hasher.finish() as usize % VirtualNode::COUNT_FOR_TEST]
+                .as_raw_id() as usize
+                - 1;
             for (builder, val) in builders.iter_mut().zip_eq_fast(one_row.iter()) {
                 builder.append(Some(*val));
             }
@@ -1629,5 +1650,162 @@ mod tests {
                     });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_hash_dispatcher_non_adjacent_update_after_project() {
+        // This test only works when vnode count is 256.
+        assert_eq!(VirtualNode::COUNT_FOR_TEST, 256);
+
+        let schema = Schema {
+            fields: vec![
+                Field::unnamed(DataType::Int64),
+                Field::unnamed(DataType::Int64),
+            ],
+        };
+        let (mut tx, source) = MockSource::channel();
+        let source = source.into_executor(schema, vec![0]);
+
+        let proj = ProjectExecutor::new(
+            ActorContext::for_test(123),
+            source,
+            vec![
+                NonStrictExpression::for_test(InputRefExpression::new(DataType::Int64, 0)),
+                NonStrictExpression::for_test(InputRefExpression::new(DataType::Int64, 1)),
+            ],
+            MultiMap::new(),
+            vec![],
+            true,
+        );
+        let mut proj = proj.boxed().execute();
+
+        tx.push_barrier(test_epoch(1), false);
+        proj.expect_barrier().await;
+
+        tx.push_chunk(StreamChunk::from_pretty(
+            "  I I
+            U- 1 1
+            U+ 1 2
+            U- 1 2
+            U+ 1 3",
+        ));
+
+        let projected = proj.expect_chunk().await;
+        assert_eq!(
+            projected,
+            StreamChunk::from_pretty(
+                "  I I
+                - 1 1
+                U+ 1 2 D
+                U- 1 2 D
+                + 1 3",
+            )
+        );
+
+        let (output_tx, _output_rx) = channel_for_test();
+        let outputs = vec![Output::new(ActorId::new(1), output_tx)];
+        let hash_mapping = vec![ActorId::new(1); VirtualNode::COUNT_FOR_TEST];
+        let mut hash_dispatcher = HashDataDispatcher::new(
+            outputs,
+            vec![0],
+            DispatchOutputMapping::Simple(vec![0]),
+            hash_mapping,
+            0.into(),
+        );
+
+        hash_dispatcher.dispatch_data(projected).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hash_dispatcher_missing_update_delete_after_project() {
+        let schema = Schema {
+            fields: vec![
+                Field::unnamed(DataType::Int64),
+                Field::unnamed(DataType::Int64),
+            ],
+        };
+        let (mut tx, source) = MockSource::channel();
+        let source = source.into_executor(schema, vec![0]);
+
+        let proj = ProjectExecutor::new(
+            ActorContext::for_test(123),
+            source,
+            vec![NonStrictExpression::for_test(InputRefExpression::new(
+                DataType::Int64,
+                0,
+            ))],
+            MultiMap::new(),
+            vec![],
+            true,
+        );
+        let mut proj = proj.boxed().execute();
+
+        tx.push_barrier(test_epoch(1), false);
+        proj.expect_barrier().await;
+
+        tx.push_chunk(StreamChunk::from_pretty(
+            "  I I
+            + 1 10
+            U- 1 10
+            U+ 1 30",
+        ));
+
+        let projected = proj.expect_chunk().await;
+        assert_eq!(
+            projected,
+            StreamChunk::from_pretty(
+                "  I
+                + 1 D
+                U- 1 D
+                + 1",
+            )
+        );
+
+        let (output_tx, _output_rx) = channel_for_test();
+        let outputs = vec![Output::new(ActorId::new(1), output_tx)];
+        let hash_mapping = vec![ActorId::new(1); VirtualNode::COUNT_FOR_TEST];
+        let mut hash_dispatcher = HashDataDispatcher::new(
+            outputs,
+            vec![0],
+            DispatchOutputMapping::Simple(vec![0]),
+            hash_mapping,
+            0.into(),
+        );
+
+        hash_dispatcher.dispatch_data(projected).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hash_dispatcher_internal_projection_normalize_single_u_plus() {
+        let (output_tx, mut output_rx) = channel_for_test();
+        let outputs = vec![Output::new(ActorId::new(1), output_tx)];
+        let hash_mapping = vec![ActorId::new(1); VirtualNode::COUNT_FOR_TEST];
+        let mut hash_dispatcher = HashDataDispatcher::new(
+            outputs,
+            vec![0],
+            DispatchOutputMapping::Simple(vec![0]),
+            hash_mapping,
+            0.into(),
+        );
+
+        let input = StreamChunk::from_pretty(
+            "  I I
+            + 1 10
+            U- 1 10
+            U+ 1 30",
+        );
+
+        hash_dispatcher.dispatch_data(input).await.unwrap();
+
+        let output = output_rx.recv().await.unwrap();
+        assert_eq!(
+            *output.as_chunk().unwrap(),
+            StreamChunk::from_pretty(
+                "  I
+                + 1 D
+                U- 1 D
+                + 1",
+            )
+        );
     }
 }

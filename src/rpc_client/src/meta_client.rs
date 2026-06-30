@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,16 +34,21 @@ use risingwave_common::catalog::{
 };
 use risingwave_common::config::{MAX_CONNECTION_WINDOW_SIZE, MetaConfig};
 use risingwave_common::hash::WorkerSlotMapping;
+use risingwave_common::id::{
+    ConnectionId, DatabaseId, JobId, SchemaId, SinkId, SubscriptionId, UserId, ViewId, WorkerId,
+};
 use risingwave_common::monitor::EndpointExt;
+use risingwave_common::system_param::AdaptiveParallelismStrategy;
 use risingwave_common::system_param::reader::SystemParamsReader;
 use risingwave_common::telemetry::report::TelemetryInfoFetcher;
 use risingwave_common::util::addr::HostAddr;
 use risingwave_common::util::meta_addr::MetaAddressStrategy;
 use risingwave_common::util::resource_util::cpu::total_cpu_available;
+use risingwave_common::util::resource_util::hostname;
 use risingwave_common::util::resource_util::memory::system_memory_available_bytes;
 use risingwave_error::bail;
 use risingwave_error::tonic::ErrorIsFromTonicServerImpl;
-use risingwave_hummock_sdk::compaction_group::StateTableId;
+use risingwave_hummock_sdk::change_log::{TableChangeLog, TableChangeLogs};
 use risingwave_hummock_sdk::version::{HummockVersion, HummockVersionDelta};
 use risingwave_hummock_sdk::{
     CompactionGroupId, HummockEpoch, HummockVersionId, ObjectIdRange, SyncResult,
@@ -58,14 +63,15 @@ use risingwave_pb::cloud_service::cloud_service_client::CloudServiceClient;
 use risingwave_pb::cloud_service::*;
 use risingwave_pb::common::worker_node::Property;
 use risingwave_pb::common::{HostAddress, OptionalUint32, OptionalUint64, WorkerNode, WorkerType};
+use risingwave_pb::configured_monitor_service_client;
 use risingwave_pb::connector_service::sink_coordination_service_client::SinkCoordinationServiceClient;
 use risingwave_pb::ddl_service::alter_owner_request::Object;
-use risingwave_pb::ddl_service::create_materialized_view_request::PbBackfillType;
+use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 use risingwave_pb::ddl_service::ddl_service_client::DdlServiceClient;
-use risingwave_pb::ddl_service::drop_table_request::SourceId;
 use risingwave_pb::ddl_service::*;
 use risingwave_pb::hummock::compact_task::TaskStatus;
 use risingwave_pb::hummock::get_compaction_score_response::PickerInfo;
+use risingwave_pb::hummock::get_table_change_logs_request::PbTableFilter;
 use risingwave_pb::hummock::hummock_manager_service_client::HummockManagerServiceClient;
 use risingwave_pb::hummock::rise_ctl_update_compaction_config_request::mutable_config::MutableConfig;
 use risingwave_pb::hummock::subscribe_compaction_event_request::Register;
@@ -76,7 +82,10 @@ use risingwave_pb::iceberg_compaction::{
     SubscribeIcebergCompactionEventRequest, SubscribeIcebergCompactionEventResponse,
     subscribe_iceberg_compaction_event_request,
 };
-use risingwave_pb::meta::alter_connector_props_request::AlterConnectorPropsObject;
+use risingwave_pb::id::{ActorId, FragmentId, HummockSstableId, SourceId};
+use risingwave_pb::meta::alter_connector_props_request::{
+    AlterConnectorPropsObject, AlterIcebergTableIds, ExtraOptions,
+};
 use risingwave_pb::meta::cancel_creating_jobs_request::PbJobs;
 use risingwave_pb::meta::cluster_service_client::ClusterServiceClient;
 use risingwave_pb::meta::event_log_service_client::EventLogServiceClient;
@@ -84,8 +93,9 @@ use risingwave_pb::meta::heartbeat_service_client::HeartbeatServiceClient;
 use risingwave_pb::meta::hosted_iceberg_catalog_service_client::HostedIcebergCatalogServiceClient;
 use risingwave_pb::meta::list_actor_splits_response::ActorSplit;
 use risingwave_pb::meta::list_actor_states_response::ActorState;
+use risingwave_pb::meta::list_cdc_progress_response::PbCdcProgress;
 use risingwave_pb::meta::list_iceberg_tables_response::IcebergTable;
-use risingwave_pb::meta::list_object_dependencies_response::PbObjectDependencies;
+use risingwave_pb::meta::list_refresh_table_states_response::RefreshTableState;
 use risingwave_pb::meta::list_streaming_job_states_response::StreamingJobState;
 use risingwave_pb::meta::list_table_fragments_response::TableFragmentInfo;
 use risingwave_pb::meta::meta_member_service_client::MetaMemberServiceClient;
@@ -96,7 +106,6 @@ use risingwave_pb::meta::session_param_service_client::SessionParamServiceClient
 use risingwave_pb::meta::stream_manager_service_client::StreamManagerServiceClient;
 use risingwave_pb::meta::system_params_service_client::SystemParamsServiceClient;
 use risingwave_pb::meta::telemetry_info_service_client::TelemetryInfoServiceClient;
-use risingwave_pb::meta::update_worker_node_schedulability_request::Schedulability;
 use risingwave_pb::meta::{FragmentDistribution, *};
 use risingwave_pb::monitor_service::monitor_service_client::MonitorServiceClient;
 use risingwave_pb::monitor_service::stack_trace_request::ActorTracesFormat;
@@ -126,24 +135,20 @@ use crate::hummock_meta_client::{
 };
 use crate::meta_rpc_client_method_impl;
 
-type ConnectionId = u32;
-type DatabaseId = u32;
-type SchemaId = u32;
-
 /// Client to meta server. Cloning the instance is lightweight.
 #[derive(Clone, Debug)]
 pub struct MetaClient {
-    worker_id: u32,
+    worker_id: WorkerId,
     worker_type: WorkerType,
     host_addr: HostAddr,
     inner: GrpcMetaClient,
-    meta_config: MetaConfig,
+    meta_config: Arc<MetaConfig>,
     cluster_id: String,
     shutting_down: Arc<AtomicBool>,
 }
 
 impl MetaClient {
-    pub fn worker_id(&self) -> u32 {
+    pub fn worker_id(&self) -> WorkerId {
         self.worker_id
     }
 
@@ -185,9 +190,9 @@ impl MetaClient {
     pub async fn create_connection(
         &self,
         connection_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         req: create_connection_request::Payload,
     ) -> Result<WaitVersion> {
         let request = CreateConnectionRequest {
@@ -206,9 +211,9 @@ impl MetaClient {
     pub async fn create_secret(
         &self,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         value: Vec<u8>,
     ) -> Result<WaitVersion> {
         let request = CreateSecretRequest {
@@ -245,10 +250,8 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn drop_secret(&self, secret_id: SecretId) -> Result<WaitVersion> {
-        let request = DropSecretRequest {
-            secret_id: secret_id.into(),
-        };
+    pub async fn drop_secret(&self, secret_id: SecretId, cascade: bool) -> Result<WaitVersion> {
+        let request = DropSecretRequest { secret_id, cascade };
         let resp = self.inner.drop_secret(request).await?;
         Ok(resp
             .version
@@ -263,7 +266,7 @@ impl MetaClient {
         worker_type: WorkerType,
         addr: &HostAddr,
         property: Property,
-        meta_config: &MetaConfig,
+        meta_config: Arc<MetaConfig>,
     ) -> (Self, SystemParamsReader) {
         let ret =
             Self::register_new_inner(addr_strategy, worker_type, addr, property, meta_config).await;
@@ -282,7 +285,7 @@ impl MetaClient {
         worker_type: WorkerType,
         addr: &HostAddr,
         property: Property,
-        meta_config: &MetaConfig,
+        meta_config: Arc<MetaConfig>,
     ) -> Result<(Self, SystemParamsReader)> {
         tracing::info!("register meta client using strategy: {}", addr_strategy);
 
@@ -292,9 +295,6 @@ impl MetaClient {
             true,
         );
 
-        if property.is_unschedulable {
-            tracing::warn!("worker {:?} registered as unschedulable", addr.clone());
-        }
         let init_result: Result<_> = tokio_retry::RetryIf::spawn(
             retry_strategy,
             || async {
@@ -310,6 +310,7 @@ impl MetaClient {
                             rw_version: RW_VERSION.to_owned(),
                             total_memory_bytes: system_memory_available_bytes() as _,
                             total_cpu_cores: total_cpu_available() as _,
+                            hostname: hostname(),
                         }),
                     })
                     .await
@@ -338,7 +339,7 @@ impl MetaClient {
             worker_type,
             host_addr: addr.clone(),
             inner: grpc_meta_client,
-            meta_config: meta_config.to_owned(),
+            meta_config: meta_config.clone(),
             cluster_id: add_worker_resp.cluster_id,
             shutting_down: Arc::new(false.into()),
         };
@@ -376,8 +377,16 @@ impl MetaClient {
     }
 
     /// Send heartbeat signal to meta service.
-    pub async fn send_heartbeat(&self, node_id: u32) -> Result<()> {
-        let request = HeartbeatRequest { node_id };
+    pub async fn send_heartbeat(&self) -> Result<()> {
+        let request = HeartbeatRequest {
+            node_id: self.worker_id,
+            resource: Some(risingwave_pb::common::worker_node::Resource {
+                rw_version: RW_VERSION.to_owned(),
+                total_memory_bytes: system_memory_available_bytes() as _,
+                total_cpu_cores: total_cpu_available() as _,
+                hostname: hostname(),
+            }),
+        };
         let resp = self.inner.heartbeat(request).await?;
         if let Some(status) = resp.status
             && status.code() == risingwave_pb::common::status::Code::UnknownWorker
@@ -417,16 +426,19 @@ impl MetaClient {
         table: PbTable,
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
-        specific_resource_group: Option<String>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        refresh_interval_sec: Option<u64>,
     ) -> Result<WaitVersion> {
         let request = CreateMaterializedViewRequest {
             materialized_view: Some(table),
             fragment_graph: Some(graph),
-            backfill: PbBackfillType::Regular as _,
+            resource_type: Some(PbStreamingJobResourceType {
+                resource_type: Some(resource_type),
+            }),
             dependencies: dependencies.into_iter().collect(),
-            specific_resource_group,
             if_not_exists,
+            refresh_interval_sec,
         };
         let resp = self.inner.create_materialized_view(request).await?;
         // TODO: handle error in `resp.status` here
@@ -440,10 +452,7 @@ impl MetaClient {
         table_id: TableId,
         cascade: bool,
     ) -> Result<WaitVersion> {
-        let request = DropMaterializedViewRequest {
-            table_id: table_id.table_id(),
-            cascade,
-        };
+        let request = DropMaterializedViewRequest { table_id, cascade };
 
         let resp = self.inner.drop_materialized_view(request).await?;
         Ok(resp
@@ -473,16 +482,20 @@ impl MetaClient {
         &self,
         sink: PbSink,
         graph: StreamFragmentGraph,
-        affected_table_change: Option<ReplaceJobPlan>,
         dependencies: HashSet<ObjectId>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        since_timestamp_epoch: Option<u64>,
     ) -> Result<WaitVersion> {
         let request = CreateSinkRequest {
             sink: Some(sink),
             fragment_graph: Some(graph),
-            affected_table_change,
             dependencies: dependencies.into_iter().collect(),
             if_not_exists,
+            resource_type: Some(PbStreamingJobResourceType {
+                resource_type: Some(resource_type),
+            }),
+            since_timestamp_epoch,
         };
 
         let resp = self.inner.create_sink(request).await?;
@@ -561,12 +574,29 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn alter_owner(&self, object: Object, owner_id: u32) -> Result<WaitVersion> {
+    pub async fn alter_owner(&self, object: Object, owner_id: UserId) -> Result<WaitVersion> {
         let request = AlterOwnerRequest {
             object: Some(object),
             owner_id,
         };
         let resp = self.inner.alter_owner(request).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
+    }
+
+    pub async fn alter_subscription_retention(
+        &self,
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
+    ) -> Result<WaitVersion> {
+        let request = AlterSubscriptionRetentionRequest {
+            subscription_id,
+            retention_seconds,
+            definition,
+        };
+        let resp = self.inner.alter_subscription_retention(request).await?;
         Ok(resp
             .version
             .ok_or_else(|| anyhow!("wait version not set"))?)
@@ -610,7 +640,7 @@ impl MetaClient {
     pub async fn alter_set_schema(
         &self,
         object: alter_set_schema_request::Object,
-        new_schema_id: u32,
+        new_schema_id: SchemaId,
     ) -> Result<WaitVersion> {
         let request = AlterSetSchemaRequest {
             new_schema_id,
@@ -634,23 +664,75 @@ impl MetaClient {
 
     pub async fn alter_parallelism(
         &self,
-        table_id: u32,
+        job_id: JobId,
         parallelism: PbTableParallelism,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
         deferred: bool,
     ) -> Result<()> {
         let request = AlterParallelismRequest {
-            table_id,
+            table_id: job_id,
             parallelism: Some(parallelism),
             deferred,
+            adaptive_parallelism_strategy: adaptive_parallelism_strategy
+                .map(|strategy| strategy.to_string()),
         };
 
         self.inner.alter_parallelism(request).await?;
         Ok(())
     }
 
+    pub async fn alter_backfill_parallelism(
+        &self,
+        job_id: JobId,
+        parallelism: Option<PbTableParallelism>,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
+        deferred: bool,
+    ) -> Result<()> {
+        let request = AlterBackfillParallelismRequest {
+            table_id: job_id,
+            parallelism,
+            deferred,
+            adaptive_parallelism_strategy: adaptive_parallelism_strategy
+                .map(|strategy| strategy.to_string()),
+        };
+
+        self.inner.alter_backfill_parallelism(request).await?;
+        Ok(())
+    }
+
+    pub async fn alter_streaming_job_config(
+        &self,
+        job_id: JobId,
+        entries_to_add: HashMap<String, String>,
+        keys_to_remove: Vec<String>,
+    ) -> Result<()> {
+        let request = AlterStreamingJobConfigRequest {
+            job_id,
+            entries_to_add,
+            keys_to_remove,
+        };
+
+        self.inner.alter_streaming_job_config(request).await?;
+        Ok(())
+    }
+
+    pub async fn alter_fragment_parallelism(
+        &self,
+        fragment_ids: Vec<FragmentId>,
+        parallelism: Option<PbTableParallelism>,
+    ) -> Result<()> {
+        let request = AlterFragmentParallelismRequest {
+            fragment_ids,
+            parallelism,
+        };
+
+        self.inner.alter_fragment_parallelism(request).await?;
+        Ok(())
+    }
+
     pub async fn alter_cdc_table_backfill_parallelism(
         &self,
-        table_id: u32,
+        table_id: JobId,
         parallelism: PbTableParallelism,
     ) -> Result<()> {
         let request = AlterCdcTableBackfillParallelismRequest {
@@ -665,18 +747,36 @@ impl MetaClient {
 
     pub async fn alter_resource_group(
         &self,
-        table_id: u32,
+        job_id: JobId,
         resource_group: Option<String>,
         deferred: bool,
     ) -> Result<()> {
         let request = AlterResourceGroupRequest {
-            table_id,
+            job_id,
             resource_group,
             deferred,
         };
 
         self.inner.alter_resource_group(request).await?;
         Ok(())
+    }
+
+    pub async fn alter_database_resource_group(
+        &self,
+        database_id: DatabaseId,
+        resource_group: Option<String>,
+        deferred: bool,
+    ) -> Result<WaitVersion> {
+        let request = AlterDatabaseResourceGroupRequest {
+            database_id,
+            resource_group,
+            deferred,
+        };
+
+        let resp = self.inner.alter_database_resource_group(request).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
     pub async fn alter_swap_rename(
@@ -694,11 +794,11 @@ impl MetaClient {
 
     pub async fn alter_secret(
         &self,
-        secret_id: u32,
+        secret_id: SecretId,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         value: Vec<u8>,
     ) -> Result<WaitVersion> {
         let request = AlterSecretRequest {
@@ -762,6 +862,7 @@ impl MetaClient {
         index: PbIndex,
         table: PbTable,
         graph: StreamFragmentGraph,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
     ) -> Result<WaitVersion> {
         let request = CreateIndexRequest {
@@ -769,6 +870,9 @@ impl MetaClient {
             index_table: Some(table),
             fragment_graph: Some(graph),
             if_not_exists,
+            resource_type: Some(PbStreamingJobResourceType {
+                resource_type: Some(resource_type),
+            }),
         };
         let resp = self.inner.create_index(request).await?;
         // TODO: handle error in `resp.status` here
@@ -779,13 +883,13 @@ impl MetaClient {
 
     pub async fn drop_table(
         &self,
-        source_id: Option<u32>,
+        source_id: Option<SourceId>,
         table_id: TableId,
         cascade: bool,
     ) -> Result<WaitVersion> {
         let request = DropTableRequest {
-            source_id: source_id.map(SourceId::Id),
-            table_id: table_id.table_id(),
+            source_id: source_id.map(risingwave_pb::ddl_service::drop_table_request::SourceId::Id),
+            table_id,
             cascade,
         };
 
@@ -795,13 +899,19 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn compact_iceberg_table(&self, sink_id: u32) -> Result<u64> {
+    pub async fn compact_iceberg_table(&self, sink_id: SinkId) -> Result<u64> {
         let request = CompactIcebergTableRequest { sink_id };
         let resp = self.inner.compact_iceberg_table(request).await?;
         Ok(resp.task_id)
     }
 
-    pub async fn drop_view(&self, view_id: u32, cascade: bool) -> Result<WaitVersion> {
+    pub async fn expire_iceberg_table_snapshots(&self, sink_id: SinkId) -> Result<()> {
+        let request = ExpireIcebergTableSnapshotsRequest { sink_id };
+        let _resp = self.inner.expire_iceberg_table_snapshots(request).await?;
+        Ok(())
+    }
+
+    pub async fn drop_view(&self, view_id: ViewId, cascade: bool) -> Result<WaitVersion> {
         let request = DropViewRequest { view_id, cascade };
         let resp = self.inner.drop_view(request).await?;
         Ok(resp
@@ -809,7 +919,7 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn drop_source(&self, source_id: u32, cascade: bool) -> Result<WaitVersion> {
+    pub async fn drop_source(&self, source_id: SourceId, cascade: bool) -> Result<WaitVersion> {
         let request = DropSourceRequest { source_id, cascade };
         let resp = self.inner.drop_source(request).await?;
         Ok(resp
@@ -817,17 +927,16 @@ impl MetaClient {
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn drop_sink(
-        &self,
-        sink_id: u32,
-        cascade: bool,
-        affected_table_change: Option<ReplaceJobPlan>,
-    ) -> Result<WaitVersion> {
-        let request = DropSinkRequest {
-            sink_id,
-            cascade,
-            affected_table_change,
-        };
+    pub async fn reset_source(&self, source_id: SourceId) -> Result<WaitVersion> {
+        let request = ResetSourceRequest { source_id };
+        let resp = self.inner.reset_source(request).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
+    }
+
+    pub async fn drop_sink(&self, sink_id: SinkId, cascade: bool) -> Result<WaitVersion> {
+        let request = DropSinkRequest { sink_id, cascade };
         let resp = self.inner.drop_sink(request).await?;
         Ok(resp
             .version
@@ -836,7 +945,7 @@ impl MetaClient {
 
     pub async fn drop_subscription(
         &self,
-        subscription_id: u32,
+        subscription_id: SubscriptionId,
         cascade: bool,
     ) -> Result<WaitVersion> {
         let request = DropSubscriptionRequest {
@@ -850,19 +959,21 @@ impl MetaClient {
     }
 
     pub async fn drop_index(&self, index_id: IndexId, cascade: bool) -> Result<WaitVersion> {
-        let request = DropIndexRequest {
-            index_id: index_id.index_id,
-            cascade,
-        };
+        let request = DropIndexRequest { index_id, cascade };
         let resp = self.inner.drop_index(request).await?;
         Ok(resp
             .version
             .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
-    pub async fn drop_function(&self, function_id: FunctionId) -> Result<WaitVersion> {
+    pub async fn drop_function(
+        &self,
+        function_id: FunctionId,
+        cascade: bool,
+    ) -> Result<WaitVersion> {
         let request = DropFunctionRequest {
-            function_id: function_id.0,
+            function_id,
+            cascade,
         };
         let resp = self.inner.drop_function(request).await?;
         Ok(resp
@@ -893,7 +1004,7 @@ impl MetaClient {
         Ok(resp.version)
     }
 
-    pub async fn drop_user(&self, user_id: u32) -> Result<u64> {
+    pub async fn drop_user(&self, user_id: UserId) -> Result<u64> {
         let request = DropUserRequest { user_id };
         let resp = self.inner.drop_user(request).await?;
         Ok(resp.version)
@@ -917,10 +1028,10 @@ impl MetaClient {
 
     pub async fn grant_privilege(
         &self,
-        user_ids: Vec<u32>,
+        user_ids: Vec<UserId>,
         privileges: Vec<GrantPrivilege>,
         with_grant_option: bool,
-        granted_by: u32,
+        granted_by: UserId,
     ) -> Result<u64> {
         let request = GrantPrivilegeRequest {
             user_ids,
@@ -934,10 +1045,10 @@ impl MetaClient {
 
     pub async fn revoke_privilege(
         &self,
-        user_ids: Vec<u32>,
+        user_ids: Vec<UserId>,
         privileges: Vec<GrantPrivilege>,
-        granted_by: u32,
-        revoke_by: u32,
+        granted_by: UserId,
+        revoke_by: UserId,
         revoke_grant_option: bool,
         cascade: bool,
     ) -> Result<u64> {
@@ -955,11 +1066,11 @@ impl MetaClient {
 
     pub async fn alter_default_privilege(
         &self,
-        user_ids: Vec<u32>,
+        user_ids: Vec<UserId>,
         database_id: DatabaseId,
         schema_ids: Vec<SchemaId>,
         operation: AlterDefaultPrivilegeOperation,
-        granted_by: u32,
+        granted_by: UserId,
     ) -> Result<()> {
         let request = AlterDefaultPrivilegeRequest {
             user_ids,
@@ -987,34 +1098,18 @@ impl MetaClient {
         match self.unregister().await {
             Ok(_) => {
                 tracing::info!(
-                    worker_id = self.worker_id(),
+                    worker_id = %self.worker_id(),
                     "successfully unregistered from meta service",
                 )
             }
             Err(e) => {
                 tracing::warn!(
                     error = %e.as_report(),
-                    worker_id = self.worker_id(),
+                    worker_id = %self.worker_id(),
                     "failed to unregister from meta service",
                 );
             }
         }
-    }
-
-    pub async fn update_schedulability(
-        &self,
-        worker_ids: &[u32],
-        schedulability: Schedulability,
-    ) -> Result<UpdateWorkerNodeSchedulabilityResponse> {
-        let request = UpdateWorkerNodeSchedulabilityRequest {
-            worker_ids: worker_ids.to_vec(),
-            schedulability: schedulability.into(),
-        };
-        let resp = self
-            .inner
-            .update_worker_node_schedulability(request)
-            .await?;
-        Ok(resp)
     }
 
     pub async fn list_worker_nodes(
@@ -1052,7 +1147,7 @@ impl MetaClient {
                 match tokio::time::timeout(
                     // TODO: decide better min_interval for timeout
                     min_interval * 3,
-                    meta_client.send_heartbeat(meta_client.worker_id()),
+                    meta_client.send_heartbeat(),
                 )
                 .await
                 {
@@ -1075,16 +1170,26 @@ impl MetaClient {
         Ok(resp.tables)
     }
 
+    pub async fn risectl_resume_backfill(
+        &self,
+        request: RisectlResumeBackfillRequest,
+    ) -> Result<()> {
+        self.inner.risectl_resume_backfill(request).await?;
+        Ok(())
+    }
+
     pub async fn flush(&self, database_id: DatabaseId) -> Result<HummockVersionId> {
         let request = FlushRequest { database_id };
         let resp = self.inner.flush(request).await?;
-        Ok(HummockVersionId::new(resp.hummock_version_id))
+        Ok(resp.hummock_version_id)
     }
 
-    pub async fn wait(&self) -> Result<()> {
-        let request = WaitRequest {};
-        self.inner.wait(request).await?;
-        Ok(())
+    pub async fn wait(&self, job_id: Option<JobId>) -> Result<WaitVersion> {
+        let request = WaitRequest { job_id };
+        let resp = self.inner.wait(request).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
     }
 
     pub async fn recover(&self) -> Result<()> {
@@ -1101,10 +1206,10 @@ impl MetaClient {
 
     pub async fn list_table_fragments(
         &self,
-        table_ids: &[u32],
-    ) -> Result<HashMap<u32, TableFragmentInfo>> {
+        job_ids: &[JobId],
+    ) -> Result<HashMap<JobId, TableFragmentInfo>> {
         let request = ListTableFragmentsRequest {
-            table_ids: table_ids.to_vec(),
+            table_ids: job_ids.to_vec(),
         };
         let resp = self.inner.list_table_fragments(request).await?;
         Ok(resp.table_fragments)
@@ -1118,10 +1223,15 @@ impl MetaClient {
         Ok(resp.states)
     }
 
-    pub async fn list_fragment_distributions(&self) -> Result<Vec<FragmentDistribution>> {
+    pub async fn list_fragment_distributions(
+        &self,
+        include_node: bool,
+    ) -> Result<Vec<FragmentDistribution>> {
         let resp = self
             .inner
-            .list_fragment_distribution(ListFragmentDistributionRequest {})
+            .list_fragment_distribution(ListFragmentDistributionRequest {
+                include_node: Some(include_node),
+            })
             .await?;
         Ok(resp.distributions)
     }
@@ -1129,20 +1239,45 @@ impl MetaClient {
     pub async fn list_creating_fragment_distribution(&self) -> Result<Vec<FragmentDistribution>> {
         let resp = self
             .inner
-            .list_creating_fragment_distribution(ListCreatingFragmentDistributionRequest {})
+            .list_creating_fragment_distribution(ListCreatingFragmentDistributionRequest {
+                include_node: Some(true),
+            })
             .await?;
         Ok(resp.distributions)
     }
 
     pub async fn get_fragment_by_id(
         &self,
-        fragment_id: u32,
+        fragment_id: FragmentId,
     ) -> Result<Option<FragmentDistribution>> {
         let resp = self
             .inner
             .get_fragment_by_id(GetFragmentByIdRequest { fragment_id })
             .await?;
         Ok(resp.distribution)
+    }
+
+    pub async fn get_fragment_vnodes(
+        &self,
+        fragment_id: FragmentId,
+    ) -> Result<Vec<(ActorId, Vec<u32>)>> {
+        let resp = self
+            .inner
+            .get_fragment_vnodes(GetFragmentVnodesRequest { fragment_id })
+            .await?;
+        Ok(resp
+            .actor_vnodes
+            .into_iter()
+            .map(|actor| (actor.actor_id, actor.vnode_indices))
+            .collect())
+    }
+
+    pub async fn get_actor_vnodes(&self, actor_id: ActorId) -> Result<Vec<u32>> {
+        let resp = self
+            .inner
+            .get_actor_vnodes(GetActorVnodesRequest { actor_id })
+            .await?;
+        Ok(resp.vnode_indices)
     }
 
     pub async fn list_actor_states(&self) -> Result<Vec<ActorState>> {
@@ -1162,14 +1297,6 @@ impl MetaClient {
         Ok(resp.actor_splits)
     }
 
-    pub async fn list_object_dependencies(&self) -> Result<Vec<PbObjectDependencies>> {
-        let resp = self
-            .inner
-            .list_object_dependencies(ListObjectDependenciesRequest {})
-            .await?;
-        Ok(resp.dependencies)
-    }
-
     pub async fn pause(&self) -> Result<PauseResponse> {
         let request = PauseRequest {};
         let resp = self.inner.pause(request).await?;
@@ -1184,12 +1311,14 @@ impl MetaClient {
 
     pub async fn apply_throttle(
         &self,
-        kind: PbThrottleTarget,
+        throttle_target: PbThrottleTarget,
+        throttle_type: risingwave_pb::common::PbThrottleType,
         id: u32,
         rate: Option<u32>,
     ) -> Result<ApplyThrottleResponse> {
         let request = ApplyThrottleRequest {
-            kind: kind as i32,
+            throttle_target: throttle_target as i32,
+            throttle_type: throttle_type as i32,
             id,
             rate,
         };
@@ -1290,7 +1419,7 @@ impl MetaClient {
         committed_epoch_limit: HummockEpoch,
     ) -> Result<Vec<HummockVersionDelta>> {
         let req = ListVersionDeltasRequest {
-            start_id: start_id.to_u64(),
+            start_id,
             num_limit,
             committed_epoch_limit,
         };
@@ -1312,7 +1441,7 @@ impl MetaClient {
         compaction_groups: Vec<CompactionGroupId>,
     ) -> Result<()> {
         let req = TriggerCompactionDeterministicRequest {
-            version_id: version_id.to_u64(),
+            version_id,
             compaction_groups,
         };
         self.inner.trigger_compaction_deterministic(req).await?;
@@ -1403,17 +1532,42 @@ impl MetaClient {
 
     pub async fn alter_sink_props(
         &self,
-        sink_id: u32,
+        sink_id: SinkId,
         changed_props: BTreeMap<String, String>,
         changed_secret_refs: BTreeMap<String, PbSecretRef>,
-        connector_conn_ref: Option<u32>,
+        connector_conn_ref: Option<ConnectionId>,
     ) -> Result<()> {
         let req = AlterConnectorPropsRequest {
-            object_id: sink_id,
+            object_id: sink_id.as_raw_id(),
             changed_props: changed_props.into_iter().collect(),
             changed_secret_refs: changed_secret_refs.into_iter().collect(),
             connector_conn_ref,
             object_type: AlterConnectorPropsObject::Sink as i32,
+            extra_options: None,
+        };
+        let _resp = self.inner.alter_connector_props(req).await?;
+        Ok(())
+    }
+
+    pub async fn alter_iceberg_table_props(
+        &self,
+        table_id: TableId,
+        sink_id: SinkId,
+        source_id: SourceId,
+        changed_props: BTreeMap<String, String>,
+        changed_secret_refs: BTreeMap<String, PbSecretRef>,
+        connector_conn_ref: Option<ConnectionId>,
+    ) -> Result<()> {
+        let req = AlterConnectorPropsRequest {
+            object_id: table_id.as_raw_id(),
+            changed_props: changed_props.into_iter().collect(),
+            changed_secret_refs: changed_secret_refs.into_iter().collect(),
+            connector_conn_ref,
+            object_type: AlterConnectorPropsObject::IcebergTable as i32,
+            extra_options: Some(ExtraOptions::AlterIcebergTableIds(AlterIcebergTableIds {
+                sink_id,
+                source_id,
+            })),
         };
         let _resp = self.inner.alter_connector_props(req).await?;
         Ok(())
@@ -1421,20 +1575,83 @@ impl MetaClient {
 
     pub async fn alter_source_connector_props(
         &self,
-        source_id: u32,
+        source_id: SourceId,
         changed_props: BTreeMap<String, String>,
         changed_secret_refs: BTreeMap<String, PbSecretRef>,
-        connector_conn_ref: Option<u32>,
+        connector_conn_ref: Option<ConnectionId>,
     ) -> Result<()> {
         let req = AlterConnectorPropsRequest {
-            object_id: source_id,
+            object_id: source_id.as_raw_id(),
             changed_props: changed_props.into_iter().collect(),
             changed_secret_refs: changed_secret_refs.into_iter().collect(),
             connector_conn_ref,
             object_type: AlterConnectorPropsObject::Source as i32,
+            extra_options: None,
         };
         let _resp = self.inner.alter_connector_props(req).await?;
         Ok(())
+    }
+
+    pub async fn alter_connection_connector_props(
+        &self,
+        connection_id: u32,
+        changed_props: BTreeMap<String, String>,
+        changed_secret_refs: BTreeMap<String, PbSecretRef>,
+    ) -> Result<()> {
+        let req = AlterConnectorPropsRequest {
+            object_id: connection_id,
+            changed_props: changed_props.into_iter().collect(),
+            changed_secret_refs: changed_secret_refs.into_iter().collect(),
+            connector_conn_ref: None, // Connections don't reference other connections
+            object_type: AlterConnectorPropsObject::Connection as i32,
+            extra_options: None,
+        };
+        let _resp = self.inner.alter_connector_props(req).await?;
+        Ok(())
+    }
+
+    /// Orchestrated source property update with pause/update/resume workflow.
+    /// This is the "safe" version that pauses sources before updating and resumes after.
+    pub async fn alter_source_properties_safe(
+        &self,
+        source_id: SourceId,
+        changed_props: BTreeMap<String, String>,
+        changed_secret_refs: BTreeMap<String, PbSecretRef>,
+        reset_splits: bool,
+    ) -> Result<()> {
+        let req = AlterSourcePropertiesSafeRequest {
+            source_id: source_id.as_raw_id(),
+            changed_props: changed_props.into_iter().collect(),
+            changed_secret_refs: changed_secret_refs.into_iter().collect(),
+            options: Some(PropertyUpdateOptions { reset_splits }),
+        };
+        let _resp = self.inner.alter_source_properties_safe(req).await?;
+        Ok(())
+    }
+
+    /// Reset source split assignments (UNSAFE - admin only).
+    /// This clears persisted split metadata and triggers re-discovery.
+    pub async fn reset_source_splits(&self, source_id: SourceId) -> Result<()> {
+        let req = ResetSourceSplitsRequest {
+            source_id: source_id.as_raw_id(),
+        };
+        let _resp = self.inner.reset_source_splits(req).await?;
+        Ok(())
+    }
+
+    /// Inject specific offsets into source splits (UNSAFE - admin only).
+    /// This can cause data duplication or loss depending on the correctness of the provided offsets.
+    pub async fn inject_source_offsets(
+        &self,
+        source_id: SourceId,
+        split_offsets: HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let req = InjectSourceOffsetsRequest {
+            source_id: source_id.as_raw_id(),
+            split_offsets,
+        };
+        let resp = self.inner.inject_source_offsets(req).await?;
+        Ok(resp.applied_split_ids)
     }
 
     pub async fn set_system_param(
@@ -1468,7 +1685,7 @@ impl MetaClient {
     pub async fn split_compaction_group(
         &self,
         group_id: CompactionGroupId,
-        table_ids_to_new_group: &[StateTableId],
+        table_ids_to_new_group: &[TableId],
         partition_vnode_count: u32,
     ) -> Result<CompactionGroupId> {
         let req = SplitCompactionGroupRequest {
@@ -1482,11 +1699,11 @@ impl MetaClient {
 
     pub async fn get_tables(
         &self,
-        table_ids: &[u32],
+        table_ids: Vec<TableId>,
         include_dropped_tables: bool,
-    ) -> Result<HashMap<u32, Table>> {
+    ) -> Result<HashMap<TableId, Table>> {
         let req = GetTablesRequest {
-            table_ids: table_ids.to_vec(),
+            table_ids,
             include_dropped_tables,
         };
         let resp = self.inner.get_tables(req).await?;
@@ -1495,7 +1712,7 @@ impl MetaClient {
 
     pub async fn list_serving_vnode_mappings(
         &self,
-    ) -> Result<HashMap<u32, (u32, WorkerSlotMapping)>> {
+    ) -> Result<HashMap<FragmentId, (JobId, WorkerSlotMapping)>> {
         let req = GetServingVnodeMappingsRequest {};
         let resp = self.inner.get_serving_vnode_mappings(req).await?;
         let mappings = resp
@@ -1508,7 +1725,7 @@ impl MetaClient {
                         resp.fragment_to_table
                             .get(&p.fragment_id)
                             .cloned()
-                            .unwrap_or(0),
+                            .unwrap_or_default(),
                         WorkerSlotMapping::from_protobuf(p.mapping.as_ref().unwrap()),
                     ),
                 )
@@ -1556,7 +1773,7 @@ impl MetaClient {
         Ok(resp.branched_objects)
     }
 
-    pub async fn list_active_write_limit(&self) -> Result<HashMap<u64, WriteLimit>> {
+    pub async fn list_active_write_limit(&self) -> Result<HashMap<CompactionGroupId, WriteLimit>> {
         let req = ListActiveWriteLimitRequest {};
         let resp = self.inner.list_active_write_limit(req).await?;
         Ok(resp.write_limits)
@@ -1566,6 +1783,33 @@ impl MetaClient {
         let req = ListHummockMetaConfigRequest {};
         let resp = self.inner.list_hummock_meta_config(req).await?;
         Ok(resp.configs)
+    }
+
+    pub async fn get_table_change_logs(
+        &self,
+        epoch_only: bool,
+        start_epoch_inclusive: Option<u64>,
+        end_epoch_inclusive: Option<u64>,
+        table_ids: Option<HashSet<TableId>>,
+        exclude_empty: bool,
+        limit: Option<u32>,
+    ) -> Result<TableChangeLogs> {
+        let req = GetTableChangeLogsRequest {
+            epoch_only,
+            start_epoch_inclusive,
+            end_epoch_inclusive,
+            table_ids: table_ids.map(|iter| PbTableFilter {
+                table_ids: iter.into_iter().collect::<Vec<_>>(),
+            }),
+            exclude_empty,
+            limit,
+        };
+        let resp = self.inner.get_table_change_logs(req).await?;
+        Ok(resp
+            .table_change_logs
+            .into_iter()
+            .map(|(id, change_log)| (TableId::new(id), TableChangeLog::from_protobuf(&change_log)))
+            .collect())
     }
 
     pub async fn delete_worker_node(&self, worker: HostAddress) -> Result<()> {
@@ -1655,7 +1899,7 @@ impl MetaClient {
 
     pub async fn add_sink_fail_evet(
         &self,
-        sink_id: u32,
+        sink_id: SinkId,
         sink_name: String,
         connector: String,
         error: String,
@@ -1673,6 +1917,28 @@ impl MetaClient {
         Ok(())
     }
 
+    pub async fn add_cdc_auto_schema_change_fail_event(
+        &self,
+        source_id: SourceId,
+        table_name: String,
+        cdc_table_id: String,
+        upstream_ddl: String,
+        fail_info: String,
+    ) -> Result<()> {
+        let event = event_log::EventAutoSchemaChangeFail {
+            table_id: source_id.as_cdc_table_id(),
+            table_name,
+            cdc_table_id,
+            upstream_ddl,
+            fail_info,
+        };
+        let req = AddEventLogRequest {
+            event: Some(add_event_log_request::Event::AutoSchemaChangeFail(event)),
+        };
+        self.inner.add_event_log(req).await?;
+        Ok(())
+    }
+
     pub async fn cancel_compact_task(&self, task_id: u64, task_status: TaskStatus) -> Result<bool> {
         let req = CancelCompactTaskRequest {
             task_id,
@@ -1685,7 +1951,7 @@ impl MetaClient {
     pub async fn get_version_by_epoch(
         &self,
         epoch: HummockEpoch,
-        table_id: u32,
+        table_id: TableId,
     ) -> Result<PbHummockVersion> {
         let req = GetVersionByEpochRequest { epoch, table_id };
         let resp = self.inner.get_version_by_epoch(req).await?;
@@ -1720,6 +1986,54 @@ impl MetaClient {
         Ok(resp.rate_limits)
     }
 
+    pub async fn list_cdc_progress(&self) -> Result<HashMap<JobId, PbCdcProgress>> {
+        let request = ListCdcProgressRequest {};
+        let resp = self.inner.list_cdc_progress(request).await?;
+        Ok(resp.cdc_progress)
+    }
+
+    pub async fn list_refresh_table_states(&self) -> Result<Vec<RefreshTableState>> {
+        let request = ListRefreshTableStatesRequest {};
+        let resp = self.inner.list_refresh_table_states(request).await?;
+        Ok(resp.states)
+    }
+
+    pub async fn list_iceberg_compaction_status(
+        &self,
+    ) -> Result<Vec<list_iceberg_compaction_status_response::IcebergCompactionStatus>> {
+        let request = ListIcebergCompactionStatusRequest {};
+        let resp = self.inner.list_iceberg_compaction_status(request).await?;
+        Ok(resp.statuses)
+    }
+
+    pub async fn list_sink_log_store_tables(
+        &self,
+    ) -> Result<Vec<list_sink_log_store_tables_response::SinkLogStoreTable>> {
+        let request = ListSinkLogStoreTablesRequest {};
+        let resp = self.inner.list_sink_log_store_tables(request).await?;
+        Ok(resp.tables)
+    }
+
+    pub async fn create_iceberg_table(
+        &self,
+        table_job_info: PbTableJobInfo,
+        sink_job_info: PbSinkJobInfo,
+        iceberg_source: PbSource,
+        if_not_exists: bool,
+    ) -> Result<WaitVersion> {
+        let request = CreateIcebergTableRequest {
+            table_info: Some(table_job_info),
+            sink_info: Some(sink_job_info),
+            iceberg_source: Some(iceberg_source),
+            if_not_exists,
+        };
+
+        let resp = Box::pin(self.inner.create_iceberg_table(request)).await?;
+        Ok(resp
+            .version
+            .ok_or_else(|| anyhow!("wait version not set"))?)
+    }
+
     pub async fn list_hosted_iceberg_tables(&self) -> Result<Vec<IcebergTable>> {
         let request = ListIcebergTablesRequest {};
         let resp = self.inner.list_iceberg_tables(request).await?;
@@ -1738,7 +2052,7 @@ impl MetaClient {
         Ok(resp)
     }
 
-    pub async fn set_sync_log_store_aligned(&self, job_id: u32, aligned: bool) -> Result<()> {
+    pub async fn set_sync_log_store_aligned(&self, job_id: JobId, aligned: bool) -> Result<()> {
         let request = SetSyncLogStoreAlignedRequest { job_id, aligned };
         self.inner.set_sync_log_store_aligned(request).await?;
         Ok(())
@@ -1747,6 +2061,16 @@ impl MetaClient {
     pub async fn refresh(&self, request: RefreshRequest) -> Result<RefreshResponse> {
         self.inner.refresh(request).await
     }
+
+    pub async fn list_unmigrated_tables(&self) -> Result<HashMap<TableId, String>> {
+        let request = ListUnmigratedTablesRequest {};
+        let resp = self.inner.list_unmigrated_tables(request).await?;
+        Ok(resp
+            .tables
+            .into_iter()
+            .map(|table| (table.table_id, table.table_name))
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -1754,7 +2078,7 @@ impl HummockMetaClient for MetaClient {
     async fn unpin_version_before(&self, unpin_version_before: HummockVersionId) -> Result<()> {
         let req = UnpinVersionBeforeRequest {
             context_id: self.worker_id(),
-            unpin_version_before: unpin_version_before.to_u64(),
+            unpin_version_before,
         };
         self.inner.unpin_version_before(req).await?;
         Ok(())
@@ -1791,11 +2115,13 @@ impl HummockMetaClient for MetaClient {
 
     async fn trigger_manual_compaction(
         &self,
-        compaction_group_id: u64,
-        table_id: u32,
+        compaction_group_id: CompactionGroupId,
+        table_id: JobId,
         level: u32,
-        sst_ids: Vec<u64>,
-    ) -> Result<()> {
+        target_level: Option<u32>,
+        sst_ids: Vec<HummockSstableId>,
+        exclusive: bool,
+    ) -> Result<bool> {
         // TODO: support key_range parameter
         let req = TriggerManualCompactionRequest {
             compaction_group_id,
@@ -1803,12 +2129,14 @@ impl HummockMetaClient for MetaClient {
             // if table_id not exist, manual_compaction will include all the sst
             // without check internal_table_id
             level,
+            target_level,
             sst_ids,
+            exclusive: Some(exclusive),
             ..Default::default()
         };
 
-        self.inner.trigger_manual_compaction(req).await?;
-        Ok(())
+        let resp = self.inner.trigger_manual_compaction(req).await?;
+        Ok(resp.should_retry.unwrap_or(false))
     }
 
     async fn trigger_full_gc(
@@ -1860,7 +2188,7 @@ impl HummockMetaClient for MetaClient {
     async fn get_version_by_epoch(
         &self,
         epoch: HummockEpoch,
-        table_id: u32,
+        table_id: TableId,
     ) -> Result<PbHummockVersion> {
         self.get_version_by_epoch(epoch, table_id).await
     }
@@ -1895,6 +2223,26 @@ impl HummockMetaClient for MetaClient {
             .await?;
 
         Ok((request_sender, Box::pin(stream)))
+    }
+
+    async fn get_table_change_logs(
+        &self,
+        epoch_only: bool,
+        start_epoch_inclusive: Option<u64>,
+        end_epoch_inclusive: Option<u64>,
+        table_ids: Option<HashSet<TableId>>,
+        exclude_empty: bool,
+        limit: Option<u32>,
+    ) -> Result<TableChangeLogs> {
+        self.get_table_change_logs(
+            epoch_only,
+            start_epoch_inclusive,
+            end_epoch_inclusive,
+            table_ids,
+            exclude_empty,
+            limit,
+        )
+        .await
     }
 }
 
@@ -1959,12 +2307,13 @@ impl GrpcMetaClientCore {
         let session_params_client = SessionParamServiceClient::new(channel.clone());
         let serving_client = ServingServiceClient::new(channel.clone());
         let cloud_client = CloudServiceClient::new(channel.clone());
-        let sink_coordinate_client = SinkCoordinationServiceClient::new(channel.clone());
+        let sink_coordinate_client = SinkCoordinationServiceClient::new(channel.clone())
+            .max_decoding_message_size(usize::MAX);
         let event_log_client = EventLogServiceClient::new(channel.clone());
         let cluster_limit_client = ClusterLimitServiceClient::new(channel.clone());
         let hosted_iceberg_catalog_service_client =
             HostedIcebergCatalogServiceClient::new(channel.clone());
-        let monitor_client = MonitorServiceClient::new(channel);
+        let monitor_client = configured_monitor_service_client(MonitorServiceClient::new(channel));
 
         GrpcMetaClientCore {
             cluster_client,
@@ -2010,7 +2359,7 @@ struct MetaMemberManagement {
     core_ref: Arc<RwLock<GrpcMetaClientCore>>,
     members: Either<MetaMemberClient, MetaMemberGroup>,
     current_leader: http::Uri,
-    meta_config: MetaConfig,
+    meta_config: Arc<MetaConfig>,
 }
 
 impl MetaMemberManagement {
@@ -2049,7 +2398,8 @@ impl MetaMemberManagement {
                                 let endpoint = GrpcMetaClient::addr_to_endpoint(addr.clone());
                                 let channel = GrpcMetaClient::connect_to_endpoint(endpoint)
                                     .await
-                                    .context("failed to create client")?;
+                                    .context("failed to create client")
+                                    .map_err(RpcError::from)?;
                                 let new_client: MetaMemberClient =
                                     MetaMemberServiceClient::new(channel);
                                 *client = Some(new_client.clone());
@@ -2061,7 +2411,8 @@ impl MetaMemberManagement {
                         let resp = client
                             .members(MembersRequest {})
                             .await
-                            .context("failed to fetch members")?;
+                            .context("failed to fetch members")
+                            .map_err(RpcError::from)?;
 
                         resp.into_inner().members
                     };
@@ -2137,7 +2488,7 @@ impl GrpcMetaClient {
         init_leader_addr: http::Uri,
         members: Either<MetaMemberClient, MetaMemberGroup>,
         force_refresh_receiver: Receiver<Sender<Result<()>>>,
-        meta_config: MetaConfig,
+        meta_config: Arc<MetaConfig>,
     ) -> Result<()> {
         let core_ref: Arc<RwLock<GrpcMetaClientCore>> = self.core.clone();
         let current_leader = init_leader_addr;
@@ -2206,7 +2557,7 @@ impl GrpcMetaClient {
     }
 
     /// Connect to the meta server from `addrs`.
-    pub async fn new(strategy: &MetaAddressStrategy, config: MetaConfig) -> Result<Self> {
+    pub async fn new(strategy: &MetaAddressStrategy, config: Arc<MetaConfig>) -> Result<Self> {
         let (channel, addr) = match strategy {
             MetaAddressStrategy::LoadBalance(addr) => {
                 Self::try_build_rpc_channel(vec![addr.clone()]).await
@@ -2223,7 +2574,7 @@ impl GrpcMetaClient {
         let members = match strategy {
             MetaAddressStrategy::LoadBalance(_) => Either::Left(meta_member_client),
             MetaAddressStrategy::List(addrs) => {
-                let mut members = LruCache::new(20);
+                let mut members = LruCache::new(20.try_into().unwrap());
                 for addr in addrs {
                     members.put(addr.clone(), None);
                 }
@@ -2233,7 +2584,7 @@ impl GrpcMetaClient {
             }
         };
 
-        client.start_meta_member_monitor(addr, members, force_refresh_receiver, config)?;
+        client.start_meta_member_monitor(addr, members, force_refresh_receiver, config.clone())?;
 
         client.force_refresh_leader().await?;
 
@@ -2320,7 +2671,6 @@ macro_rules! for_all_meta_rpc {
              { cluster_client, add_worker_node, AddWorkerNodeRequest, AddWorkerNodeResponse }
             ,{ cluster_client, activate_worker_node, ActivateWorkerNodeRequest, ActivateWorkerNodeResponse }
             ,{ cluster_client, delete_worker_node, DeleteWorkerNodeRequest, DeleteWorkerNodeResponse }
-            ,{ cluster_client, update_worker_node_schedulability, UpdateWorkerNodeSchedulabilityRequest, UpdateWorkerNodeSchedulabilityResponse }
             ,{ cluster_client, list_all_nodes, ListAllNodesRequest, ListAllNodesResponse }
             ,{ cluster_client, get_cluster_recovery_status, GetClusterRecoveryStatusRequest, GetClusterRecoveryStatusResponse }
             ,{ cluster_client, get_meta_store_info, GetMetaStoreInfoRequest, GetMetaStoreInfoResponse }
@@ -2334,22 +2684,36 @@ macro_rules! for_all_meta_rpc {
             ,{ stream_client, list_streaming_job_states, ListStreamingJobStatesRequest, ListStreamingJobStatesResponse }
             ,{ stream_client, list_fragment_distribution, ListFragmentDistributionRequest, ListFragmentDistributionResponse }
             ,{ stream_client, list_creating_fragment_distribution, ListCreatingFragmentDistributionRequest, ListCreatingFragmentDistributionResponse }
+            ,{ stream_client, list_sink_log_store_tables, ListSinkLogStoreTablesRequest, ListSinkLogStoreTablesResponse }
             ,{ stream_client, list_actor_states, ListActorStatesRequest, ListActorStatesResponse }
             ,{ stream_client, list_actor_splits, ListActorSplitsRequest, ListActorSplitsResponse }
-            ,{ stream_client, list_object_dependencies, ListObjectDependenciesRequest, ListObjectDependenciesResponse }
             ,{ stream_client, recover, RecoverRequest, RecoverResponse }
             ,{ stream_client, list_rate_limits, ListRateLimitsRequest, ListRateLimitsResponse }
+            ,{ stream_client, list_cdc_progress, ListCdcProgressRequest, ListCdcProgressResponse }
+            ,{ stream_client, list_refresh_table_states, ListRefreshTableStatesRequest, ListRefreshTableStatesResponse }
+            ,{ stream_client, list_iceberg_compaction_status, ListIcebergCompactionStatusRequest, ListIcebergCompactionStatusResponse }
             ,{ stream_client, alter_connector_props, AlterConnectorPropsRequest, AlterConnectorPropsResponse }
+            ,{ stream_client, alter_source_properties_safe, AlterSourcePropertiesSafeRequest, AlterSourcePropertiesSafeResponse }
+            ,{ stream_client, reset_source_splits, ResetSourceSplitsRequest, ResetSourceSplitsResponse }
+            ,{ stream_client, inject_source_offsets, InjectSourceOffsetsRequest, InjectSourceOffsetsResponse }
             ,{ stream_client, get_fragment_by_id, GetFragmentByIdRequest, GetFragmentByIdResponse }
+            ,{ stream_client, get_fragment_vnodes, GetFragmentVnodesRequest, GetFragmentVnodesResponse }
+            ,{ stream_client, get_actor_vnodes, GetActorVnodesRequest, GetActorVnodesResponse }
             ,{ stream_client, set_sync_log_store_aligned, SetSyncLogStoreAlignedRequest, SetSyncLogStoreAlignedResponse }
             ,{ stream_client, refresh, RefreshRequest, RefreshResponse }
+            ,{ stream_client, list_unmigrated_tables, ListUnmigratedTablesRequest, ListUnmigratedTablesResponse }
             ,{ ddl_client, create_table, CreateTableRequest, CreateTableResponse }
             ,{ ddl_client, alter_name, AlterNameRequest, AlterNameResponse }
             ,{ ddl_client, alter_owner, AlterOwnerRequest, AlterOwnerResponse }
+            ,{ ddl_client, alter_subscription_retention, AlterSubscriptionRetentionRequest, AlterSubscriptionRetentionResponse }
             ,{ ddl_client, alter_set_schema, AlterSetSchemaRequest, AlterSetSchemaResponse }
             ,{ ddl_client, alter_parallelism, AlterParallelismRequest, AlterParallelismResponse }
+            ,{ ddl_client, alter_backfill_parallelism, AlterBackfillParallelismRequest, AlterBackfillParallelismResponse }
+            ,{ ddl_client, alter_streaming_job_config, AlterStreamingJobConfigRequest, AlterStreamingJobConfigResponse }
+            ,{ ddl_client, alter_fragment_parallelism, AlterFragmentParallelismRequest, AlterFragmentParallelismResponse }
             ,{ ddl_client, alter_cdc_table_backfill_parallelism, AlterCdcTableBackfillParallelismRequest, AlterCdcTableBackfillParallelismResponse }
             ,{ ddl_client, alter_resource_group, AlterResourceGroupRequest, AlterResourceGroupResponse }
+            ,{ ddl_client, alter_database_resource_group, AlterDatabaseResourceGroupRequest, AlterDatabaseResourceGroupResponse }
             ,{ ddl_client, alter_database_param, AlterDatabaseParamRequest, AlterDatabaseParamResponse }
             ,{ ddl_client, create_materialized_view, CreateMaterializedViewRequest, CreateMaterializedViewResponse }
             ,{ ddl_client, create_view, CreateViewRequest, CreateViewResponse }
@@ -2365,6 +2729,7 @@ macro_rules! for_all_meta_rpc {
             ,{ ddl_client, drop_materialized_view, DropMaterializedViewRequest, DropMaterializedViewResponse }
             ,{ ddl_client, drop_view, DropViewRequest, DropViewResponse }
             ,{ ddl_client, drop_source, DropSourceRequest, DropSourceResponse }
+            ,{ ddl_client, reset_source, ResetSourceRequest, ResetSourceResponse }
             ,{ ddl_client, drop_secret, DropSecretRequest, DropSecretResponse}
             ,{ ddl_client, drop_sink, DropSinkRequest, DropSinkResponse }
             ,{ ddl_client, drop_subscription, DropSubscriptionRequest, DropSubscriptionResponse }
@@ -2375,6 +2740,7 @@ macro_rules! for_all_meta_rpc {
             ,{ ddl_client, replace_job_plan, ReplaceJobPlanRequest, ReplaceJobPlanResponse }
             ,{ ddl_client, alter_source, AlterSourceRequest, AlterSourceResponse }
             ,{ ddl_client, risectl_list_state_tables, RisectlListStateTablesRequest, RisectlListStateTablesResponse }
+            ,{ ddl_client, risectl_resume_backfill, RisectlResumeBackfillRequest, RisectlResumeBackfillResponse }
             ,{ ddl_client, get_ddl_progress, GetDdlProgressRequest, GetDdlProgressResponse }
             ,{ ddl_client, create_connection, CreateConnectionRequest, CreateConnectionResponse }
             ,{ ddl_client, list_connections, ListConnectionsRequest, ListConnectionsResponse }
@@ -2386,6 +2752,8 @@ macro_rules! for_all_meta_rpc {
             ,{ ddl_client, alter_swap_rename, AlterSwapRenameRequest, AlterSwapRenameResponse }
             ,{ ddl_client, alter_secret, AlterSecretRequest, AlterSecretResponse }
             ,{ ddl_client, compact_iceberg_table, CompactIcebergTableRequest, CompactIcebergTableResponse }
+            ,{ ddl_client, expire_iceberg_table_snapshots, ExpireIcebergTableSnapshotsRequest, ExpireIcebergTableSnapshotsResponse }
+            ,{ ddl_client, create_iceberg_table, CreateIcebergTableRequest, CreateIcebergTableResponse }
             ,{ hummock_client, unpin_version_before, UnpinVersionBeforeRequest, UnpinVersionBeforeResponse }
             ,{ hummock_client, get_current_version, GetCurrentVersionRequest, GetCurrentVersionResponse }
             ,{ hummock_client, replay_version_delta, ReplayVersionDeltaRequest, ReplayVersionDeltaResponse }
@@ -2417,6 +2785,7 @@ macro_rules! for_all_meta_rpc {
             ,{ hummock_client, cancel_compact_task, CancelCompactTaskRequest, CancelCompactTaskResponse}
             ,{ hummock_client, get_version_by_epoch, GetVersionByEpochRequest, GetVersionByEpochResponse }
             ,{ hummock_client, merge_compaction_group, MergeCompactionGroupRequest, MergeCompactionGroupResponse }
+            ,{ hummock_client, get_table_change_logs, GetTableChangeLogsRequest, GetTableChangeLogsResponse }
             ,{ user_client, create_user, CreateUserRequest, CreateUserResponse }
             ,{ user_client, update_user, UpdateUserRequest, UpdateUserResponse }
             ,{ user_client, drop_user, DropUserRequest, DropUserResponse }

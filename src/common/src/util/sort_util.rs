@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -217,6 +217,15 @@ impl OrderType {
     pub fn reverse(self) -> Self {
         Self::new(self.direction.reverse(), self.nulls_are)
     }
+
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::ascending_nulls_first(),
+            Self::ascending_nulls_last(),
+            Self::descending_nulls_first(),
+            Self::descending_nulls_last(),
+        ]
+    }
 }
 
 impl fmt::Display for OrderType {
@@ -241,7 +250,7 @@ impl fmt::Display for OrderType {
 /// (`Vec<ColumnOrder>`).
 ///
 /// Corresponds to protobuf [`PbColumnOrder`].
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Copy)]
 pub struct ColumnOrder {
     pub column_index: usize,
     pub order_type: OrderType,
@@ -269,7 +278,7 @@ impl ColumnOrder {
         }
     }
 
-    pub fn to_protobuf(&self) -> PbColumnOrder {
+    pub fn to_protobuf(self) -> PbColumnOrder {
         PbColumnOrder {
             column_index: self.column_index as _,
             order_type: Some(self.order_type.to_protobuf()),
@@ -572,6 +581,23 @@ pub fn cmp_rows(lhs: impl Row, rhs: impl Row, order_types: &[OrderType]) -> Orde
         })
 }
 
+/// Compare two rows column-by-column, assuming all columns are in ascending order.
+/// This function avoids the allocation of `order_types` before each call.
+///
+/// # Panics
+///
+/// See [`cmp_rows`]
+pub fn cmp_rows_ascending(lhs: impl Row, rhs: impl Row) -> Ordering {
+    assert_eq!(lhs.len(), rhs.len());
+    let order_type = OrderType::ascending();
+    lhs.iter()
+        .zip_eq_debug(rhs.iter())
+        .fold(Ordering::Equal, |acc, (l, r)| match acc {
+            Ordering::Equal => cmp_datum(l, r, order_type),
+            acc => acc,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use itertools::Itertools;
@@ -721,7 +747,7 @@ mod tests {
                 DataType::Timestamp,
                 DataType::Time,
                 StructType::unnamed(vec![DataType::Int32, DataType::Float32]).into(),
-                DataType::List(Box::new(DataType::Int32)),
+                DataType::Int32.list(),
             ],
         );
         assert_eq!(

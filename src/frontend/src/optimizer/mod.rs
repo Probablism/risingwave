@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,9 +11,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 use std::num::NonZeroU32;
 use std::ops::DerefMut;
 use std::sync::Arc;
+
+use risingwave_pb::catalog::PbVectorIndexInfo;
 
 pub mod plan_node;
 
@@ -28,10 +31,12 @@ mod plan_rewriter;
 
 mod plan_visitor;
 
+#[cfg(feature = "datafusion")]
+pub use plan_visitor::DataFusionExecuteCheckerExt;
 pub use plan_visitor::{
-    ExecutionModeDecider, PlanVisitor, ReadStorageTableVisitor, RelationCollectorVisitor,
-    SysTableVisitor,
+    ExecutionModeDecider, PlanVisitor, RelationCollectorVisitor, SysTableVisitor,
 };
+use risingwave_pb::plan_common::source_refresh_mode::RefreshMode;
 
 pub mod backfill_order_strategy;
 mod logical_optimization;
@@ -45,7 +50,7 @@ use std::marker::PhantomData;
 
 use educe::Educe;
 use fixedbitset::FixedBitSet;
-use itertools::Itertools as _;
+use itertools::Itertools;
 pub use logical_optimization::*;
 pub use optimizer_context::*;
 use plan_expr_rewriter::ConstEvalRewriter;
@@ -79,12 +84,17 @@ use crate::expr::TimestamptzExprFinder;
 use crate::handler::create_table::{CreateTableInfo, CreateTableProps};
 use crate::optimizer::plan_node::generic::{GenericPlanRef, SourceNodeKind, Union};
 use crate::optimizer::plan_node::{
-    Batch, BatchExchange, BatchPlanRef, ConventionMarker, PlanNodeType, PlanTreeNode, Stream,
-    StreamExchange, StreamPlanRef, StreamUnion, ToStream, VisitExprsRecursive,
+    BackfillType, Batch, BatchExchange, BatchPlanNodeType, BatchPlanRef, ConventionMarker,
+    PlanTreeNode, RewriteStreamContext, Stream, StreamExchange, StreamPlanRef, StreamUnion,
+    StreamUpstreamSinkUnion, StreamVectorIndexWrite, ToStream, VisitExprsRecursive,
 };
-use crate::optimizer::plan_visitor::{RwTimestampValidator, TemporalJoinValidator};
+use crate::optimizer::plan_visitor::{
+    LocalityProviderCounter, RwTimestampValidator, TemporalJoinValidator,
+};
 use crate::optimizer::property::Distribution;
-use crate::utils::{ColIndexMappingRewriteExt, WithOptionsSecResolved};
+use crate::utils::{
+    ColIndexMappingRewriteExt, MV_REFRESH_INTERVAL_SEC_KEY, WithOptionsSecResolved,
+};
 
 /// `PlanRoot` is used to describe a plan. planner will construct a `PlanRoot` with `LogicalNode`.
 /// and required distribution and order. And `PlanRoot` can generate corresponding streaming or
@@ -257,11 +267,11 @@ impl LogicalPlanRoot {
         use crate::expr::{ExprImpl, ExprType, FunctionCall, InputRef};
         use crate::utils::{Condition, IndexSet};
 
-        let Ok(select_idx) = self.out_fields.ones().exactly_one() else {
+        let Ok(select_idx) = Itertools::exactly_one(self.out_fields.ones()) else {
             bail!("subquery must return only one column");
         };
         let input_column_type = self.plan.schema().fields()[select_idx].data_type();
-        let return_type = DataType::List(input_column_type.clone().into());
+        let return_type = DataType::list(input_column_type.clone());
         let agg = Agg::new(
             vec![PlanAggCall {
                 agg_type: PbAggKind::ArrayAgg.into(),
@@ -358,8 +368,9 @@ impl BatchOptimizedLogicalPlanRoot {
 
         #[cfg(debug_assertions)]
         InputRefValidator.validate(plan.clone());
-        assert!(
-            *plan.distribution() == Distribution::Single,
+        assert_eq!(
+            *plan.distribution(),
+            Distribution::Single,
             "{}",
             plan.explain_to_string()
         );
@@ -377,6 +388,64 @@ impl BatchOptimizedLogicalPlanRoot {
 
         Ok(self.into_phase(plan))
     }
+
+    #[cfg(feature = "datafusion")]
+    pub fn gen_datafusion_logical_plan(
+        &self,
+    ) -> Result<Arc<datafusion::logical_expr::LogicalPlan>> {
+        use datafusion::logical_expr::{Expr as DFExpr, LogicalPlan, Projection, Sort};
+        use datafusion_common::Column;
+        use plan_visitor::LogicalPlanToDataFusionExt;
+
+        use crate::datafusion::{InputColumns, convert_column_order};
+
+        tracing::debug!(
+            "Converting RisingWave logical plan to DataFusion plan:\nRisingWave Plan: {:?}",
+            self.plan
+        );
+
+        let ctx = self.plan.ctx();
+        // Inline session timezone mainly for rewriting now()
+        let mut plan = inline_session_timezone_in_exprs(ctx, self.plan.clone())?;
+        plan = const_eval_exprs(plan)?;
+
+        let mut df_plan = plan.to_datafusion_logical_plan()?;
+
+        if !self.required_order.is_any() {
+            let input_columns = InputColumns::new(df_plan.schema().as_ref(), plan.schema());
+            let expr = self
+                .required_order
+                .column_orders
+                .iter()
+                .map(|column_order| convert_column_order(column_order, &input_columns))
+                .collect_vec();
+            df_plan = Arc::new(LogicalPlan::Sort(Sort {
+                expr,
+                input: df_plan,
+                fetch: None,
+            }));
+        }
+
+        if self.out_names.len() < df_plan.schema().fields().len() {
+            let df_schema = df_plan.schema().as_ref();
+            let projection_exprs = self
+                .out_fields
+                .ones()
+                .zip_eq_debug(self.out_names.iter())
+                .map(|(i, name)| {
+                    DFExpr::Column(Column::from(df_schema.qualified_field(i))).alias(name)
+                })
+                .collect_vec();
+            df_plan = Arc::new(LogicalPlan::Projection(Projection::try_new(
+                projection_exprs,
+                df_plan,
+            )?));
+        }
+
+        tracing::debug!("Converted DataFusion plan:\nDataFusion Plan: {:?}", df_plan);
+
+        Ok(df_plan)
+    }
 }
 
 impl BatchPlanRoot {
@@ -388,12 +457,6 @@ impl BatchPlanRoot {
         // Convert to distributed plan
         plan = plan.to_distributed_with_required(&self.required_order, &self.required_dist)?;
 
-        // Add Project if the any position of `self.out_fields` is set to zero.
-        if self.out_fields.count_ones(..) != self.out_fields.len() {
-            plan =
-                BatchProject::new(generic::Project::with_out_fields(plan, &self.out_fields)).into();
-        }
-
         let ctx = plan.ctx();
         if ctx.is_explain_trace() {
             ctx.trace("To Batch Distributed Plan:");
@@ -404,24 +467,16 @@ impl BatchPlanRoot {
                 BatchExchange::new(plan, self.required_order.clone(), Distribution::Single).into();
         }
 
+        // Add Project if the any position of `self.out_fields` is set to zero.
+        if self.out_fields.count_ones(..) != self.out_fields.len() {
+            plan =
+                BatchProject::new(generic::Project::with_out_fields(plan, &self.out_fields)).into();
+        }
+
         // Both two phase limit and topn could generate limit on top of the scan, so we push limit here.
         let plan = plan.optimize_by_rules(&OptimizationStage::new(
             "Push Limit To Scan",
             vec![BatchPushLimitToScanRule::create()],
-            ApplyOrder::BottomUp,
-        ))?;
-
-        let plan = plan.optimize_by_rules(&OptimizationStage::new(
-            "Iceberg Count Star",
-            vec![BatchIcebergCountStar::create()],
-            ApplyOrder::TopDown,
-        ))?;
-
-        // For iceberg scan, we do iceberg predicate pushdown
-        // BatchFilter -> BatchIcebergScan
-        let plan = plan.optimize_by_rules(&OptimizationStage::new(
-            "Iceberg Predicate Pushdown",
-            vec![BatchIcebergPredicatePushDownRule::create()],
             ApplyOrder::BottomUp,
         ))?;
 
@@ -465,41 +520,29 @@ impl BatchPlanRoot {
             ApplyOrder::BottomUp,
         ))?;
 
-        let plan = plan.optimize_by_rules(&OptimizationStage::new(
-            "Iceberg Count Star",
-            vec![BatchIcebergCountStar::create()],
-            ApplyOrder::TopDown,
-        ))?;
         Ok(plan)
     }
 }
 
 impl LogicalPlanRoot {
     /// Generate optimized stream plan
+    pub(crate) fn derive_backfill_type(&self, allow_snapshot_backfill: bool) -> BackfillType {
+        if allow_snapshot_backfill && self.should_use_snapshot_backfill() {
+            BackfillType::SnapshotBackfill
+        } else {
+            BackfillType::ArrangementBackfill
+        }
+    }
+
     fn gen_optimized_stream_plan(
         self,
         emit_on_window_close: bool,
-        allow_snapshot_backfill: bool,
-    ) -> Result<StreamOptimizedLogicalPlanRoot> {
-        let stream_scan_type = if allow_snapshot_backfill && self.should_use_snapshot_backfill() {
-            StreamScanType::SnapshotBackfill
-        } else if self.should_use_arrangement_backfill() {
-            StreamScanType::ArrangementBackfill
-        } else {
-            StreamScanType::Backfill
-        };
-        self.gen_optimized_stream_plan_inner(emit_on_window_close, stream_scan_type)
-    }
-
-    fn gen_optimized_stream_plan_inner(
-        self,
-        emit_on_window_close: bool,
-        stream_scan_type: StreamScanType,
+        backfill_type: BackfillType,
     ) -> Result<StreamOptimizedLogicalPlanRoot> {
         let ctx = self.plan.ctx();
         let _explain_trace = ctx.is_explain_trace();
 
-        let optimized_plan = self.gen_stream_plan(emit_on_window_close, stream_scan_type)?;
+        let optimized_plan = self.gen_stream_plan(emit_on_window_close, backfill_type)?;
 
         let mut plan = optimized_plan
             .plan
@@ -533,7 +576,9 @@ impl LogicalPlanRoot {
             ))?;
         }
 
-        if ctx.session_ctx().config().streaming_enable_delta_join() {
+        if ctx.session_ctx().config().streaming_enable_delta_join()
+            && ctx.session_ctx().config().enable_index_selection()
+        {
             // TODO: make it a logical optimization.
             // Rewrite joins with index to delta join
             plan = plan.optimize_by_rules(&OptimizationStage::new(
@@ -575,14 +620,65 @@ impl LogicalPlanRoot {
             ).into());
         }
 
+        if LocalityProviderCounter::count(plan.clone()) > 5 {
+            // LocalityProviderCounter is non-zero only when locality backfill is enabled.
+            assert!(ctx.session_ctx().config().enable_locality_backfill());
+            risingwave_common::license::Feature::LocalityBackfill.check_available()?;
+        }
+
+        if ctx.missed_locality_providers() > 1
+            && risingwave_common::license::Feature::LocalityBackfill
+                .check_available()
+                .is_ok()
+        {
+            // missed_locality_providers can only be non-zero when locality backfill is disabled.
+            assert!(!ctx.session_ctx().config().enable_locality_backfill());
+            ctx.warn_to_user(format!(
+                "This streaming job has {} operators that could benefit from locality backfill. \
+                Consider enabling it with `SET enable_locality_backfill = true` for potentially \
+                faster backfill performance, when existing data volume in upstream(s) is large.",
+                ctx.missed_locality_providers()
+            ));
+        }
+
         Ok(optimized_plan.into_phase(plan))
+    }
+
+    pub(crate) fn require_snapshot_backfill_for_batch_refresh(&self) -> Result<()> {
+        let ctx = self.plan.ctx();
+        let session_ctx = ctx.session_ctx();
+        let snapshot_backfill_enabled = session_ctx
+            .env()
+            .streaming_config()
+            .developer
+            .enable_snapshot_backfill
+            && session_ctx.config().streaming_use_snapshot_backfill();
+        if !snapshot_backfill_enabled {
+            return Err(ErrorCode::NotSupported(
+                "Batch refresh materialized view requires snapshot backfill".to_owned(),
+                format!(
+                    "Please enable snapshot backfill or remove `{}` from the WITH clause.",
+                    MV_REFRESH_INTERVAL_SEC_KEY
+                ),
+            )
+            .into());
+        }
+        if let Some(reason) = self.plan.forbid_snapshot_backfill() {
+            return Err(ErrorCode::NotSupported(
+                format!("Batch refresh materialized view requires snapshot backfill, but {reason}"),
+                "Please rewrite the query to avoid operators that forbid snapshot backfill."
+                    .to_owned(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Generate create index or create materialize view plan.
     fn gen_stream_plan(
         self,
         emit_on_window_close: bool,
-        stream_scan_type: StreamScanType,
+        backfill_type: BackfillType,
     ) -> Result<StreamOptimizedLogicalPlanRoot> {
         let ctx = self.plan.ctx();
         let explain_trace = ctx.is_explain_trace();
@@ -603,14 +699,14 @@ impl LogicalPlanRoot {
                 }
                 let mut optimized_plan = self.gen_optimized_logical_plan_for_stream()?;
                 let (plan, out_col_change) = {
-                    let (plan, out_col_change) = optimized_plan
-                        .plan
-                        .logical_rewrite_for_stream(&mut Default::default())?;
+                    let (plan, out_col_change) = optimized_plan.plan.logical_rewrite_for_stream(
+                        &mut RewriteStreamContext::new_with_backfill_type(backfill_type),
+                    )?;
                     if out_col_change.is_injective() {
                         (plan, out_col_change)
                     } else {
                         let mut output_indices = (0..plan.schema().len()).collect_vec();
-                        #[allow(unused_assignments)]
+                        #[expect(unused_assignments)]
                         let (mut map, mut target_size) = out_col_change.into_parts();
 
                         // TODO(st1page): https://github.com/risingwavelabs/risingwave/issues/7234
@@ -632,7 +728,6 @@ impl LogicalPlanRoot {
                         (plan.into(), out_col_change)
                     }
                 };
-
                 if explain_trace {
                     ctx.trace("Logical Rewrite For Stream:");
                     ctx.trace(plan.explain_to_string());
@@ -647,9 +742,9 @@ impl LogicalPlanRoot {
                     out_col_change.rewrite_bitset(&optimized_plan.out_fields);
                 let mut plan = plan.to_stream_with_dist_required(
                     &optimized_plan.required_dist,
-                    &mut ToStreamContext::new_with_stream_scan_type(
+                    &mut ToStreamContext::new_with_backfill_type(
                         emit_on_window_close,
-                        stream_scan_type,
+                        backfill_type,
                     ),
                 )?;
                 plan = stream_enforce_eowc_requirement(ctx.clone(), plan, emit_on_window_close)?;
@@ -691,13 +786,14 @@ impl LogicalPlanRoot {
             definition,
             append_only,
             on_conflict,
-            with_version_column,
+            with_version_columns,
             webhook_info,
             engine,
         }: CreateTableProps,
     ) -> Result<StreamMaterialize> {
+        let backfill_type = self.derive_backfill_type(false);
         // Snapshot backfill is not allowed for create table
-        let stream_plan = self.gen_optimized_stream_plan(false, false)?;
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
 
         assert!(!pk_column_ids.is_empty() || row_id_index.is_some());
 
@@ -760,7 +856,9 @@ impl LogicalPlanRoot {
 
         let kind = if let Some(row_id_index) = row_id_index {
             assert_eq!(
-                pk_column_indices.iter().exactly_one().copied().unwrap(),
+                Itertools::exactly_one(pk_column_indices.iter())
+                    .copied()
+                    .unwrap(),
                 row_id_index
             );
             if append_only {
@@ -785,14 +883,31 @@ impl LogicalPlanRoot {
             }
         }
 
-        let version_column_index = if let Some(version_column) = with_version_column {
-            find_version_column_index(&columns, version_column)?
+        let version_column_indices = if !with_version_columns.is_empty() {
+            find_version_column_indices(&columns, with_version_columns)?
         } else {
-            None
+            vec![]
         };
 
         let with_external_source = source_catalog.is_some();
-        let union_inputs = if with_external_source {
+        let (dml_source_node, external_source_node) = if with_external_source {
+            let dummy_source_node = LogicalSource::new(
+                None,
+                columns.clone(),
+                row_id_index,
+                SourceNodeKind::CreateTable,
+                context.clone(),
+                None,
+            )
+            .and_then(|s| {
+                s.to_stream(&mut ToStreamContext::new_with_backfill_type(
+                    false,
+                    // Dummy DML source planning does not create stream table scans, so this
+                    // required context value is only a placeholder and is not used for backfill
+                    // selection.
+                    BackfillType::ArrangementBackfill,
+                ))
+            })?;
             let mut external_source_node = stream_plan.plan;
             external_source_node =
                 inject_project_for_generated_column_if_needed(&columns, external_source_node)?;
@@ -806,43 +921,24 @@ impl LogicalPlanRoot {
                     StreamExchange::new_no_shuffle(external_source_node).into()
                 }
             };
-
-            let dummy_source_node = LogicalSource::new(
-                None,
-                columns.clone(),
-                row_id_index,
-                SourceNodeKind::CreateTable,
-                context.clone(),
-                None,
-            )
-            .and_then(|s| s.to_stream(&mut ToStreamContext::new(false)))?;
-
-            let dml_node = inject_dml_node(
-                &columns,
-                append_only,
-                dummy_source_node,
-                &pk_column_indices,
-                kind,
-                column_descs,
-            )?;
-
-            vec![external_source_node, dml_node]
+            (dummy_source_node, Some(external_source_node))
         } else {
-            let dml_node = inject_dml_node(
-                &columns,
-                append_only,
-                stream_plan.plan,
-                &pk_column_indices,
-                kind,
-                column_descs,
-            )?;
-
-            vec![dml_node]
+            (stream_plan.plan, None)
         };
 
-        let dists = union_inputs
+        let dml_node = inject_dml_node(
+            &columns,
+            append_only,
+            dml_source_node,
+            &pk_column_indices,
+            kind,
+            column_descs,
+        )?;
+
+        let dists = external_source_node
             .iter()
             .map(|input| input.distribution())
+            .chain([dml_node.distribution()])
             .unique()
             .collect_vec();
 
@@ -857,42 +953,67 @@ impl LogicalPlanRoot {
             }
         };
 
-        let mut stream_plan = StreamUnion::new_with_dist(
+        let generated_column_exprs =
+            LogicalSource::derive_output_exprs_from_generated_columns(&columns)?;
+        let upstream_sink_union = StreamUpstreamSinkUnion::new(
+            context.clone(),
+            dml_node.schema(),
+            dml_node.stream_key(),
+            dist.clone(), // should always be the same as dist of `Union`
+            append_only,
+            row_id_index.is_none(),
+            generated_column_exprs,
+        );
+
+        let union_inputs = external_source_node
+            .into_iter()
+            .chain([dml_node, upstream_sink_union.into()])
+            .collect_vec();
+
+        let mut stream_plan: StreamPlanRef = StreamUnion::new_with_dist(
             Union {
                 all: true,
                 inputs: union_inputs,
                 source_col: None,
             },
-            dist.clone(),
+            dist,
         )
         .into();
+
+        let ttl_watermark_indices = watermark_descs
+            .iter()
+            .filter(|d| d.with_ttl)
+            .map(|d| d.watermark_idx as usize)
+            .collect_vec();
+
+        let add_row_id_gen = |stream_plan: StreamPlanRef, row_id_index| match kind {
+            PrimaryKeyKind::UserDefinedPrimaryKey => {
+                unreachable!()
+            }
+            PrimaryKeyKind::NonAppendOnlyRowIdPk | PrimaryKeyKind::AppendOnlyRowIdPk => {
+                StreamRowIdGen::new_with_dist(
+                    stream_plan,
+                    row_id_index,
+                    Distribution::HashShard(vec![row_id_index]),
+                )
+                .into()
+            }
+        };
+
+        // Add RowIDGen before WatermarkFilter, so filtering always sees a valid row-id key.
+        if let Some(row_id_index) = row_id_index {
+            stream_plan = add_row_id_gen(stream_plan, row_id_index);
+        }
 
         // Add WatermarkFilter node.
         if !watermark_descs.is_empty() {
             stream_plan = StreamWatermarkFilter::new(stream_plan, watermark_descs).into();
         }
 
-        // Add RowIDGen node if needed.
-        if let Some(row_id_index) = row_id_index {
-            match kind {
-                PrimaryKeyKind::UserDefinedPrimaryKey => {
-                    unreachable!()
-                }
-                PrimaryKeyKind::NonAppendOnlyRowIdPk | PrimaryKeyKind::AppendOnlyRowIdPk => {
-                    stream_plan = StreamRowIdGen::new_with_dist(
-                        stream_plan,
-                        row_id_index,
-                        Distribution::HashShard(vec![row_id_index]),
-                    )
-                    .into();
-                }
-            }
-        }
-
         let conflict_behavior = on_conflict.to_behavior(append_only, row_id_index.is_some())?;
 
         if let ConflictBehavior::IgnoreConflict = conflict_behavior
-            && version_column_index.is_some()
+            && !version_column_indices.is_empty()
         {
             Err(ErrorCode::InvalidParameterValue(
                 "The with version column syntax cannot be used with the ignore behavior of on conflict".to_owned(),
@@ -919,8 +1040,27 @@ impl LogicalPlanRoot {
         // Determine if the table should be refreshable based on the connector type
         let refreshable = source_catalog
             .as_ref()
-            .map(|catalog| catalog.with_properties.is_refreshable_connector())
+            .map(|catalog| {
+                catalog.with_properties.is_batch_connector() || {
+                    matches!(
+                        catalog
+                            .refresh_mode
+                            .as_ref()
+                            .map(|refresh_mode| refresh_mode.refresh_mode),
+                        Some(Some(RefreshMode::FullReload(_)))
+                    )
+                }
+            })
             .unwrap_or(false);
+
+        // Validate that refreshable tables have a user-defined primary key (i.e., does not have rowid)
+        if refreshable && row_id_index.is_some() {
+            return Err(crate::error::ErrorCode::BindError(
+                "Refreshable tables must have a PRIMARY KEY. Please define a primary key for the table."
+                    .to_owned(),
+            )
+            .into());
+        }
 
         StreamMaterialize::create_for_table(
             stream_plan,
@@ -932,8 +1072,9 @@ impl LogicalPlanRoot {
             columns,
             definition,
             conflict_behavior,
-            version_column_index,
+            version_column_indices,
             pk_column_indices,
+            ttl_watermark_indices,
             row_id_index,
             version,
             retention_seconds,
@@ -951,9 +1092,10 @@ impl LogicalPlanRoot {
         mv_name: String,
         definition: String,
         emit_on_window_close: bool,
+        backfill_type: BackfillType,
     ) -> Result<StreamMaterialize> {
         let cardinality = self.compute_cardinality();
-        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, true)?;
+        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
         StreamMaterialize::create(
             stream_plan,
             mv_name,
@@ -976,7 +1118,8 @@ impl LogicalPlanRoot {
         retention_seconds: Option<NonZeroU32>,
     ) -> Result<StreamMaterialize> {
         let cardinality = self.compute_cardinality();
-        let stream_plan = self.gen_optimized_stream_plan(false, false)?;
+        let backfill_type = self.derive_backfill_type(false);
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
 
         StreamMaterialize::create(
             stream_plan,
@@ -990,8 +1133,33 @@ impl LogicalPlanRoot {
         )
     }
 
+    pub fn gen_vector_index_plan(
+        self,
+        index_name: String,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        definition: String,
+        retention_seconds: Option<NonZeroU32>,
+        vector_index_info: PbVectorIndexInfo,
+    ) -> Result<StreamVectorIndexWrite> {
+        let cardinality = self.compute_cardinality();
+        let backfill_type = self.derive_backfill_type(false);
+        let stream_plan = self.gen_optimized_stream_plan(false, backfill_type)?;
+
+        StreamVectorIndexWrite::create(
+            stream_plan,
+            index_name,
+            database_id,
+            schema_id,
+            definition,
+            cardinality,
+            retention_seconds,
+            vector_index_info,
+        )
+    }
+
     /// Optimize and generate a create sink plan.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn gen_sink_plan(
         self,
         sink_name: String,
@@ -1001,37 +1169,64 @@ impl LogicalPlanRoot {
         db_name: String,
         sink_from_table_name: String,
         format_desc: Option<SinkFormatDesc>,
-        without_backfill: bool,
+        without_snapshot: bool,
+        since_timestamp: bool,
+        is_iceberg_engine_internal: bool,
         target_table: Option<Arc<TableCatalog>>,
         partition_info: Option<PartitionComputeInfo>,
         user_specified_columns: bool,
         auto_refresh_schema_from_table: Option<Arc<TableCatalog>>,
     ) -> Result<StreamSink> {
-        let stream_scan_type = if without_backfill {
-            StreamScanType::UpstreamOnly
-        } else if target_table.is_none() && self.should_use_snapshot_backfill() {
+        let backfill_type = if since_timestamp {
+            assert!(
+                target_table.is_none(),
+                "should not allow since_timestamp for sink-into-table"
+            );
+            if is_iceberg_engine_internal {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "since_timestamp is not allowed for this sink".to_owned(),
+                )
+                .into());
+            }
+            BackfillType::SnapshotBackfillSinceTimestamp
+        } else if without_snapshot {
+            BackfillType::UpstreamOnlySink
+        } else if target_table.is_none()
+            && !is_iceberg_engine_internal
+            && self.should_use_snapshot_backfill()
+            && {
+                if auto_refresh_schema_from_table.is_some() {
+                    self.plan.ctx().session_ctx().notice_to_user("Auto schema change only support for ArrangementBackfill. Switched to use ArrangementBackfill");
+                    false
+                } else {
+                    true
+                }
+            }
+        {
+            assert!(
+                target_table.is_none(),
+                "should not allow snapshot backfill for sink-into-table"
+            );
             // Snapshot backfill on sink-into-table is not allowed
-            StreamScanType::SnapshotBackfill
-        } else if self.should_use_arrangement_backfill() {
-            StreamScanType::ArrangementBackfill
+            BackfillType::SnapshotBackfill
         } else {
-            StreamScanType::Backfill
+            BackfillType::ArrangementBackfill
         };
         if auto_refresh_schema_from_table.is_some()
-            && stream_scan_type != StreamScanType::ArrangementBackfill
+            && backfill_type != BackfillType::ArrangementBackfill
         {
             return Err(ErrorCode::InvalidInputSyntax(format!(
                 "auto schema change only support for ArrangementBackfill, but got: {:?}",
-                stream_scan_type
+                backfill_type
             ))
             .into());
         }
-        let stream_plan =
-            self.gen_optimized_stream_plan_inner(emit_on_window_close, stream_scan_type)?;
+        let stream_plan = self.gen_optimized_stream_plan(emit_on_window_close, backfill_type)?;
         let target_columns_to_plan_mapping = target_table.as_ref().map(|t| {
             let columns = t.columns_without_rw_timestamp();
             stream_plan.target_columns_to_plan_mapping(&columns, user_specified_columns)
         });
+
         StreamSink::create(
             stream_plan,
             sink_name,
@@ -1046,35 +1241,37 @@ impl LogicalPlanRoot {
             auto_refresh_schema_from_table,
         )
     }
-}
 
-impl<P: PlanPhase> PlanRoot<P> {
-    pub fn should_use_arrangement_backfill(&self) -> bool {
+    pub fn should_use_snapshot_backfill(&self) -> bool {
         let ctx = self.plan.ctx();
         let session_ctx = ctx.session_ctx();
-        let arrangement_backfill_enabled = session_ctx
+        let use_snapshot_backfill = session_ctx
             .env()
             .streaming_config()
             .developer
-            .enable_arrangement_backfill;
-        arrangement_backfill_enabled && session_ctx.config().streaming_use_arrangement_backfill()
+            .enable_snapshot_backfill
+            && session_ctx.config().streaming_use_snapshot_backfill();
+        if use_snapshot_backfill {
+            if let Some(warning_msg) = self.plan.forbid_snapshot_backfill() {
+                self.plan.ctx().session_ctx().notice_to_user(warning_msg);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
     }
+}
 
-    pub fn should_use_snapshot_backfill(&self) -> bool {
-        self.plan
-            .ctx()
-            .session_ctx()
-            .config()
-            .streaming_use_snapshot_backfill()
-    }
-
+impl<P: PlanPhase> PlanRoot<P> {
     /// used when the plan has a target relation such as DML and sink into table, return the mapping from table's columns to the plan's schema
     pub fn target_columns_to_plan_mapping(
         &self,
         tar_cols: &[ColumnCatalog],
         user_specified_columns: bool,
     ) -> Vec<Option<usize>> {
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         let visible_cols: Vec<(usize, String)> = self
             .out_fields
             .ones()
@@ -1102,28 +1299,41 @@ impl<P: PlanPhase> PlanRoot<P> {
     }
 }
 
-fn find_version_column_index(
+fn find_version_column_indices(
     column_catalog: &Vec<ColumnCatalog>,
-    version_column_name: String,
-) -> Result<Option<usize>> {
-    for (index, column) in column_catalog.iter().enumerate() {
-        if column.column_desc.name == version_column_name {
-            if let &DataType::Jsonb
-            | &DataType::List(_)
-            | &DataType::Struct(_)
-            | &DataType::Bytea
-            | &DataType::Boolean = column.data_type()
-            {
-                Err(ErrorCode::InvalidParameterValue(
-                    "The specified version column data type is invalid.".to_owned(),
-                ))?
+    version_column_names: Vec<String>,
+) -> Result<Vec<usize>> {
+    let mut indices = Vec::new();
+    for version_column_name in version_column_names {
+        let mut found = false;
+        for (index, column) in column_catalog.iter().enumerate() {
+            if column.column_desc.name == version_column_name {
+                if let &DataType::Jsonb
+                | &DataType::List(_)
+                | &DataType::Struct(_)
+                | &DataType::Bytea
+                | &DataType::Boolean = column.data_type()
+                {
+                    return Err(ErrorCode::InvalidInputSyntax(format!(
+                        "Version column {} must be of a comparable data type",
+                        version_column_name
+                    ))
+                    .into());
+                }
+                indices.push(index);
+                found = true;
+                break;
             }
-            return Ok(Some(index));
+        }
+        if !found {
+            return Err(ErrorCode::InvalidInputSyntax(format!(
+                "Version column {} not found",
+                version_column_name
+            ))
+            .into());
         }
     }
-    Err(ErrorCode::InvalidParameterValue(
-        "The specified version column name is not in the current columns.".to_owned(),
-    ))?
+    Ok(indices)
 }
 
 fn const_eval_exprs<C: ConventionMarker>(plan: PlanRef<C>) -> Result<PlanRef<C>> {
@@ -1153,7 +1363,7 @@ fn exist_and_no_exchange_before(
     plan: &BatchPlanRef,
     is_candidate: fn(&BatchPlanRef) -> bool,
 ) -> bool {
-    if plan.node_type() == PlanNodeType::BatchExchange {
+    if plan.node_type() == BatchPlanNodeType::BatchExchange {
         return false;
     }
     is_candidate(plan)
@@ -1163,68 +1373,55 @@ fn exist_and_no_exchange_before(
             .any(|input| exist_and_no_exchange_before(input, is_candidate))
 }
 
+impl BatchPlanRef {
+    fn is_user_table_scan(&self) -> bool {
+        self.node_type() == BatchPlanNodeType::BatchSeqScan
+            || self.node_type() == BatchPlanNodeType::BatchLogSeqScan
+            || self.node_type() == BatchPlanNodeType::BatchVectorSearch
+    }
+
+    fn is_source_scan(&self) -> bool {
+        self.node_type() == BatchPlanNodeType::BatchSource
+            || self.node_type() == BatchPlanNodeType::BatchKafkaScan
+            || self.node_type() == BatchPlanNodeType::BatchIcebergScan
+    }
+
+    fn is_insert(&self) -> bool {
+        self.node_type() == BatchPlanNodeType::BatchInsert
+    }
+
+    fn is_update(&self) -> bool {
+        self.node_type() == BatchPlanNodeType::BatchUpdate
+    }
+
+    fn is_delete(&self) -> bool {
+        self.node_type() == BatchPlanNodeType::BatchDelete
+    }
+}
+
 /// As we always run the root stage locally, for some plan in root stage which need to execute in
 /// compute node we insert an additional exhchange before it to avoid to include it in the root
 /// stage.
 ///
 /// Returns `true` if we must insert an additional exchange to ensure this.
 fn require_additional_exchange_on_root_in_distributed_mode(plan: BatchPlanRef) -> bool {
-    fn is_user_table(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchSeqScan
-    }
-
-    fn is_log_table(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchLogSeqScan
-    }
-
-    fn is_source(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchSource
-            || plan.node_type() == PlanNodeType::BatchKafkaScan
-            || plan.node_type() == PlanNodeType::BatchIcebergScan
-    }
-
-    fn is_insert(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchInsert
-    }
-
-    fn is_update(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchUpdate
-    }
-
-    fn is_delete(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchDelete
-    }
-
     assert_eq!(plan.distribution(), &Distribution::Single);
-    exist_and_no_exchange_before(&plan, is_user_table)
-        || exist_and_no_exchange_before(&plan, is_source)
-        || exist_and_no_exchange_before(&plan, is_insert)
-        || exist_and_no_exchange_before(&plan, is_update)
-        || exist_and_no_exchange_before(&plan, is_delete)
-        || exist_and_no_exchange_before(&plan, is_log_table)
+    exist_and_no_exchange_before(&plan, |plan| {
+        plan.is_user_table_scan()
+            || plan.is_source_scan()
+            || plan.is_insert()
+            || plan.is_update()
+            || plan.is_delete()
+    })
 }
 
 /// The purpose is same as `require_additional_exchange_on_root_in_distributed_mode`. We separate
 /// them for the different requirement of plan node in different execute mode.
 fn require_additional_exchange_on_root_in_local_mode(plan: BatchPlanRef) -> bool {
-    fn is_user_table(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchSeqScan
-    }
-
-    fn is_source(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchSource
-            || plan.node_type() == PlanNodeType::BatchKafkaScan
-            || plan.node_type() == PlanNodeType::BatchIcebergScan
-    }
-
-    fn is_insert(plan: &BatchPlanRef) -> bool {
-        plan.node_type() == PlanNodeType::BatchInsert
-    }
-
     assert_eq!(plan.distribution(), &Distribution::Single);
-    exist_and_no_exchange_before(&plan, is_user_table)
-        || exist_and_no_exchange_before(&plan, is_source)
-        || exist_and_no_exchange_before(&plan, is_insert)
+    exist_and_no_exchange_before(&plan, |plan| {
+        plan.is_user_table_scan() || plan.is_source_scan() || plan.is_insert()
+    })
 }
 
 #[cfg(test)]
@@ -1234,7 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_as_subplan() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let values = LogicalValues::new(
             vec![],
             Schema::new(vec![

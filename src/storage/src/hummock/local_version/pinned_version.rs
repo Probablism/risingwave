@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::iter::empty;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use auto_enums::auto_enum;
-use parking_lot::RwLock;
 use risingwave_common::catalog::TableId;
-use risingwave_hummock_sdk::change_log::TableChangeLogCommon;
+use risingwave_common::log::LogSuppressor;
 use risingwave_hummock_sdk::level::{Level, Levels};
-use risingwave_hummock_sdk::sstable_info::SstableInfo;
 use risingwave_hummock_sdk::version::{HummockVersion, LocalHummockVersion};
 use risingwave_hummock_sdk::{CompactionGroupId, HummockVersionId, INVALID_VERSION_ID};
 use risingwave_rpc_client::HummockMetaClient;
@@ -70,7 +68,15 @@ impl Drop for PinnedVersionGuard {
             .send(PinVersionAction::Unpin(self.version_id))
             .is_err()
         {
-            tracing::warn!("failed to send req unpin version id: {}", self.version_id);
+            static LOG_SUPPRESSOR: LazyLock<LogSuppressor> =
+                LazyLock::new(|| LogSuppressor::per_second(1));
+            if let Ok(suppressed_count) = LOG_SUPPRESSOR.check() {
+                tracing::warn!(
+                    suppressed_count,
+                    version_id = %self.version_id,
+                    "failed to send req unpin"
+                );
+            }
         }
     }
 }
@@ -79,7 +85,6 @@ impl Drop for PinnedVersionGuard {
 pub struct PinnedVersion {
     version: Arc<LocalHummockVersion>,
     guard: Arc<PinnedVersionGuard>,
-    table_change_log: Arc<RwLock<HashMap<TableId, TableChangeLogCommon<SstableInfo>>>>,
 }
 
 impl Deref for PinnedVersion {
@@ -96,13 +101,12 @@ impl PinnedVersion {
         pinned_version_manager_tx: UnboundedSender<PinVersionAction>,
     ) -> Self {
         let version_id = version.id;
-        let (local_version, table_id_to_change_logs) = version.split_change_log();
+        let local_version = LocalHummockVersion::from(version);
         PinnedVersion {
             guard: Arc::new(PinnedVersionGuard::new(
                 version_id,
                 pinned_version_manager_tx,
             )),
-            table_change_log: Arc::new(RwLock::new(table_id_to_change_logs)),
             version: Arc::new(local_version),
         }
     }
@@ -118,13 +122,12 @@ impl PinnedVersion {
             return None;
         }
         let version_id = version.id;
-        let (local_version, table_id_to_change_logs) = version.split_change_log();
+        let local_version = LocalHummockVersion::from(version);
         Some(PinnedVersion {
             guard: Arc::new(PinnedVersionGuard::new(
                 version_id,
                 self.guard.pinned_version_manager_tx.clone(),
             )),
-            table_change_log: Arc::new(RwLock::new(table_id_to_change_logs)),
             version: Arc::new(local_version),
         })
     }
@@ -148,7 +151,6 @@ impl PinnedVersion {
                 version_id,
                 self.guard.pinned_version_manager_tx.clone(),
             )),
-            table_change_log: self.table_change_log.clone(),
             version: Arc::new(version),
         })
     }
@@ -189,19 +191,6 @@ impl PinnedVersion {
             }
             None => empty(),
         }
-    }
-
-    pub fn table_change_log_read_lock(
-        &self,
-    ) -> parking_lot::RwLockReadGuard<'_, HashMap<TableId, TableChangeLogCommon<SstableInfo>>> {
-        self.table_change_log.read()
-    }
-
-    pub fn table_change_log_write_lock(
-        &self,
-    ) -> parking_lot::RwLockWriteGuard<'_, HashMap<TableId, TableChangeLogCommon<SstableInfo>>>
-    {
-        self.table_change_log.write()
     }
 }
 

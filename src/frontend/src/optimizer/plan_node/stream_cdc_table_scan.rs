@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +17,9 @@ use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::{ColumnCatalog, Field};
 use risingwave_common::types::DataType;
 use risingwave_common::util::sort_util::OrderType;
+use risingwave_connector::source::cdc::normalize_simple_postgres_quoted_table_name;
 use risingwave_pb::stream_plan::PbStreamNode;
-use risingwave_pb::stream_plan::stream_node::PbNodeBody;
+use risingwave_pb::stream_plan::stream_node::{PbNodeBody, PbStreamKind};
 
 use super::stream::prelude::*;
 use super::utils::{Distill, childless_record};
@@ -46,7 +47,7 @@ impl StreamCdcTableScan {
         let base = PlanBase::new_stream_with_core(
             &core,
             distribution,
-            core.append_only(),
+            StreamKind::Retract,
             false,
             core.watermark_columns(),
             core.columns_monotonicity(),
@@ -62,9 +63,14 @@ impl StreamCdcTableScan {
         &self.core
     }
 
-    /// Build catalog for cdc backfill state
+    /// Build catalog for cdc backfill state.
+    ///
+    /// For non-parallelized cdc backfill:
     /// Right now we only persist whether the backfill is finished and the corresponding cdc offset
     /// schema: | `split_id` | `pk...` | `backfill_finished` | `row_count` | `cdc_offset` |
+    ///
+    /// For parallelized cdc backfill:
+    /// schema: | `split_id` | `pk...` | `backfill_finished` | `row_count` | `cdc_offset_low` | `cdc_offset_high` |
     pub fn build_backfill_state_catalog(
         &self,
         state: &mut BuildFragmentGraphState,
@@ -78,6 +84,8 @@ impl StreamCdcTableScan {
             catalog_builder.add_column(&Field::with_name(DataType::Boolean, "backfill_finished"));
             // `row_count` column, the number of rows read from snapshot
             catalog_builder.add_column(&Field::with_name(DataType::Int64, "row_count"));
+            catalog_builder.add_column(&Field::with_name(DataType::Jsonb, "cdc_offset_low"));
+            catalog_builder.add_column(&Field::with_name(DataType::Jsonb, "cdc_offset_high"));
             catalog_builder
                 .build(vec![], 1)
                 .with_id(state.gen_table_id_wrapped())
@@ -177,7 +185,7 @@ impl StreamCdcTableScan {
             .to_internal_table_prost();
 
         // We need to pass the id of upstream source job here
-        let upstream_source_id = self.core.cdc_table_desc.source_id.table_id;
+        let upstream_source_id = self.core.cdc_table_desc.source_id;
 
         // filter upstream source chunk by the value of `_rw_table_name` column
         let filter_expr =
@@ -186,7 +194,7 @@ impl StreamCdcTableScan {
         let filter_operator_id = self.core.ctx.next_plan_node_id();
         // The filter node receive chunks in `(payload, _rw_offset, _rw_table_name)` schema
         let filter_stream_node = StreamNode {
-            operator_id: filter_operator_id.0 as _,
+            operator_id: filter_operator_id.to_stream_node_operator_id(),
             input: vec![
                 // The merge node body will be filled by the `ActorBuilder` on the meta service.
                 PbStreamNode {
@@ -198,7 +206,7 @@ impl StreamCdcTableScan {
                 },
             ],
             stream_key: vec![], // not used
-            append_only: true,
+            stream_kind: PbStreamKind::AppendOnly as _,
             identity: "StreamCdcFilter".to_owned(),
             fields: cdc_source_schema.clone(),
             node_body: Some(PbNodeBody::CdcFilter(Box::new(CdcFilterNode {
@@ -223,12 +231,12 @@ impl StreamCdcTableScan {
         };
         // Add a simple exchange node between filter and stream scan
         let exchange_stream_node = StreamNode {
-            operator_id: exchange_operator_id.0 as _,
+            operator_id: exchange_operator_id.to_stream_node_operator_id(),
             input: vec![filter_stream_node],
             stream_key: vec![], // not used
-            append_only: true,
+            stream_kind: PbStreamKind::AppendOnly as _,
             identity: "Exchange".to_owned(),
-            fields: cdc_source_schema.clone(),
+            fields: cdc_source_schema,
             node_body: Some(PbNodeBody::Exchange(Box::new(ExchangeNode {
                 strategy: Some(strategy),
             }))),
@@ -263,7 +271,7 @@ impl StreamCdcTableScan {
 
         let options = self.core.options.to_proto();
         let stream_scan_body = PbNodeBody::StreamCdcScan(Box::new(StreamCdcScanNode {
-            table_id: upstream_source_id,
+            table_id: upstream_source_id.as_cdc_table_id(),
             upstream_column_ids,
             output_indices,
             // The table desc used by backfill executor
@@ -280,25 +288,50 @@ impl StreamCdcTableScan {
             input: vec![exchange_stream_node],
             node_body: Some(stream_scan_body),
             stream_key,
-            operator_id: self.base.id().0 as u64,
+            operator_id: self.base.id().to_stream_node_operator_id(),
             identity: self.distill_to_string(),
-            append_only: self.append_only(),
+            stream_kind: self.stream_kind().to_protobuf() as i32,
         })
     }
 
     // The filter node receive input chunks in `(payload, _rw_offset, _rw_table_name)` schema
     pub fn build_cdc_filter_expr(cdc_table_name: &str) -> ExprImpl {
-        // filter by the `_rw_table_name` column
-        FunctionCall::new(
-            ExprType::Equal,
-            vec![
-                InputRef::new(2, DataType::Varchar).into(),
-                ExprImpl::literal_varchar(cdc_table_name.into()),
-            ],
-        )
-        .unwrap()
-        .into()
+        let table_name_ref: ExprImpl = InputRef::new(2, DataType::Varchar).into();
+        let mut filter_expr = build_cdc_table_name_eq_expr(table_name_ref.clone(), cdc_table_name);
+
+        if let Some(compat_table_name) = normalize_simple_postgres_quoted_table_name(cdc_table_name)
+        {
+            // The left branch keeps matching the catalog/user-facing table name stored in
+            // `ExternalTableDesc`, e.g. `public."TableName"`. The right branch matches the
+            // Debezium runtime routing key carried in `_rw_table_name`, e.g. `public.TableName`.
+            // See `DbzChangeEventConsumer` for deriving the runtime table name from Debezium
+            // topics, and `DebeziumCdcMeta::extract_table_name` for how `_rw_table_name` is
+            // populated from that runtime name.
+            filter_expr = FunctionCall::new(
+                ExprType::Or,
+                vec![
+                    filter_expr,
+                    build_cdc_table_name_eq_expr(table_name_ref, &compat_table_name),
+                ],
+            )
+            .unwrap()
+            .into();
+        }
+
+        filter_expr
     }
+}
+
+fn build_cdc_table_name_eq_expr(table_name_ref: ExprImpl, cdc_table_name: &str) -> ExprImpl {
+    FunctionCall::new(
+        ExprType::Equal,
+        vec![
+            table_name_ref,
+            ExprImpl::literal_varchar(cdc_table_name.into()),
+        ],
+    )
+    .unwrap()
+    .into()
 }
 
 impl ExprRewritable<Stream> for StreamCdcTableScan {
@@ -365,5 +398,25 @@ mod tests {
             filter_expr.eval_row(&row3).await.unwrap(),
             Some(ScalarImpl::Bool(true))
         )
+    }
+
+    #[tokio::test]
+    async fn test_cdc_filter_expr_postgres_quoted_table_name_compat() {
+        let row_with_unquoted_schema_table =
+            OwnedRow::new(vec![None, None, Some("public.QuotedNoteE2e".into())]);
+        let row_with_other_table = OwnedRow::new(vec![None, None, Some("public.other".into())]);
+
+        let filter_expr = StreamCdcTableScan::build_cdc_filter_expr(r#"public."QuotedNoteE2e""#);
+        assert_eq!(
+            filter_expr
+                .eval_row(&row_with_unquoted_schema_table)
+                .await
+                .unwrap(),
+            Some(ScalarImpl::Bool(true))
+        );
+        assert_eq!(
+            filter_expr.eval_row(&row_with_other_table).await.unwrap(),
+            Some(ScalarImpl::Bool(false))
+        );
     }
 }

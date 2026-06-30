@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -53,6 +53,17 @@ impl LogicalFilter {
         let core = generic::Filter { predicate, input };
         let base = PlanBase::new_logical_with_core(&core);
         LogicalFilter { base, core }
+    }
+
+    pub fn check_stream_predicate(predicate: &Condition) -> Result<()> {
+        if predicate.conjunctions.iter().any(|cond| cond.has_now()) {
+            bail!(
+                "Conditions containing now must be in the form of `input_expr cmp now_expr` or \
+                `now_expr cmp input_expr`, where `input_expr` references a column and contains \
+                no `now()`, and `now_expr` is a non-decreasing expression contains `now()`."
+            );
+        }
+        Ok(())
     }
 
     /// Create a `LogicalFilter` unless the predicate is always true
@@ -198,13 +209,7 @@ impl ToStream for LogicalFilter {
         let new_input = self.input().to_stream(ctx)?;
 
         let predicate = self.predicate();
-        if predicate.conjunctions.iter().any(|cond| cond.has_now()) {
-            bail!(
-                "Conditions containing now must be in the form of `input_expr cmp now_expr` or \
-                `now_expr cmp input_expr`, where `input_expr` references a column and contains \
-                no `now()`, and `now_expr` is a non-decreasing expression contains `now()`."
-            );
-        }
+        Self::check_stream_predicate(predicate)?;
         let core = self.core.clone_with_input(new_input);
         Ok(StreamFilter::new(core).into())
     }
@@ -216,6 +221,12 @@ impl ToStream for LogicalFilter {
         let (input, input_col_change) = self.input().logical_rewrite_for_stream(ctx)?;
         let (filter, out_col_change) = self.rewrite_with_input(input, input_col_change);
         Ok((filter.into(), out_col_change))
+    }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        self.input()
+            .try_better_locality(columns)
+            .map(|better_input| self.clone_with_input(better_input).into())
     }
 }
 
@@ -246,7 +257,7 @@ mod tests {
     ///     TableScan(v2, v3)
     /// ```
     async fn test_prune_filter() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(DataType::Int32, "v1"),
             Field::with_name(DataType::Int32, "v2"),
@@ -313,7 +324,7 @@ mod tests {
     ///     TableScan(v1, v2)
     /// ```
     async fn test_prune_filter_with_order_required() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(DataType::Int32, "v1"),
             Field::with_name(DataType::Int32, "v2"),
@@ -380,7 +391,7 @@ mod tests {
     ///     TableScan(v2, v3)
     /// ```
     async fn test_prune_filter_no_project() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let ty = DataType::Int32;
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
@@ -438,7 +449,7 @@ mod tests {
         // Condition: v1 = 0 AND v2 = v3
         // output: [v1, v2, v3, v4],
         // FD: v4 --> { v2, v3 }, {} --> v1, v2 --> v3, v3 --> v2
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(DataType::Int32, "v1"),
             Field::with_name(DataType::Int32, "v2"),

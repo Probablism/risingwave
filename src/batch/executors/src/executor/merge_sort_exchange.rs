@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,7 +48,6 @@ pub struct MergeSortExchangeExecutorImpl<CS> {
 }
 
 impl<CS: 'static + Send + CreateSource> MergeSortExchangeExecutorImpl<CS> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context: Arc<dyn BatchTaskContext>,
         column_orders: Arc<Vec<ColumnOrder>>,
@@ -110,7 +109,7 @@ impl<CS: 'static + Send + CreateSource> MergeSortExchangeExecutorImpl<CS> {
             sources,
             self.column_orders.clone(),
             self.schema,
-            format!("MergeSortExecutor{}", &self.task_id.task_id),
+            format!("MergeSortExecutor{}", self.task_id.task_id),
             self.chunk_size,
             self.mem_ctx,
         ));
@@ -146,7 +145,7 @@ impl BoxedExecutorBuilder for MergeSortExchangeExecutorBuilder {
         let column_orders = Arc::new(column_orders);
 
         let exchange_node = sort_merge_node.get_exchange()?;
-        let proto_sources: Vec<PbExchangeSource> = exchange_node.get_sources().to_vec();
+        let proto_sources: Vec<PbExchangeSource> = exchange_node.get_sources().clone();
         let source_creators =
             vec![DefaultCreateSource::new(source.context().client_pool()); proto_sources.len()];
         ensure!(!exchange_node.get_sources().is_empty());

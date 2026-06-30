@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ use prost::Message;
 use prost_reflect::{
     DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage, Value,
 };
+use risingwave_common::array::VECTOR_ITEM_TYPE;
 use risingwave_common::catalog::Schema;
 use risingwave_common::row::Row;
 use risingwave_common::types::{DataType, DatumRef, MapType, ScalarRefImpl, StructType};
@@ -142,11 +143,11 @@ impl MessageIndexes {
         const TAG_MESSAGE_NESTED: i32 = 3;
 
         let mut indexes = vec![];
-        let mut path = desc.path().array_chunks();
-        let &[tag, idx] = path.next().unwrap();
+        let mut path = desc.path().iter().copied().array_chunks();
+        let [tag, idx] = path.next().unwrap();
         assert_eq!(tag, TAG_FILE_MESSAGE);
         indexes.push(idx);
-        for &[tag, idx] in path {
+        for [tag, idx] in path {
             assert_eq!(tag, TAG_MESSAGE_NESTED);
             indexes.push(idx);
         }
@@ -174,7 +175,7 @@ impl MessageIndexes {
 /// * For `validate`, the inputs are (RisingWave type, ProtoBuf type).
 /// * For `encode`, the inputs are (RisingWave type, RisingWave data, ProtoBuf type).
 ///
-/// Thus we impl [`MaybeData`] for both [`()`] and [`ScalarRefImpl`].
+/// Thus we impl [`MaybeData`] for both `()` and [`ScalarRefImpl`].
 trait MaybeData: std::fmt::Debug {
     type Out;
 
@@ -388,8 +389,8 @@ fn on_field<D: MaybeData>(
             Kind::Message(pb) => maybe.on_struct(st, &pb)?,
             _ => return no_match_err(),
         },
-        DataType::List(elem) => match expect_list {
-            true => maybe.on_list(elem, proto_field)?,
+        DataType::List(lt) => match expect_list {
+            true => maybe.on_list(lt.elem(), proto_field)?,
             false => return no_match_err(),
         },
         // Group B: match between RisingWave types and ProtoBuf Well-Known types
@@ -458,7 +459,10 @@ fn on_field<D: MaybeData>(
                 return no_match_err();
             }
         }
-        DataType::Vector(_) => todo!("VECTOR_PLACEHOLDER"),
+        DataType::Vector(_) => match expect_list {
+            true => maybe.on_list(&VECTOR_ITEM_TYPE, proto_field)?,
+            false => return no_match_err(),
+        },
     };
 
     Ok(value)
@@ -502,7 +506,7 @@ mod tests {
                 ])),
                 "nested_message_field",
             ),
-            Field::with_name(DataType::List(DataType::Int32.into()), "repeated_int_field"),
+            Field::with_name(DataType::Int32.list(), "repeated_int_field"),
             Field::with_name(DataType::Timestamptz, "timestamp_field"),
             Field::with_name(
                 DataType::Map(MapType::from_kv(DataType::Varchar, DataType::Int32)),
@@ -576,8 +580,7 @@ mod tests {
             },
         ]);
 
-        let encoder =
-            ProtoEncoder::new(schema, None, descriptor.clone(), ProtoHeader::None).unwrap();
+        let encoder = ProtoEncoder::new(schema, None, descriptor, ProtoHeader::None).unwrap();
         let m = encoder.encode(row).unwrap();
         expect_test::expect![[r#"
             field: FieldDescriptor {
@@ -588,7 +591,9 @@ mod tests {
                 kind: double,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: F64(
+                    0.0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -607,7 +612,9 @@ mod tests {
                 kind: float,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: F32(
+                    0.0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -626,7 +633,9 @@ mod tests {
                 kind: int32,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: I32(
+                    0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -645,7 +654,9 @@ mod tests {
                 kind: int64,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: I64(
+                    0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -664,7 +675,9 @@ mod tests {
                 kind: sint32,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: I32(
+                    0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -683,7 +696,9 @@ mod tests {
                 kind: sfixed32,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: I32(
+                    0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -702,7 +717,9 @@ mod tests {
                 kind: sfixed64,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: I64(
+                    0,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -721,7 +738,9 @@ mod tests {
                 kind: bool,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Bool(
+                    false,
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -740,7 +759,9 @@ mod tests {
                 kind: string,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: String(
+                    "",
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -759,7 +780,9 @@ mod tests {
                 kind: bytes,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Bytes(
+                    b"",
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -778,7 +801,55 @@ mod tests {
                 kind: all_types.AllTypes.NestedMessage,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Message(
+                    DynamicMessage {
+                        desc: MessageDescriptor {
+                            name: "NestedMessage",
+                            full_name: "all_types.AllTypes.NestedMessage",
+                            is_map_entry: false,
+                            fields: [
+                                FieldDescriptor {
+                                    name: "id",
+                                    full_name: "all_types.AllTypes.NestedMessage.id",
+                                    json_name: "id",
+                                    number: 1,
+                                    kind: int32,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: I32(
+                                        0,
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                                FieldDescriptor {
+                                    name: "name",
+                                    full_name: "all_types.AllTypes.NestedMessage.name",
+                                    json_name: "name",
+                                    number: 2,
+                                    kind: string,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: String(
+                                        "",
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                            ],
+                            oneofs: [],
+                        },
+                        fields: DynamicMessageFieldSet {
+                            fields: {},
+                        },
+                    },
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -786,7 +857,7 @@ mod tests {
                 supports_presence: true,
             }
 
-            value: Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(1)), 2: Value(String(""))} } })
+            value: Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: I32(0), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: String(""), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(1)), 2: Value(String(""))} } })
 
             ==============================
             field: FieldDescriptor {
@@ -797,7 +868,9 @@ mod tests {
                 kind: int32,
                 cardinality: Repeated,
                 containing_oneof: None,
-                default_value: None,
+                default_value: List(
+                    [],
+                ),
                 is_group: false,
                 is_list: true,
                 is_map: false,
@@ -816,7 +889,9 @@ mod tests {
                 kind: all_types.AllTypes.MapFieldEntry,
                 cardinality: Repeated,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Map(
+                    {},
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: true,
@@ -838,7 +913,55 @@ mod tests {
                 kind: google.protobuf.Timestamp,
                 cardinality: Optional,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Message(
+                    DynamicMessage {
+                        desc: MessageDescriptor {
+                            name: "Timestamp",
+                            full_name: "google.protobuf.Timestamp",
+                            is_map_entry: false,
+                            fields: [
+                                FieldDescriptor {
+                                    name: "seconds",
+                                    full_name: "google.protobuf.Timestamp.seconds",
+                                    json_name: "seconds",
+                                    number: 1,
+                                    kind: int64,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: I64(
+                                        0,
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                                FieldDescriptor {
+                                    name: "nanos",
+                                    full_name: "google.protobuf.Timestamp.nanos",
+                                    json_name: "nanos",
+                                    number: 2,
+                                    kind: int32,
+                                    cardinality: Optional,
+                                    containing_oneof: None,
+                                    default_value: I32(
+                                        0,
+                                    ),
+                                    is_group: false,
+                                    is_list: false,
+                                    is_map: false,
+                                    is_packed: false,
+                                    supports_presence: false,
+                                },
+                            ],
+                            oneofs: [],
+                        },
+                        fields: DynamicMessageFieldSet {
+                            fields: {},
+                        },
+                    },
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: false,
@@ -846,7 +969,7 @@ mod tests {
                 supports_presence: true,
             }
 
-            value: Message(DynamicMessage { desc: MessageDescriptor { name: "Timestamp", full_name: "google.protobuf.Timestamp", is_map_entry: false, fields: [FieldDescriptor { name: "seconds", full_name: "google.protobuf.Timestamp.seconds", json_name: "seconds", number: 1, kind: int64, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "nanos", full_name: "google.protobuf.Timestamp.nanos", json_name: "nanos", number: 2, kind: int32, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {2: Value(I32(3000))} } })
+            value: Message(DynamicMessage { desc: MessageDescriptor { name: "Timestamp", full_name: "google.protobuf.Timestamp", is_map_entry: false, fields: [FieldDescriptor { name: "seconds", full_name: "google.protobuf.Timestamp.seconds", json_name: "seconds", number: 1, kind: int64, cardinality: Optional, containing_oneof: None, default_value: I64(0), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "nanos", full_name: "google.protobuf.Timestamp.nanos", json_name: "nanos", number: 2, kind: int32, cardinality: Optional, containing_oneof: None, default_value: I32(0), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {2: Value(I32(3000))} } })
 
             ==============================
             field: FieldDescriptor {
@@ -857,7 +980,9 @@ mod tests {
                 kind: all_types.AllTypes.MapStructFieldEntry,
                 cardinality: Repeated,
                 containing_oneof: None,
-                default_value: None,
+                default_value: Map(
+                    {},
+                ),
                 is_group: false,
                 is_list: false,
                 is_map: true,
@@ -866,8 +991,8 @@ mod tests {
             }
 
             value: Map({
-                String("a"): Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(1)), 2: Value(String("x"))} } }),
-                String("b"): Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: None, is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(2)), 2: Value(String("y"))} } }),
+                String("a"): Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: I32(0), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: String(""), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(1)), 2: Value(String("x"))} } }),
+                String("b"): Message(DynamicMessage { desc: MessageDescriptor { name: "NestedMessage", full_name: "all_types.AllTypes.NestedMessage", is_map_entry: false, fields: [FieldDescriptor { name: "id", full_name: "all_types.AllTypes.NestedMessage.id", json_name: "id", number: 1, kind: int32, cardinality: Optional, containing_oneof: None, default_value: I32(0), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }, FieldDescriptor { name: "name", full_name: "all_types.AllTypes.NestedMessage.name", json_name: "name", number: 2, kind: string, cardinality: Optional, containing_oneof: None, default_value: String(""), is_group: false, is_list: false, is_map: false, is_packed: false, supports_presence: false }], oneofs: [] }, fields: DynamicMessageFieldSet { fields: {1: Value(I32(2)), 2: Value(String("y"))} } }),
             })"#]].assert_eq(&format!("{}",
             m.message.fields().format_with("\n\n==============================\n", |(field,value),f| {
             f(&format!("field: {:#?}\n\nvalue: {}", field, print_proto(value)))
@@ -902,7 +1027,7 @@ mod tests {
         let message_descriptor = pool.get_message_by_name("all_types.AllTypes").unwrap();
 
         let schema = Schema::new(vec![Field::with_name(
-            DataType::List(DataType::List(DataType::Int32.into()).into()),
+            DataType::Int32.list().list(),
             "repeated_int_field",
         )]);
 
@@ -920,7 +1045,7 @@ mod tests {
         );
 
         let schema = Schema::new(vec![Field::with_name(
-            DataType::List(DataType::Int32.into()),
+            DataType::Int32.list(),
             "repeated_int_field",
         )]);
         let row = OwnedRow::new(vec![Some(ScalarImpl::List(ListValue::from_iter([

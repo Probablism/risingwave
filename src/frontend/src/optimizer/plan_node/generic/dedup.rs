@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,7 +39,7 @@ impl<PlanRef: GenericPlanRef> Dedup<PlanRef> {
         debug_assert!(
             dedup_cols.iter().all(|&idx| idx < input.schema().len()),
             "Invalid dedup keys {:?} input schema size = {}",
-            &dedup_cols,
+            dedup_cols,
             input.schema().len()
         );
         Dedup { input, dedup_cols }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +21,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
 pub use ahash::RandomState;
-use hashbrown::HashTable;
-use hashbrown::hash_table::Entry;
+use hashbrown0_14 as _;
+use hashbrown0_16::HashTable;
+use hashbrown0_16::hash_table::Entry;
 
 use crate::sequence::{AtomicSequence, Sequence, Sequencer};
 
@@ -167,7 +168,7 @@ where
                         },
                         self.alloc.clone(),
                     );
-                    let ptr = NonNull::new_unchecked(Box::into_raw(entry));
+                    let ptr = NonNull::new_unchecked(Box::into_raw_with_allocator(entry).0);
                     v.insert(ptr);
                     self.attach(ptr);
                     None

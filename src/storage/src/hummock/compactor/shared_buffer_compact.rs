@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,27 +25,25 @@ use futures::future::try_join;
 use futures::{FutureExt, StreamExt, stream};
 use itertools::Itertools;
 use risingwave_common::catalog::TableId;
-use risingwave_hummock_sdk::key::{EPOCH_LEN, FullKey, FullKeyTracker, UserKey};
+use risingwave_hummock_sdk::key::{EPOCH_LEN, FullKey};
 use risingwave_hummock_sdk::key_range::KeyRange;
-use risingwave_hummock_sdk::{EpochWithGap, LocalSstableInfo};
-use risingwave_pb::hummock::compact_task;
+use risingwave_hummock_sdk::{EpochWithGap, KeyComparator, LocalSstableInfo};
+use risingwave_pb::hummock::{PbSstableFilterLayout, PbSstableFilterType};
 use thiserror_ext::AsReport;
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::compaction_catalog_manager::{CompactionCatalogAgentRef, CompactionCatalogManagerRef};
 use crate::hummock::compactor::compaction_filter::DummyCompactionFilter;
+use crate::hummock::compactor::compaction_utils::{
+    blocked_xor_filter_key_count_threshold, estimate_output_key_count_by_size,
+};
 use crate::hummock::compactor::context::{CompactorContext, await_tree_key};
 use crate::hummock::compactor::{CompactOutput, Compactor, check_flush_result};
 use crate::hummock::event_handler::uploader::UploadTaskOutput;
 use crate::hummock::iterator::{Forward, HummockIterator, MergeIterator, UserIterator};
-use crate::hummock::shared_buffer::shared_buffer_batch::{
-    SharedBufferBatch, SharedBufferBatchInner, SharedBufferBatchOldValues, SharedBufferKeyEntry,
-    VersionedSharedBufferValue,
-};
-use crate::hummock::utils::MemoryTracker;
 use crate::hummock::{
-    BlockedXor16FilterBuilder, CachePolicy, GetObjectId, HummockError, HummockResult,
-    ObjectIdManagerRef, SstableBuilderOptions,
+    CachePolicy, GetObjectId, HummockError, HummockResult, ObjectIdManagerRef,
+    SstableBuilderOptions,
 };
 use crate::mem_table::ImmutableMemtable;
 use crate::opts::StorageOpts;
@@ -154,11 +152,8 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
         assert!(payload.iter().all(|imm| imm.has_old_value()));
     }
     // Local memory compaction looks at all key ranges.
-    let existing_table_ids: HashSet<u32> = payload
-        .iter()
-        .map(|imm| imm.table_id.table_id)
-        .dedup()
-        .collect();
+    let existing_table_ids: HashSet<TableId> =
+        payload.iter().map(|imm| imm.table_id).dedup().collect();
     assert!(!existing_table_ids.is_empty());
 
     let compaction_catalog_agent_ref = compaction_catalog_manager_ref
@@ -168,7 +163,7 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
         .table_ids()
         .collect::<HashSet<_>>();
     payload.retain(|imm| {
-        let ret = existing_table_ids.contains(&imm.table_id.table_id);
+        let ret = existing_table_ids.contains(&imm.table_id);
         if !ret {
             error!(
                 "can not find table {:?}, it may be removed by meta-service",
@@ -179,13 +174,28 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
     });
 
     let total_key_count = payload.iter().map(|imm| imm.key_count()).sum::<usize>();
-    let (splits, sub_compaction_sstable_size, table_vnode_partition) =
+    let (splits, sub_compaction_sstable_size, table_vnode_partition, compact_data_size) =
         generate_splits(&payload, &existing_table_ids, context.storage_opts.as_ref());
     let parallelism = splits.len();
     let mut compact_success = true;
     let mut output_ssts = Vec::with_capacity(parallelism);
     let mut compaction_futures = vec![];
-    let use_block_based_filter = BlockedXor16FilterBuilder::is_kv_count_too_large(total_key_count);
+    // Shared buffer compaction always goes to L0. Use a blocked filter when kv_count is large.
+    // Use None to apply the default threshold since shared buffer flush doesn't have a CompactTask.
+    let estimated_output_key_count = estimate_output_key_count_by_size(
+        total_key_count as u64,
+        compact_data_size,
+        sub_compaction_sstable_size as usize,
+    );
+    let sstable_filter_layout =
+        if risingwave_hummock_sdk::filter_utils::should_use_blocked_xor_filter_by_kv_count(
+            estimated_output_key_count as u64,
+            None,
+        ) {
+            PbSstableFilterLayout::Blocked
+        } else {
+            PbSstableFilterLayout::Plain
+        };
 
     for (split_index, key_range) in splits.into_iter().enumerate() {
         let compactor = SharedBufferCompactRunner::new(
@@ -193,8 +203,9 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
             key_range,
             context.clone(),
             sub_compaction_sstable_size as usize,
+            estimated_output_key_count,
             table_vnode_partition.clone(),
-            use_block_based_filter,
+            sstable_filter_layout,
             object_id_manager.clone(),
         );
         let mut forward_iters = Vec::with_capacity(payload.len());
@@ -214,8 +225,7 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
                         "Compact Shared Buffer: {:?}",
                         payload
                             .iter()
-                            .flat_map(|imm| imm.epochs().iter())
-                            .copied()
+                            .map(|imm| imm.epoch())
                             .collect::<BTreeSet<_>>()
                     ),
                 )
@@ -279,7 +289,7 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
             let compaction_executor = context.compaction_executor.clone();
             let mut forward_iters = Vec::with_capacity(payload.len());
             for imm in &payload {
-                if !existing_table_ids.contains(&imm.table_id.table_id) {
+                if !existing_table_ids.contains(&imm.table_id) {
                     continue;
                 }
                 forward_iters.push(imm.clone().into_forward_iter());
@@ -295,7 +305,6 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
             compaction_executor.spawn(async move {
                 match check_flush_result(
                     left_iter,
-                    Vec::from_iter(existing_table_ids.iter().cloned()),
                     sst_infos,
                     context,
                 )
@@ -320,155 +329,15 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
     }
 }
 
-/// Merge multiple batches into a larger one
-pub async fn merge_imms_in_memory(
-    table_id: TableId,
-    imms: Vec<ImmutableMemtable>,
-    memory_tracker: Option<MemoryTracker>,
-) -> ImmutableMemtable {
-    let mut epochs = vec![];
-    let mut merged_size = 0;
-    assert!(imms.iter().rev().map(|imm| imm.batch_id()).is_sorted());
-    let max_imm_id = imms[0].batch_id();
-
-    let has_old_value = imms[0].has_old_value();
-    // TODO: make sure that the corner case on switch_op_consistency is handled
-    // If the imm of a table id contains old value, all other imm of the same table id should have old value
-    assert!(imms.iter().all(|imm| imm.has_old_value() == has_old_value));
-
-    let (old_value_size, global_old_value_size) = if has_old_value {
-        (
-            imms.iter()
-                .map(|imm| imm.old_values().expect("has old value").size)
-                .sum(),
-            Some(
-                imms[0]
-                    .old_values()
-                    .expect("has old value")
-                    .global_old_value_size
-                    .clone(),
-            ),
-        )
-    } else {
-        (0, None)
-    };
-
-    let mut imm_iters = Vec::with_capacity(imms.len());
-    let key_count = imms.iter().map(|imm| imm.key_count()).sum();
-    let value_count = imms.iter().map(|imm| imm.value_count()).sum();
-    for imm in imms {
-        assert!(imm.key_count() > 0, "imm should not be empty");
-        assert_eq!(
-            table_id,
-            imm.table_id(),
-            "should only merge data belonging to the same table"
-        );
-
-        epochs.push(imm.min_epoch());
-        merged_size += imm.size();
-
-        imm_iters.push(imm.into_forward_iter());
-    }
-    epochs.sort();
-
-    // use merge iterator to merge input imms
-    let mut mi = MergeIterator::new(imm_iters);
-    mi.rewind_no_await();
-    assert!(mi.is_valid());
-
-    let first_item_key = mi.current_key_entry().key.clone();
-
-    let mut merged_entries: Vec<SharedBufferKeyEntry> = Vec::with_capacity(key_count);
-    let mut values: Vec<VersionedSharedBufferValue> = Vec::with_capacity(value_count);
-    let mut old_values: Option<Vec<Bytes>> = if has_old_value {
-        Some(Vec::with_capacity(value_count))
-    } else {
-        None
-    };
-
-    merged_entries.push(SharedBufferKeyEntry {
-        key: first_item_key.clone(),
-        value_offset: 0,
-    });
-
-    // Use first key, max epoch to initialize the tracker to ensure that the check first call to full_key_tracker.observe will succeed
-    let mut full_key_tracker = FullKeyTracker::<Bytes>::new(FullKey::new_with_gap_epoch(
-        table_id,
-        first_item_key,
-        EpochWithGap::new_max_epoch(),
-    ));
-
-    while mi.is_valid() {
-        let key_entry = mi.current_key_entry();
-        let user_key = UserKey {
-            table_id,
-            table_key: key_entry.key.clone(),
-        };
-        if full_key_tracker.observe_multi_version(
-            user_key,
-            key_entry
-                .new_values
-                .iter()
-                .map(|(epoch_with_gap, _)| *epoch_with_gap),
-        ) {
-            let last_entry = merged_entries.last_mut().expect("non-empty");
-            if last_entry.value_offset == values.len() {
-                warn!(key = ?last_entry.key, "key has no value in imm compact. skipped");
-                last_entry.key = full_key_tracker.latest_user_key().table_key.clone();
-            } else {
-                // Record kv entries
-                merged_entries.push(SharedBufferKeyEntry {
-                    key: full_key_tracker.latest_user_key().table_key.clone(),
-                    value_offset: values.len(),
-                });
-            }
-        }
-        values.extend(
-            key_entry
-                .new_values
-                .iter()
-                .map(|(epoch_with_gap, value)| (*epoch_with_gap, value.clone())),
-        );
-        if let Some(old_values) = &mut old_values {
-            old_values.extend(key_entry.old_values.expect("should exist").iter().cloned())
-        }
-        mi.advance_peek_to_next_key();
-        // Since there is no blocking point in this method, but it is cpu intensive, we call this method
-        // to do cooperative scheduling
-        tokio::task::consume_budget().await;
-    }
-
-    let old_values = old_values.map(|old_values| {
-        SharedBufferBatchOldValues::new(
-            old_values,
-            old_value_size,
-            global_old_value_size.expect("should exist when has old value"),
-        )
-    });
-
-    SharedBufferBatch {
-        inner: Arc::new(SharedBufferBatchInner::new_with_multi_epoch_batches(
-            epochs,
-            merged_entries,
-            values,
-            old_values,
-            merged_size,
-            max_imm_id,
-            memory_tracker,
-        )),
-        table_id,
-    }
-}
-
 ///  Based on the incoming payload and opts, calculate the sharding method and sstable size of shared buffer compaction.
 fn generate_splits(
     payload: &Vec<ImmutableMemtable>,
-    existing_table_ids: &HashSet<u32>,
+    existing_table_ids: &HashSet<TableId>,
     storage_opts: &StorageOpts,
-) -> (Vec<KeyRange>, u64, BTreeMap<u32, u32>) {
+) -> (Vec<KeyRange>, u64, BTreeMap<TableId, u32>, u64) {
     let mut size_and_start_user_keys = vec![];
     let mut compact_data_size = 0;
-    let mut table_size_infos: HashMap<u32, u64> = HashMap::default();
+    let mut table_size_infos: HashMap<TableId, u64> = HashMap::default();
     let mut table_vnode_partition = BTreeMap::default();
     for imm in payload {
         let data_size = {
@@ -476,17 +345,22 @@ fn generate_splits(
             (imm.value_count() * EPOCH_LEN + imm.size()) as u64
         };
         compact_data_size += data_size;
-        size_and_start_user_keys.push((data_size, imm.start_user_key()));
-        let v = table_size_infos.entry(imm.table_id.table_id).or_insert(0);
+        size_and_start_user_keys.push((
+            data_size,
+            FullKey {
+                user_key: imm.start_user_key(),
+                epoch_with_gap: EpochWithGap::new_max_epoch(),
+            }
+            .encode(),
+        ));
+        let v = table_size_infos.entry(imm.table_id).or_insert(0);
         *v += data_size;
     }
-    size_and_start_user_keys.sort_by(|a, b| a.1.cmp(&b.1));
+
+    size_and_start_user_keys
+        .sort_by(|a, b| KeyComparator::compare_encoded_full_key(a.1.as_ref(), b.1.as_ref()));
     let mut splits = Vec::with_capacity(size_and_start_user_keys.len());
     splits.push(KeyRange::new(Bytes::new(), Bytes::new()));
-    let mut key_split_append = |key_before_last: &Bytes| {
-        splits.last_mut().unwrap().right = key_before_last.clone();
-        splits.push(KeyRange::new(key_before_last.clone(), Bytes::new()));
-    };
     let sstable_size = (storage_opts.sstable_size_mb as u64) << 20;
     let min_sstable_size = (storage_opts.min_sstable_size_mb as u64) << 20;
     let parallel_compact_size = (storage_opts.parallel_compact_size_mb as u64) << 20;
@@ -500,31 +374,23 @@ fn generate_splits(
         compact_data_size
     };
 
-    if existing_table_ids.len() > 1 {
-        if parallelism > 1 && compact_data_size > sstable_size {
-            let mut last_buffer_size = 0;
-            let mut last_user_key: UserKey<Vec<u8>> = UserKey::default();
-            for (data_size, user_key) in size_and_start_user_keys {
-                if last_buffer_size >= sub_compaction_data_size
-                    && last_user_key.as_ref() != user_key
-                {
-                    last_user_key.set(user_key);
-                    key_split_append(
-                        &FullKey {
-                            user_key,
-                            epoch_with_gap: EpochWithGap::new_max_epoch(),
-                        }
-                        .encode()
-                        .into(),
-                    );
-                    last_buffer_size = data_size;
-                } else {
-                    last_user_key.set(user_key);
-                    last_buffer_size += data_size;
-                }
+    if parallelism > 1 && compact_data_size > sstable_size {
+        let mut last_buffer_size = 0;
+        let mut last_key: Vec<u8> = vec![];
+        for (data_size, key) in size_and_start_user_keys {
+            if last_buffer_size >= sub_compaction_data_size && !last_key.eq(&key) {
+                splits.last_mut().unwrap().right = Bytes::from(key.clone());
+                splits.push(KeyRange::new(Bytes::from(key.clone()), Bytes::default()));
+                last_buffer_size = data_size;
+            } else {
+                last_buffer_size += data_size;
             }
-        }
 
+            last_key = key;
+        }
+    }
+
+    if compact_data_size > sstable_size {
         // Meta node will calculate size of each state-table in one task in `risingwave_meta::hummock::manager::compaction::calculate_vnode_partition`.
         // To make the calculate result more accurately we shall split the large state-table from other small ones.
         for table_id in existing_table_ids {
@@ -539,7 +405,12 @@ fn generate_splits(
     // mul 1.2 for other extra memory usage.
     // Ensure that the size of each sstable is still less than `sstable_size` after optimization to avoid generating a huge size sstable which will affect the object store
     let sub_compaction_sstable_size = std::cmp::min(sstable_size, sub_compaction_data_size * 6 / 5);
-    (splits, sub_compaction_sstable_size, table_vnode_partition)
+    (
+        splits,
+        sub_compaction_sstable_size,
+        table_vnode_partition,
+        compact_data_size,
+    )
 }
 
 pub struct SharedBufferCompactRunner {
@@ -553,12 +424,15 @@ impl SharedBufferCompactRunner {
         key_range: KeyRange,
         context: CompactorContext,
         sub_compaction_sstable_size: usize,
-        table_vnode_partition: BTreeMap<u32, u32>,
-        use_block_based_filter: bool,
+        estimated_output_key_count: usize,
+        table_vnode_partition: BTreeMap<TableId, u32>,
+        sstable_filter_layout: PbSstableFilterLayout,
         object_id_getter: Arc<dyn GetObjectId>,
     ) -> Self {
         let mut options: SstableBuilderOptions = context.storage_opts.as_ref().into();
         options.capacity = sub_compaction_sstable_size;
+        options.estimated_output_key_count = Some(estimated_output_key_count);
+        options.filter_hash_prealloc_key_count_cap = blocked_xor_filter_key_count_threshold(None);
         let compactor = Compactor::new(
             context,
             options,
@@ -567,10 +441,10 @@ impl SharedBufferCompactRunner {
                 cache_policy: CachePolicy::Fill(Hint::Normal),
                 gc_delete_keys: GC_DELETE_KEYS_FOR_FLUSH,
                 retain_multiple_version: true,
-                stats_target_table_ids: None,
-                task_type: compact_task::TaskType::SharedBuffer,
                 table_vnode_partition,
-                use_block_based_filter,
+                sstable_filter_layout,
+                // L0 flush writes overlapping SSTs, so keep a conservative filter type here.
+                sstable_filter_type: PbSstableFilterType::SstableFilterXor16,
                 table_schemas: Default::default(),
                 disable_drop_column_optimization: false,
             },
@@ -687,17 +561,114 @@ mod tests {
             ..Default::default()
         };
         let payload = vec![imm1, imm2, imm3, imm4, imm5];
-        let (splits, _sstable_capacity, vnodes) =
-            generate_splits(&payload, &HashSet::from_iter([1, 2]), &storage_opts);
+        let (splits, _sstable_capacity, vnodes, _) = generate_splits(
+            &payload,
+            &HashSet::from_iter([1.into(), 2.into()]),
+            &storage_opts,
+        );
         assert_eq!(
             splits.len(),
             storage_opts.share_buffers_sync_parallelism as usize
         );
         assert!(vnodes.is_empty());
+
+        // Basic validation: splits should be continuous and monotonic
         for i in 1..splits.len() {
             assert_eq!(splits[i].left, splits[i - 1].right);
             assert!(splits[i].left > splits[i - 1].left);
             assert!(splits[i].right.is_empty() || splits[i].left < splits[i].right);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_generate_splits_no_duplicate_keys() {
+        // Create test data with specific ordering to detect sorting issues
+        // Make data sizes large enough to trigger splitting
+        let imm1 = ImmutableMemtable::build_shared_buffer_batch_for_test(
+            test_epoch(1),
+            0,
+            vec![(
+                generate_key("zzz"), // This should be last after sorting
+                SharedBufferValue::Insert(Bytes::from_static(b"v1")),
+            )],
+            2 * 1024 * 1024, // 2MB to ensure compact_data_size > sstable_size
+            TableId::new(1),
+        );
+
+        let imm2 = ImmutableMemtable::build_shared_buffer_batch_for_test(
+            test_epoch(1),
+            0,
+            vec![(
+                generate_key("aaa"), // This should be first after sorting
+                SharedBufferValue::Insert(Bytes::from_static(b"v1")),
+            )],
+            2 * 1024 * 1024, // 2MB
+            TableId::new(1),
+        );
+
+        let imm3 = ImmutableMemtable::build_shared_buffer_batch_for_test(
+            test_epoch(1),
+            0,
+            vec![(
+                generate_key("mmm"), // This should be middle after sorting
+                SharedBufferValue::Insert(Bytes::from_static(b"v1")),
+            )],
+            2 * 1024 * 1024, // 2MB
+            TableId::new(1),
+        );
+
+        let storage_opts = StorageOpts {
+            share_buffers_sync_parallelism: 3, // Enable parallelism
+            parallel_compact_size_mb: 2,       // Small threshold to trigger splitting
+            sstable_size_mb: 1,                // Small SSTable size to trigger condition
+            ..Default::default()
+        };
+
+        // Test with payload in wrong order (zzz, aaa, mmm) instead of sorted order (aaa, mmm, zzz)
+        let payload = vec![imm1, imm2, imm3];
+        let (splits, _sstable_capacity, _vnodes, _) =
+            generate_splits(&payload, &HashSet::from_iter([1.into()]), &storage_opts);
+
+        // Should have multiple splits due to large data size
+        assert!(
+            splits.len() > 1,
+            "Expected multiple splits, got {}",
+            splits.len()
+        );
+
+        // Verify no key range overlaps between splits
+        for i in 0..splits.len() {
+            for j in (i + 1)..splits.len() {
+                let split_i = &splits[i];
+                let split_j = &splits[j];
+
+                // Check that splits don't overlap
+                if !split_i.right.is_empty() && !split_j.left.is_empty() {
+                    assert!(
+                        split_i.right <= split_j.left || split_j.right <= split_i.left,
+                        "Split {} and {} overlap: [{:?}, {:?}) vs [{:?}, {:?})",
+                        i,
+                        j,
+                        split_i.left,
+                        split_i.right,
+                        split_j.left,
+                        split_j.right
+                    );
+                }
+            }
+        }
+
+        // Additional verification: ensure splits are sorted
+        for i in 1..splits.len() {
+            if !splits[i - 1].right.is_empty() && !splits[i].left.is_empty() {
+                assert!(
+                    splits[i - 1].right <= splits[i].left,
+                    "Splits are not in sorted order at index {}: {:?} > {:?}",
+                    i,
+                    splits[i - 1].right,
+                    splits[i].left
+                );
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,14 +18,16 @@ use futures::StreamExt;
 use futures_async_stream::try_stream;
 use itertools::Itertools;
 use risingwave_common::array::{DataChunk, Op, StreamChunk};
-use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema, TableId};
+use risingwave_common::catalog::{ColumnDesc, ColumnId, Field, Schema};
+use risingwave_common::id::SourceId;
 use risingwave_common::types::DataType;
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::parser::SpecificParserConfig;
 use risingwave_connector::source::monitor::SourceMetrics;
 use risingwave_connector::source::reader::reader::SourceReader;
 use risingwave_connector::source::{
-    ConnectorProperties, SourceColumnDesc, SourceContext, SourceCtrlOpts, SplitImpl, SplitMetaData,
+    ConnectorProperties, SourceColumnDesc, SourceContext, SourceCtrlOpts, SourceReaderEvent,
+    SplitImpl, SplitMetaData,
 };
 use risingwave_pb::batch_plan::plan_node::NodeBody;
 
@@ -39,7 +41,7 @@ pub struct SourceExecutor {
     // used to create reader
     column_ids: Vec<ColumnId>,
     metrics: Arc<SourceMetrics>,
-    source_id: TableId,
+    source_id: SourceId,
     split_list: Vec<SplitImpl>,
 
     schema: Schema,
@@ -116,7 +118,7 @@ impl BoxedExecutorBuilder for SourceExecutor {
             source: source_reader,
             column_ids,
             metrics: source.context().source_metrics(),
-            source_id: TableId::new(source_node.source_id),
+            source_id: source_node.source_id,
             split_list,
             schema,
             identity: source.plan_node().get_identity().clone(),
@@ -143,9 +145,9 @@ impl SourceExecutor {
     #[try_stream(ok = DataChunk, error = BatchError)]
     async fn do_execute(self: Box<Self>) {
         let source_ctx = Arc::new(SourceContext::new(
-            u32::MAX,
+            u32::MAX.into(),
             self.source_id,
-            u32::MAX,
+            u32::MAX.into(),
             "NA".to_owned(), // source name was not passed in batch plan
             self.metrics,
             SourceCtrlOpts {
@@ -161,8 +163,11 @@ impl SourceExecutor {
             .await?;
 
         #[for_await]
-        for chunk in stream {
-            let chunk = chunk.map_err(BatchError::connector)?;
+        for event in stream {
+            let chunk = match event.map_err(BatchError::connector)? {
+                SourceReaderEvent::DataChunk(chunk) => chunk,
+                SourceReaderEvent::SplitProgress(_) => continue,
+            };
             let data_chunk = convert_stream_chunk_to_batch_chunk(chunk)?;
             if data_chunk.capacity() > 0 {
                 yield data_chunk;
@@ -173,7 +178,7 @@ impl SourceExecutor {
 
 fn convert_stream_chunk_to_batch_chunk(chunk: StreamChunk) -> Result<DataChunk> {
     // chunk read from source must be compact
-    assert!(chunk.data_chunk().is_compacted());
+    assert!(chunk.data_chunk().is_vis_compacted());
 
     if chunk.ops().iter().any(|op| *op != Op::Insert) {
         bail!("Only support insert op in batch source executor");

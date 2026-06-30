@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -182,7 +182,9 @@ impl Rule<Logical> for ApplyAggTransposeRule {
                         | PbAggKind::PercentileDisc
                         | PbAggKind::Mode
                         // `grouping` has no *aggregate* input and unreachable when `is_scalar_agg`.
-                        | PbAggKind::Grouping)
+                        | PbAggKind::Grouping
+                        | PbAggKind::ArgMin
+                        | PbAggKind::ArgMax)
                         => {
                             // no-op when `agg(0 rows) == agg(1 row of nulls)`
                         }

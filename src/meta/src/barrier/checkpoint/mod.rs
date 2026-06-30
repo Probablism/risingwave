@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,10 +13,16 @@
 // limitations under the License.
 
 mod control;
-mod creating_job;
+pub(crate) mod independent_job;
 mod recovery;
 mod state;
 
-pub(crate) use control::{CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl};
-pub(crate) use creating_job::CreatingStreamingJobControl;
+pub(super) use control::{
+    CheckpointControl, CheckpointControlEvent, DatabaseCheckpointControl,
+    DatabaseCheckpointControlMetrics,
+};
+pub(crate) use independent_job::{
+    BatchRefreshJobCheckpointControl, BatchRefreshLogicalFragments, BatchRefreshRenderResult,
+    CreatingStreamingJobControl, IndependentCheckpointJobControl,
+};
 pub(super) use state::BarrierWorkerState;

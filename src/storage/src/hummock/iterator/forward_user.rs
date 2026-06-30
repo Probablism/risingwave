@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -269,7 +269,6 @@ impl<I: HummockIterator<Direction = Forward>> UserIterator<I> {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Bound::*;
     use std::sync::Arc;
 
     use bytes::Bytes;

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -277,19 +277,15 @@ macro_rules! impl_split_small_range {
                                     (
                                         Some(Some(ScalarImpl::$type_name(left))),
                                         Some(Some(ScalarImpl::$type_name(right))),
-                                    ) => {
-
-                                        if (right - left + 1) as u64 <= max_gap {
-                                            return Some(
-                                                (*left..=*right)
-                                                    .into_iter()
-                                                    .map(|i| ScanRange {
-                                                        eq_conds: vec![Some(ScalarImpl::$type_name(i))],
-                                                        range: full_range(),
-                                                    })
-                                                    .collect(),
-                                            );
-                                        }
+                                    ) if (right - left + 1) as u64 <= max_gap => {
+                                        return Some(
+                                            (*left..=*right)
+                                                .map(|i| ScanRange {
+                                                    eq_conds: vec![Some(ScalarImpl::$type_name(i))],
+                                                    range: full_range(),
+                                                })
+                                                .collect(),
+                                        );
                                     }
                                 )*
                                 _ => {}
@@ -737,7 +733,7 @@ mod tests {
             &order_types
         ));
 
-        // (Included, Included) vs (Excluded, Encluded)
+        // (Included, Included) vs (Excluded, Included)
         assert!(!ScanRange::range_overlap_check(
             (
                 Bound::Included(vec![Some(ScalarImpl::Int32(1))]),
@@ -750,7 +746,7 @@ mod tests {
             &order_types
         ));
 
-        // (Included, Included) vs (Included, Encluded)
+        // (Included, Included) vs (Included, Included)
         assert!(ScanRange::range_overlap_check(
             (
                 Bound::Included(vec![Some(ScalarImpl::Int32(1))]),

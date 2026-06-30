@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ use anyhow::Context;
 use base64::Engine as _;
 use base64::engine::general_purpose;
 use chrono::{DateTime, Datelike, Timelike};
+use chrono_tz::Tz;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use risingwave_common::array::{ArrayError, ArrayResult};
@@ -115,13 +116,36 @@ impl JsonEncoder {
         }
     }
 
-    pub fn new_with_starrocks(schema: Schema, col_indices: Option<Vec<usize>>) -> Self {
+    pub fn new_with_starrocks(
+        schema: Schema,
+        col_indices: Option<Vec<usize>>,
+        time_zone: Tz,
+    ) -> Self {
         let config = JsonEncoderConfig {
             time_handling_mode: TimeHandlingMode::Milli,
             date_handling_mode: DateHandlingMode::String,
             timestamp_handling_mode: TimestampHandlingMode::String,
-            timestamptz_handling_mode: TimestamptzHandlingMode::UtcWithoutSuffix,
+            timestamptz_handling_mode: TimestamptzHandlingMode::SpecifiedTimezoneWithoutSuffix(
+                time_zone,
+            ),
             custom_json_type: CustomJsonType::StarRocks,
+            jsonb_handling_mode: JsonbHandlingMode::Dynamic,
+        };
+        Self {
+            schema,
+            col_indices,
+            kafka_connect: None,
+            config,
+        }
+    }
+
+    pub fn new_with_turbopuffer(schema: Schema, col_indices: Option<Vec<usize>>) -> Self {
+        let config = JsonEncoderConfig {
+            time_handling_mode: TimeHandlingMode::String,
+            date_handling_mode: DateHandlingMode::String,
+            timestamp_handling_mode: TimestampHandlingMode::Iso8601String,
+            timestamptz_handling_mode: TimestamptzHandlingMode::UtcString,
+            custom_json_type: CustomJsonType::Turbopuffer,
             jsonb_handling_mode: JsonbHandlingMode::Dynamic,
         };
         Self {
@@ -169,7 +193,7 @@ impl RowEncoder for JsonEncoder {
         Ok(if let Some(param) = &self.kafka_connect {
             json_converter_with_schema(
                 Value::Object(mappings),
-                param.schema_name.to_owned(),
+                param.schema_name.clone(),
                 col_indices.into_iter().map(|i| &self.schema[i]),
             )
         } else {
@@ -220,8 +244,12 @@ fn datum_to_json_object(
             json!(v)
         }
         (DataType::Serial, ScalarRefImpl::Serial(v)) => {
-            // The serial type needs to be handled as a string to prevent primary key conflicts caused by the precision issues of JSON numbers.
-            json!(format!("{:#018x}", v.into_inner()))
+            if matches!(&config.custom_json_type, CustomJsonType::Turbopuffer) {
+                json!(v.into_inner())
+            } else {
+                // The serial type needs to be handled as a string to prevent primary key conflicts caused by the precision issues of JSON numbers.
+                json!(format!("{:#018x}", v.into_inner()))
+            }
         }
         (DataType::Float32, ScalarRefImpl::Float32(v)) => {
             json!(f32::from(v))
@@ -239,6 +267,21 @@ fn datum_to_json_object(
                 v.rescale(*s as u32);
                 json!(v.to_text())
             }
+            CustomJsonType::Turbopuffer => {
+                let value = f64::try_from(v).map_err(|err| {
+                    ArrayError::internal(format!(
+                        "failed to convert decimal to f64: {}",
+                        err.as_report()
+                    ))
+                })?;
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| {
+                        ArrayError::internal(
+                            "failed to encode non-finite decimal as JSON number".to_owned(),
+                        )
+                    })?
+            }
             CustomJsonType::Es | CustomJsonType::None | CustomJsonType::StarRocks => {
                 json!(v.to_text())
             }
@@ -252,6 +295,11 @@ fn datum_to_json_object(
                 }
                 TimestamptzHandlingMode::UtcWithoutSuffix => {
                     let parsed = v.to_datetime_utc().naive_utc();
+                    let v = parsed.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
+                    json!(v)
+                }
+                TimestamptzHandlingMode::SpecifiedTimezoneWithoutSuffix(time_zone) => {
+                    let parsed = v.to_datetime_in_zone(time_zone).naive_local();
                     let v = parsed.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
                     json!(v)
                 }
@@ -286,6 +334,9 @@ fn datum_to_json_object(
                 TimestampHandlingMode::String => {
                     json!(v.0.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
                 }
+                TimestampHandlingMode::Iso8601String => {
+                    json!(v.0.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
+                }
             }
         }
         (DataType::Bytea, ScalarRefImpl::Bytea(v)) => {
@@ -302,12 +353,23 @@ fn datum_to_json_object(
             }
             JsonbHandlingMode::Dynamic => JsonbVal::from(jsonb_ref).take(),
         },
-        (DataType::List(datatype), ScalarRefImpl::List(list_ref)) => {
+        (DataType::List(lt), ScalarRefImpl::List(list_ref)) => {
             let elems = list_ref.iter();
             let mut vec = Vec::with_capacity(elems.len());
-            let inner_field = Field::unnamed(Box::<DataType>::into_inner(datatype));
+            let inner_field = Field::unnamed(lt.into_elem());
             for sub_datum_ref in elems {
                 let value = datum_to_json_object(&inner_field, sub_datum_ref, config)?;
+                vec.push(value);
+            }
+            json!(vec)
+        }
+        (DataType::Vector(_), ScalarRefImpl::Vector(vector)) => {
+            let elems = vector.as_raw_slice();
+            let mut vec = Vec::with_capacity(elems.len());
+            for v in elems {
+                let value = serde_json::Number::from_f64(*v as _)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null);
                 vec.push(value);
             }
             json!(vec)
@@ -333,7 +395,7 @@ fn datum_to_json_object(
                         "starrocks can't support struct".to_owned(),
                     ));
                 }
-                CustomJsonType::Es | CustomJsonType::None => {
+                CustomJsonType::Es | CustomJsonType::None | CustomJsonType::Turbopuffer => {
                     let mut map = Map::with_capacity(st.len());
                     for (sub_datum_ref, sub_field) in struct_ref.iter_fields_ref().zip_eq_debug(
                         st.iter()
@@ -399,12 +461,12 @@ pub(crate) fn schema_type_mapping(rw_type: &DataType) -> &'static str {
         DataType::Interval => "string",
         DataType::Struct(_) => "struct",
         DataType::List(_) => "array",
+        DataType::Vector(_) => "array",
         DataType::Bytea => "bytes",
         DataType::Jsonb => "string",
         DataType::Serial => "string",
         DataType::Int256 => "string",
         DataType::Map(_) => "map",
-        DataType::Vector(_) => todo!("VECTOR_PLACEHOLDER"),
     }
 }
 
@@ -424,8 +486,11 @@ fn type_as_json_schema(rw_type: &DataType) -> Map<String, Value> {
                 .collect_vec();
             mapping.insert("fields".to_owned(), json!(sub_fields));
         }
-        DataType::List(sub_type) => {
-            mapping.insert("items".to_owned(), json!(type_as_json_schema(sub_type)));
+        DataType::List(list_type) => {
+            mapping.insert(
+                "items".to_owned(),
+                json!(type_as_json_schema(list_type.elem())),
+            );
         }
         _ => {}
     }
@@ -435,12 +500,28 @@ fn type_as_json_schema(rw_type: &DataType) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use risingwave_common::row::OwnedRow;
     use risingwave_common::types::{
         Date, Decimal, Interval, Scalar, ScalarImpl, StructRef, StructType, StructValue, Time,
         Timestamp,
     };
 
     use super::*;
+
+    #[test]
+    fn test_starrocks_timestamptz_encoding() {
+        let schema = Schema::new(vec![Field::with_name(DataType::Timestamptz, "ts")]);
+        let encoder = JsonEncoder::new_with_starrocks(schema, None, chrono_tz::Asia::Shanghai);
+        let tstz = "2018-01-26T18:30:09.453Z".parse().unwrap();
+        let row = OwnedRow::new(vec![Some(ScalarImpl::Timestamptz(tstz))]);
+
+        let encoded = encoder.encode(row).unwrap();
+
+        assert_eq!(
+            encoded.get("ts"),
+            Some(&json!("2018-01-27 02:30:09.453000"))
+        );
+    }
 
     #[test]
     fn test_to_json_basic_type() {
@@ -506,6 +587,48 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&serial_value).unwrap(),
             format!("\"{:#018x}\"", i64::MAX)
+        );
+
+        let turbopuffer_config = JsonEncoderConfig {
+            time_handling_mode: TimeHandlingMode::String,
+            date_handling_mode: DateHandlingMode::String,
+            timestamp_handling_mode: TimestampHandlingMode::String,
+            timestamptz_handling_mode: TimestamptzHandlingMode::UtcString,
+            custom_json_type: CustomJsonType::Turbopuffer,
+            jsonb_handling_mode: JsonbHandlingMode::Dynamic,
+        };
+        let turbopuffer_serial_value = datum_to_json_object(
+            &Field {
+                data_type: DataType::Serial,
+                ..mock_field.clone()
+            },
+            Some(ScalarImpl::Serial(i64::MAX.into()).as_scalar_ref_impl()),
+            &turbopuffer_config,
+        )
+        .unwrap();
+        assert_eq!(turbopuffer_serial_value, json!(i64::MAX));
+        let turbopuffer_decimal_value = datum_to_json_object(
+            &Field {
+                data_type: DataType::Decimal,
+                ..mock_field.clone()
+            },
+            Some(ScalarImpl::Decimal(Decimal::try_from(1.25).unwrap()).as_scalar_ref_impl()),
+            &turbopuffer_config,
+        )
+        .unwrap();
+        assert_eq!(turbopuffer_decimal_value, json!(1.25));
+        assert!(
+            datum_to_json_object(
+                &Field {
+                    data_type: DataType::Decimal,
+                    ..mock_field.clone()
+                },
+                Some(ScalarImpl::Decimal(Decimal::NaN).as_scalar_ref_impl()),
+                &turbopuffer_config,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite decimal")
         );
 
         // https://github.com/debezium/debezium/blob/main/debezium-core/src/main/java/io/debezium/time/ZonedTimestamp.java
@@ -709,7 +832,7 @@ mod tests {
         let json_value = datum_to_json_object(
             &Field {
                 data_type: DataType::Jsonb,
-                ..mock_field.clone()
+                ..mock_field
             },
             Some(ScalarImpl::Jsonb(JsonbVal::from(json!([1, 2, 3]))).as_scalar_ref_impl()),
             &encode_jsonb_obj_config,
@@ -772,9 +895,10 @@ mod tests {
                 name: "v10".into(),
             },
             Field {
-                data_type: DataType::List(Box::new(DataType::List(Box::new(DataType::Struct(
-                    StructType::new(vec![("aa", DataType::Int64), ("bb", DataType::Float64)]),
-                ))))),
+                data_type: DataType::list(DataType::list(DataType::Struct(StructType::new(vec![
+                    ("aa", DataType::Int64),
+                    ("bb", DataType::Float64),
+                ])))),
                 name: "v11".into(),
             },
             Field {

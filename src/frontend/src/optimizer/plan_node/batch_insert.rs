@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -93,6 +93,7 @@ impl ToDistributedBatch for BatchInsert {
 
 impl ToBatchPb for BatchInsert {
     fn to_batch_prost_body(&self) -> NodeBody {
+        let wait_for_persistence = self.base.ctx().batch_plan_dml_wait_persistence();
         let column_indices = self.core.column_indices.iter().map(|&i| i as u32).collect();
 
         let default_columns = &self.core.default_columns;
@@ -107,7 +108,7 @@ impl ToBatchPb for BatchInsert {
                 .collect(),
         };
         NodeBody::Insert(InsertNode {
-            table_id: self.core.table_id.table_id(),
+            table_id: self.core.table_id,
             table_version_id: self.core.table_version_id,
             column_indices,
             default_columns: if has_default_columns {
@@ -118,6 +119,7 @@ impl ToBatchPb for BatchInsert {
             row_id_index: self.core.row_id_index.map(|index| index as _),
             returning: self.core.returning,
             session_id: self.base.ctx().session_ctx().session_id().0 as u32,
+            wait_for_persistence,
         })
     }
 }

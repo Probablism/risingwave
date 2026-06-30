@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Context;
 use risingwave_connector::WithPropertiesExt;
 #[cfg(not(debug_assertions))]
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::source::AnySplitEnumerator;
+use risingwave_connector::source::base::ConnectorProperties;
 
 use super::*;
 
@@ -178,7 +180,7 @@ pub fn create_source_worker_async(
     });
 
     managed_sources.insert(
-        source_id as SourceId,
+        source_id,
         ConnectorSourceWorkerHandle {
             handle,
             command_tx,
@@ -201,7 +203,7 @@ impl ConnectorSourceWorker {
             .create_split_enumerator(Arc::new(SourceEnumeratorContext {
                 metrics: self.metrics.source_enumerator_metrics.clone(),
                 info: SourceEnumeratorInfo {
-                    source_id: self.source_id as u32,
+                    source_id: self.source_id,
                 },
             }))
             .await
@@ -237,7 +239,7 @@ impl ConnectorSourceWorker {
             .with_guarded_label_values(&[source.id.to_string().as_str(), &source.name]);
 
         Ok(Self {
-            source_id: source.id as SourceId,
+            source_id: source.id,
             source_name: source.name.clone(),
             current_splits: splits,
             enumerator,
@@ -357,6 +359,14 @@ impl ConnectorSourceWorker {
                 .map(|split| (split.id(), split))
                 .collect(),
         );
+        // Call enumerator's `on_tick` method for monitoring tasks
+        if let Err(e) = self.enumerator.on_tick().await {
+            tracing::error!(
+                "Failed to execute enumerator `on_tick` for source {}: {}",
+                self.source_id,
+                e.as_report()
+            );
+        }
 
         Ok(())
     }
@@ -390,32 +400,26 @@ impl ConnectorSourceWorkerHandle {
     pub async fn discovered_splits(
         &self,
         source_id: SourceId,
-        actors: &HashSet<ActorId>,
-    ) -> MetaResult<BTreeMap<Arc<str>, SplitImpl>> {
-        // XXX: when is this None? Can we remove the Option?
-        let Some(mut discovered_splits) = self.splits.lock().await.splits.clone() else {
+    ) -> MetaResult<Option<DiscoveredSplits>> {
+        let Some(discovered_splits) = self.splits.lock().await.splits.clone() else {
             tracing::info!(
                 "The discover loop for source {} is not ready yet; we'll wait for the next run",
                 source_id
             );
-            return Ok(BTreeMap::new());
+            return Ok(None);
         };
         if discovered_splits.is_empty() {
-            tracing::warn!("No splits discovered for source {}", source_id);
+            tracing::warn!("Empty splits discovered for source {}", source_id);
         }
 
         if self.enable_adaptive_splits {
-            // Connector supporting adaptive splits returns just one split, and we need to make the number of splits equal to the number of actors in this fragment.
-            // Because we Risingwave consume the splits statelessly and we do not need to keep the id internally, we always use actor_id as split_id.
-            // And prev splits record should be dropped via CN.
-
             debug_assert!(self.enable_drop_split);
             debug_assert!(discovered_splits.len() == 1);
-            discovered_splits =
-                fill_adaptive_split(discovered_splits.values().next().unwrap(), actors)?;
+            let template = discovered_splits.into_values().next().unwrap();
+            Ok(Some(DiscoveredSplits::Adaptive(template)))
+        } else {
+            Ok(Some(DiscoveredSplits::Fixed(discovered_splits)))
         }
-
-        Ok(discovered_splits)
     }
 
     fn send_command(&self, command: SourceWorkerCommand) -> MetaResult<()> {

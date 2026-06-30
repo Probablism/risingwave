@@ -13,12 +13,7 @@
 //! AST types specific to CREATE/ALTER variants of [`crate::ast::Statement`]
 //! (commonly referred to as Data Definition Language, or DDL)
 
-#[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, string::ToString, vec::Vec};
-use core::fmt;
-
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
 use super::{ConfigParam, FormatEncodeOptions, SqlOption};
 use crate::ast::{
@@ -28,15 +23,23 @@ use crate::ast::{
 use crate::tokenizer::Token;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterDatabaseOperation {
-    ChangeOwner { new_owner_name: Ident },
-    RenameDatabase { database_name: ObjectName },
+    ChangeOwner {
+        new_owner_name: Ident,
+    },
+    RenameDatabase {
+        database_name: ObjectName,
+    },
     SetParam(ConfigParam),
+    /// `SET RESOURCE_GROUP TO 'RESOURCE GROUP' [ DEFERRED ]`
+    /// `RESET RESOURCE_GROUP [ DEFERRED ]`
+    SetResourceGroup {
+        resource_group: Option<SetVariableValue>,
+        deferred: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterSchemaOperation {
     ChangeOwner { new_owner_name: Ident },
     RenameSchema { schema_name: ObjectName },
@@ -45,7 +48,6 @@ pub enum AlterSchemaOperation {
 
 /// An `ALTER TABLE` (`Statement::AlterTable`) operation
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterTableOperation {
     /// `ADD <table_constraint>`
     AddConstraint(TableConstraint),
@@ -91,6 +93,12 @@ pub enum AlterTableOperation {
         column_name: Ident,
         op: AlterColumnOperation,
     },
+    /// `ALTER WATERMARK FOR <column> AS <expr> [WITH TTL]`
+    AlterWatermark {
+        column_name: Ident,
+        expr: Expr,
+        with_ttl: bool,
+    },
     /// `OWNER TO <owner_name>`
     ChangeOwner {
         new_owner_name: Ident,
@@ -103,6 +111,19 @@ pub enum AlterTableOperation {
     SetParallelism {
         parallelism: SetVariableValue,
         deferred: bool,
+    },
+    /// `SET BACKFILL_PARALLELISM TO <parallelism> [ DEFERRED ]`
+    SetBackfillParallelism {
+        parallelism: SetVariableValue,
+        deferred: bool,
+    },
+    /// `SET CONFIG (key = value, ...)`
+    SetConfig {
+        entries: Vec<SqlOption>,
+    },
+    /// `RESET CONFIG (key, ...)`
+    ResetConfig {
+        keys: Vec<ObjectName>,
     },
     RefreshSchema,
     /// `SET SOURCE_RATE_LIMIT TO <rate_limit>`
@@ -123,6 +144,7 @@ pub enum AlterTableOperation {
     },
     /// `DROP CONNECTOR`
     DropConnector,
+
     /// `ALTER CONNECTOR WITH (<connector_props>)`
     AlterConnectorProps {
         alter_props: Vec<SqlOption>,
@@ -130,7 +152,6 @@ pub enum AlterTableOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterIndexOperation {
     RenameIndex {
         index_name: ObjectName,
@@ -140,10 +161,28 @@ pub enum AlterIndexOperation {
         parallelism: SetVariableValue,
         deferred: bool,
     },
+    /// `SET BACKFILL_PARALLELISM TO <parallelism> [ DEFERRED ]`
+    SetBackfillParallelism {
+        parallelism: SetVariableValue,
+        deferred: bool,
+    },
+    /// `SET RESOURCE_GROUP TO 'RESOURCE GROUP' [ DEFERRED ]`
+    /// `RESET RESOURCE_GROUP [ DEFERRED ]`
+    SetResourceGroup {
+        resource_group: Option<SetVariableValue>,
+        deferred: bool,
+    },
+    /// `SET CONFIG (key = value, ...)`
+    SetConfig {
+        entries: Vec<SqlOption>,
+    },
+    /// `RESET CONFIG (key, ...)`
+    ResetConfig {
+        keys: Vec<ObjectName>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterViewOperation {
     RenameView {
         view_name: ObjectName,
@@ -156,6 +195,11 @@ pub enum AlterViewOperation {
     },
     /// `SET PARALLELISM TO <parallelism> [ DEFERRED ]`
     SetParallelism {
+        parallelism: SetVariableValue,
+        deferred: bool,
+    },
+    /// `SET BACKFILL_PARALLELISM TO <parallelism> [ DEFERRED ]`
+    SetBackfillParallelism {
         parallelism: SetVariableValue,
         deferred: bool,
     },
@@ -180,10 +224,17 @@ pub enum AlterViewOperation {
     AsQuery {
         query: Box<Query>,
     },
+    /// `SET CONFIG ( streaming.some_config_key = <some_config_value>, .. )`
+    SetConfig {
+        entries: Vec<SqlOption>,
+    },
+    /// `RESET CONFIG ( streaming.some_config_key, .. )`
+    ResetConfig {
+        keys: Vec<ObjectName>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterSinkOperation {
     RenameSink {
         sink_name: ObjectName,
@@ -199,11 +250,33 @@ pub enum AlterSinkOperation {
         parallelism: SetVariableValue,
         deferred: bool,
     },
+    /// `SET BACKFILL_PARALLELISM TO <parallelism> [ DEFERRED ]`
+    SetBackfillParallelism {
+        parallelism: SetVariableValue,
+        deferred: bool,
+    },
+    /// `SET RESOURCE_GROUP TO 'RESOURCE GROUP' [ DEFERRED ]`
+    /// `RESET RESOURCE_GROUP [ DEFERRED ]`
+    SetResourceGroup {
+        resource_group: Option<SetVariableValue>,
+        deferred: bool,
+    },
+    /// `SET CONFIG (key = value, ...)`
+    SetConfig {
+        entries: Vec<SqlOption>,
+    },
+    /// `RESET CONFIG (key, ...)`
+    ResetConfig {
+        keys: Vec<ObjectName>,
+    },
     /// `SWAP WITH <sink_name>`
     SwapRenameSink {
         target_sink: ObjectName,
     },
     SetSinkRateLimit {
+        rate_limit: i32,
+    },
+    SetBackfillRateLimit {
         rate_limit: i32,
     },
     AlterConnectorProps {
@@ -215,16 +288,15 @@ pub enum AlterSinkOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterSubscriptionOperation {
     RenameSubscription { subscription_name: ObjectName },
     ChangeOwner { new_owner_name: Ident },
     SetSchema { new_schema_name: ObjectName },
+    SetRetention { retention: Value },
     SwapRenameSubscription { target_subscription: ObjectName },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterSourceOperation {
     RenameSource {
         source_name: ObjectName,
@@ -253,34 +325,59 @@ pub enum AlterSourceOperation {
         parallelism: SetVariableValue,
         deferred: bool,
     },
+    /// `SET BACKFILL_PARALLELISM TO <parallelism> [ DEFERRED ]`
+    SetBackfillParallelism {
+        parallelism: SetVariableValue,
+        deferred: bool,
+    },
+    /// `SET CONFIG (key = value, ...)`
+    SetConfig {
+        entries: Vec<SqlOption>,
+    },
+    /// `RESET CONFIG (key, ...)`
+    ResetConfig {
+        keys: Vec<ObjectName>,
+    },
+    /// `RESET` - Reset CDC source offset to latest
+    ResetSource,
     AlterConnectorProps {
         alter_props: Vec<SqlOption>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterFunctionOperation {
-    SetSchema { new_schema_name: ObjectName },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum AlterConnectionOperation {
     SetSchema { new_schema_name: ObjectName },
     ChangeOwner { new_owner_name: Ident },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum AlterSecretOperation {
-    ChangeCredential { new_credential: Value },
+pub enum AlterConnectionOperation {
+    SetSchema { new_schema_name: ObjectName },
+    ChangeOwner { new_owner_name: Ident },
+    AlterConnectorProps { alter_props: Vec<SqlOption> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum AlterSecretOperation {
+    ChangeCredential {
+        with_options: Vec<SqlOption>,
+        new_credential: Value,
+    },
+    ChangeOwner {
+        new_owner_name: Ident,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AlterFragmentOperation {
     AlterBackfillRateLimit { rate_limit: i32 },
+    SetParallelism { parallelism: SetVariableValue },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AlterCompactionGroupOperation {
+    Set { configs: Vec<ConfigParam> },
 }
 
 impl fmt::Display for AlterDatabaseOperation {
@@ -294,6 +391,18 @@ impl fmt::Display for AlterDatabaseOperation {
             }
             AlterDatabaseOperation::SetParam(ConfigParam { param, value }) => {
                 write!(f, "SET {} TO {}", param, value)
+            }
+            AlterDatabaseOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                let deferred = if *deferred { " DEFERRED" } else { "" };
+
+                if let Some(resource_group) = resource_group {
+                    write!(f, "SET RESOURCE_GROUP TO {}{}", resource_group, deferred)
+                } else {
+                    write!(f, "RESET RESOURCE_GROUP{}", deferred)
+                }
             }
         }
     }
@@ -324,6 +433,17 @@ impl fmt::Display for AlterTableOperation {
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
                 write!(f, "ALTER COLUMN {} {}", column_name, op)
+            }
+            AlterTableOperation::AlterWatermark {
+                column_name,
+                expr,
+                with_ttl,
+            } => {
+                write!(f, "ALTER WATERMARK FOR {} AS {}", column_name, expr)?;
+                if *with_ttl {
+                    write!(f, " WITH TTL")?;
+                }
+                Ok(())
             }
             AlterTableOperation::DropConstraint { name } => write!(f, "DROP CONSTRAINT {}", name),
             AlterTableOperation::DropColumn {
@@ -381,6 +501,23 @@ impl fmt::Display for AlterTableOperation {
                     if *deferred { " DEFERRED" } else { "" }
                 )
             }
+            AlterTableOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                write!(
+                    f,
+                    "SET BACKFILL_PARALLELISM TO {}{}",
+                    parallelism,
+                    if *deferred { " DEFERRED" } else { "" }
+                )
+            }
+            AlterTableOperation::SetConfig { entries } => {
+                write!(f, "SET CONFIG ({})", display_comma_separated(entries))
+            }
+            AlterTableOperation::ResetConfig { keys } => {
+                write!(f, "RESET CONFIG ({})", display_comma_separated(keys))
+            }
             AlterTableOperation::RefreshSchema => {
                 write!(f, "REFRESH SCHEMA")
             }
@@ -427,6 +564,35 @@ impl fmt::Display for AlterIndexOperation {
                     if *deferred { " DEFERRED" } else { "" }
                 )
             }
+            AlterIndexOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                write!(
+                    f,
+                    "SET BACKFILL_PARALLELISM TO {}{}",
+                    parallelism,
+                    if *deferred { " DEFERRED" } else { "" }
+                )
+            }
+            AlterIndexOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                let deferred = if *deferred { " DEFERRED" } else { "" };
+
+                if let Some(resource_group) = resource_group {
+                    write!(f, "SET RESOURCE_GROUP TO {}{}", resource_group, deferred)
+                } else {
+                    write!(f, "RESET RESOURCE_GROUP{}", deferred)
+                }
+            }
+            AlterIndexOperation::SetConfig { entries } => {
+                write!(f, "SET CONFIG ({})", display_comma_separated(entries))
+            }
+            AlterIndexOperation::ResetConfig { keys } => {
+                write!(f, "RESET CONFIG ({})", display_comma_separated(keys))
+            }
         }
     }
 }
@@ -454,6 +620,17 @@ impl fmt::Display for AlterViewOperation {
                     if *deferred { " DEFERRED" } else { "" }
                 )
             }
+            AlterViewOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                write!(
+                    f,
+                    "SET BACKFILL_PARALLELISM TO {}{}",
+                    parallelism,
+                    if *deferred { " DEFERRED" } else { "" }
+                )
+            }
             AlterViewOperation::SetBackfillRateLimit { rate_limit } => {
                 write!(f, "SET BACKFILL_RATE_LIMIT TO {}", rate_limit)
             }
@@ -467,9 +644,9 @@ impl fmt::Display for AlterViewOperation {
                 let deferred = if *deferred { " DEFERRED" } else { "" };
 
                 if let Some(resource_group) = resource_group {
-                    write!(f, "SET RESOURCE_GROUP TO {} {}", resource_group, deferred)
+                    write!(f, "SET RESOURCE_GROUP TO {}{}", resource_group, deferred)
                 } else {
-                    write!(f, "RESET RESOURCE_GROUP {}", deferred)
+                    write!(f, "RESET RESOURCE_GROUP{}", deferred)
                 }
             }
             AlterViewOperation::SetStreamingEnableUnalignedJoin { enable } => {
@@ -477,6 +654,12 @@ impl fmt::Display for AlterViewOperation {
             }
             AlterViewOperation::AsQuery { query } => {
                 write!(f, "AS {}", query)
+            }
+            AlterViewOperation::SetConfig { entries } => {
+                write!(f, "SET CONFIG ({})", display_comma_separated(entries))
+            }
+            AlterViewOperation::ResetConfig { keys } => {
+                write!(f, "RESET CONFIG ({})", display_comma_separated(keys))
             }
         }
     }
@@ -505,11 +688,43 @@ impl fmt::Display for AlterSinkOperation {
                     if *deferred { " DEFERRED" } else { "" }
                 )
             }
+            AlterSinkOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                write!(
+                    f,
+                    "SET BACKFILL_PARALLELISM TO {}{}",
+                    parallelism,
+                    if *deferred { " DEFERRED" } else { "" }
+                )
+            }
+            AlterSinkOperation::SetResourceGroup {
+                resource_group,
+                deferred,
+            } => {
+                let deferred = if *deferred { " DEFERRED" } else { "" };
+
+                if let Some(resource_group) = resource_group {
+                    write!(f, "SET RESOURCE_GROUP TO {}{}", resource_group, deferred)
+                } else {
+                    write!(f, "RESET RESOURCE_GROUP{}", deferred)
+                }
+            }
+            AlterSinkOperation::SetConfig { entries } => {
+                write!(f, "SET CONFIG ({})", display_comma_separated(entries))
+            }
+            AlterSinkOperation::ResetConfig { keys } => {
+                write!(f, "RESET CONFIG ({})", display_comma_separated(keys))
+            }
             AlterSinkOperation::SwapRenameSink { target_sink } => {
                 write!(f, "SWAP WITH {}", target_sink)
             }
             AlterSinkOperation::SetSinkRateLimit { rate_limit } => {
                 write!(f, "SET SINK_RATE_LIMIT TO {}", rate_limit)
+            }
+            AlterSinkOperation::SetBackfillRateLimit { rate_limit } => {
+                write!(f, "SET BACKFILL_RATE_LIMIT TO {}", rate_limit)
             }
             AlterSinkOperation::AlterConnectorProps {
                 alter_props: changed_props,
@@ -538,6 +753,9 @@ impl fmt::Display for AlterSubscriptionOperation {
             }
             AlterSubscriptionOperation::SetSchema { new_schema_name } => {
                 write!(f, "SET SCHEMA {}", new_schema_name)
+            }
+            AlterSubscriptionOperation::SetRetention { retention } => {
+                write!(f, "SET RETENTION TO {}", retention)
             }
             AlterSubscriptionOperation::SwapRenameSubscription {
                 target_subscription,
@@ -586,6 +804,26 @@ impl fmt::Display for AlterSourceOperation {
                     if *deferred { " DEFERRED" } else { "" }
                 )
             }
+            AlterSourceOperation::SetBackfillParallelism {
+                parallelism,
+                deferred,
+            } => {
+                write!(
+                    f,
+                    "SET BACKFILL_PARALLELISM TO {}{}",
+                    parallelism,
+                    if *deferred { " DEFERRED" } else { "" }
+                )
+            }
+            AlterSourceOperation::SetConfig { entries } => {
+                write!(f, "SET CONFIG ({})", display_comma_separated(entries))
+            }
+            AlterSourceOperation::ResetConfig { keys } => {
+                write!(f, "RESET CONFIG ({})", display_comma_separated(keys))
+            }
+            AlterSourceOperation::ResetSource => {
+                write!(f, "RESET")
+            }
             AlterSourceOperation::AlterConnectorProps { alter_props } => {
                 write!(
                     f,
@@ -603,6 +841,9 @@ impl fmt::Display for AlterFunctionOperation {
             AlterFunctionOperation::SetSchema { new_schema_name } => {
                 write!(f, "SET SCHEMA {new_schema_name}")
             }
+            AlterFunctionOperation::ChangeOwner { new_owner_name } => {
+                write!(f, "OWNER TO {new_owner_name}")
+            }
         }
     }
 }
@@ -616,6 +857,13 @@ impl fmt::Display for AlterConnectionOperation {
             AlterConnectionOperation::ChangeOwner { new_owner_name } => {
                 write!(f, "OWNER TO {new_owner_name}")
             }
+            AlterConnectionOperation::AlterConnectorProps { alter_props } => {
+                write!(
+                    f,
+                    "CONNECTOR WITH ({})",
+                    display_comma_separated(alter_props)
+                )
+            }
         }
     }
 }
@@ -623,8 +871,19 @@ impl fmt::Display for AlterConnectionOperation {
 impl fmt::Display for AlterSecretOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AlterSecretOperation::ChangeCredential { new_credential } => {
-                write!(f, "AS {new_credential}")
+            AlterSecretOperation::ChangeCredential {
+                new_credential,
+                with_options,
+            } => {
+                write!(
+                    f,
+                    "WITH ({}) AS {}",
+                    display_comma_separated(with_options),
+                    new_credential
+                )
+            }
+            AlterSecretOperation::ChangeOwner { new_owner_name } => {
+                write!(f, "OWNER TO {new_owner_name}")
             }
         }
     }
@@ -632,7 +891,6 @@ impl fmt::Display for AlterSecretOperation {
 
 /// An `ALTER COLUMN` (`Statement::AlterTable`) operation
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum AlterColumnOperation {
     /// `SET NOT NULL`
     SetNotNull,
@@ -678,6 +936,28 @@ impl fmt::Display for AlterFragmentOperation {
             AlterFragmentOperation::AlterBackfillRateLimit { rate_limit } => {
                 write!(f, "SET BACKFILL_RATE_LIMIT TO {}", rate_limit)
             }
+            AlterFragmentOperation::SetParallelism { parallelism } => {
+                write!(f, "SET PARALLELISM TO {}", parallelism)
+            }
+        }
+    }
+}
+
+impl fmt::Display for AlterCompactionGroupOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AlterCompactionGroupOperation::Set { configs } => {
+                struct Assign<'a>(&'a ConfigParam);
+
+                impl fmt::Display for Assign<'_> {
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "{} = {}", self.0.param, self.0.value)
+                    }
+                }
+
+                let assigns: Vec<Assign<'_>> = configs.iter().map(Assign).collect();
+                write!(f, "SET {}", display_comma_separated(&assigns))
+            }
         }
     }
 }
@@ -685,22 +965,26 @@ impl fmt::Display for AlterFragmentOperation {
 /// The watermark on source.
 /// `WATERMARK FOR <column> AS (<expr>)`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SourceWatermark {
     pub column: Ident,
     pub expr: Expr,
+    /// Whether `WITH TTL` is specified.
+    pub with_ttl: bool,
 }
 
 impl fmt::Display for SourceWatermark {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WATERMARK FOR {} AS {}", self.column, self.expr,)
+        write!(f, "WATERMARK FOR {} AS {}", self.column, self.expr,)?;
+        if self.with_ttl {
+            write!(f, " WITH TTL")?;
+        }
+        Ok(())
     }
 }
 
 /// A table-level constraint, specified in a `CREATE TABLE` or an
 /// `ALTER TABLE ADD <constraint>` statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum TableConstraint {
     /// `[ CONSTRAINT <name> ] { PRIMARY KEY | UNIQUE } (<columns>)`
     Unique {
@@ -776,7 +1060,6 @@ impl fmt::Display for TableConstraint {
 
 /// SQL column definition
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ColumnDef {
     pub name: Ident,
     pub data_type: Option<DataType>,
@@ -842,7 +1125,6 @@ impl fmt::Display for ColumnDef {
 /// non-constraint options, lumping them all together under the umbrella of
 /// "column options," and we allow any column option to be named.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ColumnOptionDef {
     pub name: Option<Ident>,
     pub option: ColumnOption,
@@ -857,7 +1139,6 @@ impl fmt::Display for ColumnOptionDef {
 /// `ColumnOption`s are modifiers that follow a column definition in a `CREATE
 /// TABLE` statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ColumnOption {
     /// `NULL`
     Null,
@@ -958,7 +1239,6 @@ fn display_constraint_name(name: &'_ Option<Ident>) -> impl fmt::Display + '_ {
 ///
 /// Used in foreign key constraints in `ON UPDATE` and `ON DELETE` options.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ReferentialAction {
     Restrict,
     Cascade,
@@ -981,10 +1261,9 @@ impl fmt::Display for ReferentialAction {
 
 /// secure secret definition for webhook source
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct WebhookSourceInfo {
     pub secret_ref: Option<SecretRefValue>,
-    pub signature_expr: Expr,
+    pub signature_expr: Option<Expr>,
     pub wait_for_persistence: bool,
     pub is_batched: bool,
 }

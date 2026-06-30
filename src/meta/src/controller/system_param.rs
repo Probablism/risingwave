@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ use risingwave_meta_model::system_parameter;
 use risingwave_pb::meta::PbSystemParams;
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, TransactionTrait};
+use sea_orm::{DatabaseConnection, EntityTrait, TransactionTrait};
 use tokio::sync::RwLock;
 use tokio::sync::oneshot::Sender;
 use tokio::task::JoinHandle;
@@ -53,6 +53,7 @@ macro_rules! impl_system_params_from_db {
     ($({ $field:ident, $type:ty, $($rest:tt)* },)*) => {
         /// Try to deserialize deprecated fields as well.
         /// Warn if there are unrecognized fields.
+        #[expect(deprecated)]
         pub fn system_params_from_db(mut models: Vec<system_parameter::Model>) -> MetaResult<PbSystemParams> {
             let mut params = PbSystemParams::default();
             models.retain(|model| {
@@ -79,6 +80,7 @@ macro_rules! impl_system_params_from_db {
 /// Derive serialization to db models.
 macro_rules! impl_system_params_to_models {
     ($({ $field:ident, $type:ty, $default:expr, $is_mutable:expr, $($rest:tt)* },)*) => {
+        #[expect(deprecated)]
         #[allow(clippy::vec_init_then_push)]
         pub fn system_params_to_model(params: &PbSystemParams) -> MetaResult<Vec<system_parameter::ActiveModel>> {
             check_missing_params(params).map_err(|e| anyhow!(e))?;
@@ -106,6 +108,7 @@ macro_rules! impl_system_params_to_models {
 // params are not set. The new field is not initialized either, just leave it as `None`.
 macro_rules! impl_merge_params {
     ($({ $field:ident, $($rest:tt)* },)*) => {
+        #[expect(deprecated)]
         fn merge_params(mut persisted: PbSystemParams, init: PbSystemParams) -> PbSystemParams {
             $(
                 match (persisted.$field.as_ref(), init.$field) {
@@ -198,7 +201,7 @@ impl SystemParamsController {
         };
 
         param.value = Set(new_value);
-        param.update(&self.db).await?;
+        SystemParameter::update(param).exec(&self.db).await?;
         *params_guard = params.clone();
 
         // Run common handler.
@@ -291,7 +294,10 @@ mod tests {
             is_mutable: Set(true),
             description: Set(None),
         };
-        deprecated_param.insert(&system_param_ctl.db).await.unwrap();
+        SystemParameter::insert(deprecated_param)
+            .exec(&system_param_ctl.db)
+            .await
+            .unwrap();
 
         // init system parameter controller as not first launch.
         let system_param_ctl = SystemParamsController::new(

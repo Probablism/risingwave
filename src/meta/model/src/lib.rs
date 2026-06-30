@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,17 +14,17 @@
 
 use std::collections::BTreeMap;
 
+pub use risingwave_common::id::*;
 use risingwave_pb::catalog::{PbCreateType, PbStreamJobStatus};
 use risingwave_pb::meta::table_fragments::PbState as PbStreamJobState;
 use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::stream_plan::{PbDispatcherType, PbStreamNode};
 use sea_orm::entity::prelude::*;
-use sea_orm::{DeriveActiveEnum, EnumIter, FromJsonQueryResult};
+use sea_orm::{DeriveActiveEnum, EnumIter, FromJsonQueryResult, Value};
 use serde::{Deserialize, Serialize};
 
 pub mod prelude;
 
-pub mod actor;
 pub mod catalog_version;
 pub mod cdc_table_snapshot_split;
 pub mod cluster;
@@ -36,6 +36,7 @@ pub mod database;
 pub mod exactly_once_iceberg_sink;
 pub mod fragment;
 pub mod fragment_relation;
+pub mod fragment_splits;
 pub mod function;
 pub mod hummock_epoch_to_version;
 pub mod hummock_gc_history;
@@ -43,6 +44,7 @@ pub mod hummock_pinned_snapshot;
 pub mod hummock_pinned_version;
 pub mod hummock_sequence;
 pub mod hummock_sstable_info;
+pub mod hummock_table_change_log;
 pub mod hummock_time_travel_delta;
 pub mod hummock_time_travel_version;
 pub mod hummock_version_delta;
@@ -52,6 +54,8 @@ pub mod iceberg_tables;
 pub mod index;
 pub mod object;
 pub mod object_dependency;
+pub mod pending_sink_state;
+pub mod refresh_job;
 pub mod schema;
 pub mod secret;
 pub mod serde_seaql_migration;
@@ -69,34 +73,69 @@ pub mod view;
 pub mod worker;
 pub mod worker_property;
 
-pub type WorkerId = i32;
+#[macro_export]
+macro_rules! for_all_meta_model_entities {
+    ($macro:ident) => {
+        $macro! {
+            catalog_version,
+            cdc_table_snapshot_split,
+            cluster,
+            compaction_config,
+            compaction_status,
+            compaction_task,
+            connection,
+            database,
+            exactly_once_iceberg_sink,
+            fragment,
+            fragment_relation,
+            fragment_splits,
+            function,
+            hummock_epoch_to_version,
+            hummock_gc_history,
+            hummock_pinned_snapshot,
+            hummock_pinned_version,
+            hummock_sequence,
+            hummock_sstable_info,
+            hummock_table_change_log,
+            hummock_time_travel_delta,
+            hummock_time_travel_version,
+            hummock_version_delta,
+            hummock_version_stats,
+            iceberg_namespace_properties,
+            iceberg_tables,
+            index,
+            object,
+            object_dependency,
+            pending_sink_state,
+            refresh_job,
+            schema,
+            secret,
+            serde_seaql_migration,
+            session_parameter,
+            sink,
+            source,
+            streaming_job,
+            subscription,
+            system_parameter,
+            table,
+            user,
+            user_default_privilege,
+            user_privilege,
+            view,
+            worker,
+            worker_property
+        }
+    };
+}
 
 pub type TransactionId = i32;
 
-pub type ObjectId = i32;
-pub type DatabaseId = ObjectId;
-pub type SchemaId = ObjectId;
-pub type TableId = ObjectId;
-pub type SourceId = ObjectId;
-pub type SinkId = ObjectId;
-pub type SubscriptionId = ObjectId;
-pub type IndexId = ObjectId;
-pub type ViewId = ObjectId;
-pub type FunctionId = ObjectId;
-pub type ConnectionId = ObjectId;
-pub type SecretId = ObjectId;
-pub type UserId = i32;
 pub type PrivilegeId = i32;
 pub type DefaultPrivilegeId = i32;
 
-pub type HummockVersionId = i64;
+pub use risingwave_pb::id::{CompactionGroupId, HummockSstableObjectId, HummockVersionId};
 pub type Epoch = i64;
-pub type CompactionGroupId = i64;
 pub type CompactionTaskId = i64;
-pub type HummockSstableObjectId = i64;
-
-pub type FragmentId = i32;
-pub type ActorId = i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "string(None)")]
@@ -168,6 +207,7 @@ impl CreateType {
 }
 
 /// Defines struct with a single pb field that derives `FromJsonQueryResult`, it will helps to map json value stored in database to Pb struct.
+#[macro_export]
 macro_rules! derive_from_json_struct {
     ($struct_name:ident, $field_type:ty) => {
         #[derive(Clone, Debug, PartialEq, FromJsonQueryResult, Serialize, Deserialize, Default)]
@@ -334,7 +374,12 @@ macro_rules! derive_btreemap_from_blob {
     };
 }
 
-pub(crate) use {derive_array_from_blob, derive_from_blob};
+pub(crate) use derive_array_from_blob;
+pub(crate) use derive_from_blob;
+
+derive_from_json_struct!(TableIdArray, Vec<TableId>);
+
+derive_from_json_struct!(EpochArray, Vec<Epoch>);
 
 derive_from_json_struct!(I32Array, Vec<i32>);
 
@@ -347,18 +392,6 @@ impl From<Vec<u32>> for I32Array {
 impl I32Array {
     pub fn into_u32_array(self) -> Vec<u32> {
         self.0.into_iter().map(|id| id as _).collect()
-    }
-}
-
-derive_from_json_struct!(ActorUpstreamActors, BTreeMap<FragmentId, Vec<ActorId>>);
-
-impl From<BTreeMap<u32, Vec<u32>>> for ActorUpstreamActors {
-    fn from(val: BTreeMap<u32, Vec<u32>>) -> Self {
-        let mut map = BTreeMap::new();
-        for (k, v) in val {
-            map.insert(k as _, v.into_iter().map(|a| a as _).collect());
-        }
-        Self(map)
     }
 }
 
@@ -423,6 +456,15 @@ derive_from_blob!(ConnectorSplits, risingwave_pb::source::ConnectorSplits);
 derive_from_blob!(VnodeBitmap, risingwave_pb::common::Buffer);
 derive_from_blob!(ActorMapping, risingwave_pb::stream_plan::PbActorMapping);
 derive_from_blob!(ExprContext, risingwave_pb::plan_common::PbExprContext);
+derive_from_blob!(
+    SourceRefreshMode,
+    risingwave_pb::plan_common::PbSourceRefreshMode
+);
+
+derive_from_blob!(
+    SinkSchemachange,
+    risingwave_pb::stream_plan::PbSinkSchemaChange
+);
 
 derive_array_from_blob!(
     TypePairArray,
@@ -434,6 +476,12 @@ derive_array_from_blob!(
     HummockVersionDeltaArray,
     risingwave_pb::hummock::PbHummockVersionDelta,
     PbHummockVersionDeltaArray
+);
+
+derive_array_from_blob!(
+    SstableInfoArray,
+    risingwave_pb::hummock::PbSstableInfo,
+    PbSstableInfoArray
 );
 
 #[derive(Clone, Debug, PartialEq, FromJsonQueryResult, Serialize, Deserialize)]

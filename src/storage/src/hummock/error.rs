@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::catalog::TableId;
 use risingwave_object_store::object::ObjectError;
+use risingwave_pb::id::TableId;
 use thiserror::Error;
 use thiserror_ext::AsReport;
 use tokio::sync::oneshot::error::RecvError;
@@ -48,14 +48,20 @@ pub enum HummockErrorInner {
     WaitEpoch(String),
     #[error("Next epoch error: {0}")]
     NextEpoch(String),
+    #[error("Change log retention miss: table {table_id}, epoch {epoch}")]
+    ChangeLogRetentionMiss { table_id: TableId, epoch: u64 },
+    #[error("Time-travel version expired: table {table_id}, epoch {epoch}")]
+    TimeTravelVersionExpired { table_id: TableId, epoch: u64 },
+    #[error(
+        "Committed epoch mismatch: table {table_id}, committed_epoch {committed_epoch}, read_epoch {read_epoch}"
+    )]
+    CommittedEpochMismatch {
+        table_id: TableId,
+        committed_epoch: u64,
+        read_epoch: u64,
+    },
     #[error("Barrier read is unavailable for now. Likely the cluster is recovering")]
     ReadCurrentEpoch,
-    #[error("Expired Epoch: watermark {safe_epoch}, epoch {epoch}")]
-    ExpiredEpoch {
-        table_id: u32,
-        safe_epoch: u64,
-        epoch: u64,
-    },
     #[error("CompactionExecutor error: {0}")]
     CompactionExecutor(String),
     #[error("FileCache error: {0}")]
@@ -69,7 +75,7 @@ pub enum HummockErrorInner {
     #[error("Read backup error: {0}")]
     ReadBackupError(String),
     #[error("Foyer error: {0}")]
-    FoyerError(anyhow::Error),
+    FoyerError(#[from] foyer::Error),
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -115,21 +121,29 @@ impl HummockError {
         HummockErrorInner::NextEpoch(error.to_string()).into()
     }
 
-    pub fn read_current_epoch() -> HummockError {
-        HummockErrorInner::ReadCurrentEpoch.into()
+    pub fn change_log_retention_miss(table_id: TableId, epoch: u64) -> HummockError {
+        HummockErrorInner::ChangeLogRetentionMiss { table_id, epoch }.into()
     }
 
-    pub fn expired_epoch(table_id: TableId, safe_epoch: u64, epoch: u64) -> HummockError {
-        HummockErrorInner::ExpiredEpoch {
-            table_id: table_id.table_id,
-            safe_epoch,
-            epoch,
+    pub fn time_travel_version_expired(table_id: TableId, epoch: u64) -> HummockError {
+        HummockErrorInner::TimeTravelVersionExpired { table_id, epoch }.into()
+    }
+
+    pub fn committed_epoch_mismatch(
+        table_id: TableId,
+        committed_epoch: u64,
+        read_epoch: u64,
+    ) -> HummockError {
+        HummockErrorInner::CommittedEpochMismatch {
+            table_id,
+            committed_epoch,
+            read_epoch,
         }
         .into()
     }
 
-    pub fn is_expired_epoch(&self) -> bool {
-        matches!(self.inner(), HummockErrorInner::ExpiredEpoch { .. })
+    pub fn read_current_epoch() -> HummockError {
+        HummockErrorInner::ReadCurrentEpoch.into()
     }
 
     pub fn is_meta_error(&self) -> bool {
@@ -164,7 +178,7 @@ impl HummockError {
         HummockErrorInner::ReadBackupError(error.to_string()).into()
     }
 
-    pub fn foyer_error(error: anyhow::Error) -> HummockError {
+    pub fn foyer_error(error: foyer::Error) -> HummockError {
         HummockErrorInner::FoyerError(error).into()
     }
 

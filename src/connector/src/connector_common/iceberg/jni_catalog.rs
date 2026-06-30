@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,10 +33,8 @@ use iceberg::{
     TableUpdate,
 };
 use itertools::Itertools;
-use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject};
-use risingwave_common::bail;
-use risingwave_common::global_jvm::JVM;
+use risingwave_common::global_jvm::Jvm;
 use risingwave_jni_core::call_method;
 use risingwave_jni_core::jvm_runtime::{execute_with_jni_env, jobj_to_str};
 use serde::{Deserialize, Serialize};
@@ -110,10 +108,14 @@ impl From<&TableCreation> for CreateTableRequest {
     }
 }
 
+fn namespace_to_string(namespace: &NamespaceIdent) -> String {
+    namespace.iter().join(".")
+}
+
 #[derive(Debug)]
 pub struct JniCatalog {
     java_catalog: GlobalRef,
-    jvm: &'static JavaVM,
+    jvm: Jvm,
     file_io_props: HashMap<String, String>,
 }
 
@@ -151,14 +153,8 @@ impl Catalog for JniCatalog {
         _properties: HashMap<String, String>,
     ) -> iceberg::Result<iceberg::Namespace> {
         execute_with_jni_env(self.jvm, |env| {
-            let namespace_jstr = if namespace.is_empty() {
-                env.new_string("").unwrap()
-            } else {
-                if namespace.len() > 1 {
-                    bail!("Namespace with more than one level is not supported!")
-                }
-                env.new_string(&namespace[0]).unwrap()
-            };
+            let namespace_str = namespace_to_string(namespace);
+            let namespace_jstr = env.new_string(&namespace_str).unwrap();
 
             call_method!(env, self.java_catalog.as_obj(), {void createNamespace(String)},
                 &namespace_jstr)
@@ -183,14 +179,8 @@ impl Catalog for JniCatalog {
     /// Check if namespace exists in catalog.
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
         execute_with_jni_env(self.jvm, |env| {
-            let namespace_jstr = if namespace.is_empty() {
-                env.new_string("").unwrap()
-            } else {
-                if namespace.len() > 1 {
-                    bail!("Namespace with more than one level is not supported!")
-                }
-                env.new_string(&namespace[0]).unwrap()
-            };
+            let namespace_str = namespace_to_string(namespace);
+            let namespace_jstr = env.new_string(&namespace_str).unwrap();
 
             let exists =
                 call_method!(env, self.java_catalog.as_obj(), {boolean namespaceExists(String)},
@@ -216,14 +206,8 @@ impl Catalog for JniCatalog {
     /// List tables from namespace.
     async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
         execute_with_jni_env(self.jvm, |env| {
-            let namespace_jstr = if namespace.is_empty() {
-                env.new_string("").unwrap()
-            } else {
-                if namespace.len() > 1 {
-                    bail!("Namespace with more than one level is not supported!")
-                }
-                env.new_string(&namespace[0]).unwrap()
-            };
+            let namespace_str = namespace_to_string(namespace);
+            let namespace_jstr = env.new_string(&namespace_str).unwrap();
 
             let result_json =
                 call_method!(env, self.java_catalog.as_obj(), {String listTables(String)},
@@ -262,14 +246,8 @@ impl Catalog for JniCatalog {
         creation: TableCreation,
     ) -> iceberg::Result<Table> {
         execute_with_jni_env(self.jvm, |env| {
-            let namespace_jstr = if namespace.is_empty() {
-                env.new_string("").unwrap()
-            } else {
-                if namespace.len() > 1 {
-                    bail!("Namespace with more than one level is not supported!")
-                }
-                env.new_string(&namespace[0]).unwrap()
-            };
+            let namespace_str = namespace_to_string(namespace);
+            let namespace_jstr = env.new_string(&namespace_str).unwrap();
 
             let creation_str = serde_json::to_string(&CreateTableRequest::from(&creation))?;
 
@@ -315,11 +293,7 @@ impl Catalog for JniCatalog {
     /// Load table from the catalog.
     async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
         execute_with_jni_env(self.jvm, |env| {
-            let table_name_str = format!(
-                "{}.{}",
-                table.namespace().clone().inner().into_iter().join("."),
-                table.name()
-            );
+            let table_name_str = table.to_string();
 
             let table_name_jstr = env.new_string(&table_name_str).unwrap();
 
@@ -370,11 +344,7 @@ impl Catalog for JniCatalog {
         // spawn blocking the drop table task, since dropping a table by default would purge the data which may take a long time.
         tokio::task::spawn_blocking(move || -> iceberg::Result<()> {
             execute_with_jni_env(jvm, |env| {
-                let table_name_str = format!(
-                    "{}.{}",
-                    table.namespace().clone().inner().into_iter().join("."),
-                    table.name()
-                );
+                let table_name_str = table.to_string();
 
                 let table_name_jstr = env.new_string(&table_name_str).unwrap();
 
@@ -402,14 +372,21 @@ impl Catalog for JniCatalog {
         })?
     }
 
+    async fn register_table(
+        &self,
+        _table_ident: &TableIdent,
+        _metadata_location: String,
+    ) -> iceberg::Result<Table> {
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "register_table is not supported by JniCatalog",
+        ))
+    }
+
     /// Check if a table exists in the catalog.
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
         execute_with_jni_env(self.jvm, |env| {
-            let table_name_str = format!(
-                "{}.{}",
-                table.namespace().clone().inner().into_iter().join("."),
-                table.name()
-            );
+            let table_name_str = table.to_string();
 
             let table_name_jstr = env.new_string(&table_name_str).unwrap();
 
@@ -511,7 +488,7 @@ impl JniCatalog {
         catalog_impl: impl ToString,
         java_catalog_props: HashMap<String, String>,
     ) -> ConnectorResult<Self> {
-        let jvm = JVM.get_or_init()?;
+        let jvm = Jvm::get_or_init()?;
 
         execute_with_jni_env(jvm, |env| {
             // Convert props to string array

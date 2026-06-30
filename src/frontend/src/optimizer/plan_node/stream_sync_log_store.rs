@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pretty_xmlish::{Pretty, XmlNode};
+use pretty_xmlish::XmlNode;
 use risingwave_pb::stream_plan::SyncLogStoreNode;
 use risingwave_pb::stream_plan::stream_node::NodeBody;
 
@@ -23,60 +23,39 @@ use crate::optimizer::plan_node::utils::{
     Distill, childless_record, infer_synced_kv_log_store_table_catalog_inner,
 };
 use crate::optimizer::plan_node::{
-    ExprRewritable, PlanBase, PlanTreeNodeUnary, Stream, StreamNode, StreamPlanRef as PlanRef,
+    ExprRewritable, PlanBase, PlanTreeNodeUnary, Stream, StreamExchange, StreamNode,
+    StreamPlanRef as PlanRef,
 };
+use crate::optimizer::plan_rewriter::PlanRewriter;
 use crate::stream_fragmenter::BuildFragmentGraphState;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StreamSyncLogStore {
     pub base: PlanBase<Stream>,
     pub input: PlanRef,
-    pub buffer_size: usize,
-    pub pause_duration_ms: usize,
 }
 
 impl StreamSyncLogStore {
     pub fn new(input: PlanRef) -> Self {
         let base = PlanBase::new_stream(
-            input.ctx().clone(),
+            input.ctx(),
             input.schema().clone(),
             input.stream_key().map(|keys| keys.to_vec()),
             input.functional_dependency().clone(),
             input.distribution().clone(),
-            input.append_only(),
+            input.stream_kind(),
             input.emit_on_window_close(),
             input.watermark_columns().clone(),
             input.columns_monotonicity().clone(),
         );
-        let pause_duration_ms = input
-            .ctx()
-            .session_ctx()
-            .config()
-            .streaming_sync_log_store_pause_duration_ms();
-        let buffer_size = input
-            .ctx()
-            .session_ctx()
-            .config()
-            .streaming_sync_log_store_buffer_size();
-        Self {
-            base,
-            input,
-            buffer_size,
-            pause_duration_ms,
-        }
+
+        Self { base, input }
     }
 }
 
 impl Distill for StreamSyncLogStore {
     fn distill<'a>(&self) -> XmlNode<'a> {
-        let fields = vec![
-            ("buffer_size", Pretty::display(&self.buffer_size)),
-            (
-                "pause_duration_ms",
-                Pretty::display(&self.pause_duration_ms),
-            ),
-        ];
-        childless_record("StreamSyncLogStore", fields)
+        childless_record("StreamSyncLogStore", vec![])
     }
 }
 
@@ -101,9 +80,13 @@ impl StreamNode for StreamSyncLogStore {
             .into();
         NodeBody::SyncLogStore(Box::new(SyncLogStoreNode {
             log_store_table,
-            pause_duration_ms: self.pause_duration_ms as _,
-            buffer_size: self.buffer_size as _,
             aligned: false,
+
+            // The following fields should now be read from per-job config override.
+            #[expect(deprecated)]
+            pause_duration_ms: None,
+            #[expect(deprecated)]
+            buffer_size: None,
         }))
     }
 }
@@ -111,3 +94,26 @@ impl StreamNode for StreamSyncLogStore {
 impl ExprRewritable<Stream> for StreamSyncLogStore {}
 
 impl ExprVisitable for StreamSyncLogStore {}
+
+/// Run after the final stream job root is created, so physical explain and graph building see the
+/// same sync log store fragment boundary.
+pub(crate) fn ensure_sync_log_store_fragment_root(plan: PlanRef) -> PlanRef {
+    plan.rewrite_with(&mut EnsureSyncLogStoreFragmentRootRewriter)
+}
+
+/// Insert no-shuffle exchanges above sync log stores that are not already separated by an exchange.
+struct EnsureSyncLogStoreFragmentRootRewriter;
+
+impl PlanRewriter<Stream> for EnsureSyncLogStoreFragmentRootRewriter {
+    fn rewrite_with_inputs(&mut self, plan: &PlanRef, mut inputs: Vec<PlanRef>) -> PlanRef {
+        if plan.as_stream_exchange().is_none() {
+            for input in &mut inputs {
+                if input.as_stream_sync_log_store().is_some() {
+                    *input = StreamExchange::new_no_shuffle(input.clone()).into();
+                }
+            }
+        }
+
+        plan.clone_root_with_inputs(&inputs)
+    }
+}

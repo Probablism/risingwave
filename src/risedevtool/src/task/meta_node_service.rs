@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -137,11 +137,12 @@ impl MetaNodeService {
             }
             MetaBackend::Postgres => {
                 let pg_config = config.provide_postgres_backend.as_ref().unwrap();
-                let pg_store_config = pg_config
-                    .iter()
-                    .filter(|c| c.application == Application::Metastore)
-                    .exactly_one()
-                    .expect("more than one or no pg store config found for metastore");
+                let pg_store_config = Itertools::exactly_one(
+                    pg_config
+                        .iter()
+                        .filter(|c| c.application == Application::Metastore),
+                )
+                .expect("more than one or no pg store config found for metastore");
                 is_persistent_meta_store = true;
 
                 cmd.arg("--backend")
@@ -160,11 +161,12 @@ impl MetaNodeService {
             }
             MetaBackend::Mysql => {
                 let mysql_config = config.provide_mysql_backend.as_ref().unwrap();
-                let mysql_store_config = mysql_config
-                    .iter()
-                    .filter(|c| c.application == Application::Metastore)
-                    .exactly_one()
-                    .expect("more than one or no mysql store config found for metastore");
+                let mysql_store_config = Itertools::exactly_one(
+                    mysql_config
+                        .iter()
+                        .filter(|c| c.application == Application::Metastore),
+                )
+                .expect("more than one or no mysql store config found for metastore");
                 is_persistent_meta_store = true;
 
                 cmd.arg("--backend")
@@ -195,6 +197,7 @@ impl MetaNodeService {
         let provide_minio = config.provide_minio.as_ref().unwrap();
         let provide_opendal = config.provide_opendal.as_ref().unwrap();
         let provide_aws_s3 = config.provide_aws_s3.as_ref().unwrap();
+        let provide_moat = config.provide_moat.as_ref().unwrap();
 
         let provide_compute_node = config.provide_compute_node.as_ref().unwrap();
         let provide_compactor = config.provide_compactor.as_ref().unwrap();
@@ -204,6 +207,7 @@ impl MetaNodeService {
             provide_opendal,
             provide_minio,
             provide_aws_s3,
+            provide_moat,
             hummock_in_memory_strategy,
             cmd,
         )?;

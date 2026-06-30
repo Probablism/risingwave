@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -139,7 +139,7 @@ impl JsonRef {
                         let file_path = ref_url_no_fragment.to_file_path().map_err(|_| {
                             anyhow::anyhow!(
                                 "could not convert url {} to file path",
-                                &ref_url_no_fragment
+                                ref_url_no_fragment
                             )
                         })?;
                         let file =

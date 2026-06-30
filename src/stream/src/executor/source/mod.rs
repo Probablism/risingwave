@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,7 +23,8 @@ use risingwave_common::row::Row;
 use risingwave_common_rate_limit::RateLimiter;
 use risingwave_connector::error::ConnectorError;
 use risingwave_connector::source::{
-    BoxSourceChunkStream, BoxStreamingFileSourceChunkStream, SourceColumnDesc, SplitId,
+    BoxSourceChunkStream, BoxSourceReaderEventStream, BoxStreamingFileSourceChunkStream,
+    SourceColumnDesc, SourceReaderEvent, SplitId,
 };
 use risingwave_pb::plan_common::AdditionalColumn;
 use risingwave_pb::plan_common::additional_column::ColumnType;
@@ -48,7 +49,8 @@ mod iceberg_list_executor;
 pub use iceberg_list_executor::*;
 mod iceberg_fetch_executor;
 pub use iceberg_fetch_executor::*;
-
+mod batch_source; // For refreshable batch source executors
+pub use batch_source::*;
 mod source_backfill_state_table;
 pub(crate) use source_backfill_state_table::BackfillStateTableHandler;
 
@@ -85,11 +87,13 @@ pub fn get_split_offset_mapping_from_chunk(
     Some(split_offset_mapping)
 }
 
+/// Get the indices of the split, offset, and pulsar message id columns.
 pub fn get_split_offset_col_idx(
     column_descs: &[SourceColumnDesc],
-) -> (Option<usize>, Option<usize>) {
+) -> (Option<usize>, Option<usize>, Option<usize>) {
     let mut split_idx = None;
     let mut offset_idx = None;
+    let mut pulsar_message_id_idx = None;
     for (idx, column) in column_descs.iter().enumerate() {
         match column.additional_column {
             AdditionalColumn {
@@ -102,23 +106,25 @@ pub fn get_split_offset_col_idx(
             } => {
                 offset_idx = Some(idx);
             }
+            AdditionalColumn {
+                column_type: Some(ColumnType::PulsarMessageIdData(_)),
+            } => {
+                pulsar_message_id_idx = Some(idx);
+            }
             _ => (),
         }
     }
-    (split_idx, offset_idx)
+    (split_idx, offset_idx, pulsar_message_id_idx)
 }
 
 pub fn prune_additional_cols(
     chunk: &StreamChunk,
-    split_idx: usize,
-    offset_idx: usize,
+    to_prune_indices: &[usize],
     column_descs: &[SourceColumnDesc],
 ) -> StreamChunk {
     chunk.project(
         &(0..chunk.dimension())
-            .filter(|&idx| {
-                (idx != split_idx && idx != offset_idx) || column_descs[idx].is_visible()
-            })
+            .filter(|&idx| !to_prune_indices.contains(&idx) || column_descs[idx].is_visible())
             .collect_vec(),
     )
 }
@@ -142,6 +148,50 @@ pub async fn apply_rate_limit(stream: BoxSourceChunkStream, rate_limit_rps: Opti
     for chunk in stream {
         let chunk = chunk?;
         yield process_chunk(chunk, rate_limit_rps, &limiter).await;
+    }
+}
+
+#[try_stream(ok = SourceReaderEvent, error = ConnectorError)]
+pub async fn apply_rate_limit_to_source_reader_event(
+    stream: BoxSourceReaderEventStream,
+    rate_limit_rps: Option<u32>,
+) {
+    if rate_limit_rps == Some(0) {
+        // block the stream until the rate limit is reset
+        let future = futures::future::pending::<()>();
+        future.await;
+        unreachable!();
+    }
+
+    let limiter = RateLimiter::new(
+        rate_limit_rps
+            .inspect(|limit| tracing::info!(rate_limit = limit, "rate limit applied"))
+            .into(),
+    );
+
+    #[for_await]
+    for event in stream {
+        match event? {
+            SourceReaderEvent::DataChunk(chunk) => {
+                yield SourceReaderEvent::DataChunk(
+                    process_chunk(chunk, rate_limit_rps, &limiter).await,
+                )
+            }
+            SourceReaderEvent::SplitProgress(progress) => {
+                yield SourceReaderEvent::SplitProgress(progress)
+            }
+        }
+    }
+}
+
+#[try_stream(ok = StreamChunk, error = ConnectorError)]
+pub async fn source_reader_event_to_chunk_stream(stream: BoxSourceReaderEventStream) {
+    #[for_await]
+    for event in stream {
+        match event? {
+            SourceReaderEvent::DataChunk(chunk) => yield chunk,
+            SourceReaderEvent::SplitProgress(_) => {}
+        }
     }
 }
 
@@ -189,7 +239,7 @@ async fn process_chunk(
     }
 
     let limit = rate_limit_rps.unwrap() as u64;
-    let required_permits = chunk.compute_rate_limit_chunk_permits();
+    let required_permits = chunk.rate_limit_permits();
     if required_permits > limit {
         // This should not happen after the mentioned PR.
         tracing::error!(

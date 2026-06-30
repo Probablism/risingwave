@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,8 @@ use crate::executor::RowMergeExecutor;
 use crate::from_proto::*;
 
 pub struct RowMergeExecutorBuilder;
+
+impl_stream_node_body!(RowMerge(RowMergeNode) => RowMergeExecutorBuilder);
 
 impl ExecutorBuilder for RowMergeExecutorBuilder {
     type Node = RowMergeNode;

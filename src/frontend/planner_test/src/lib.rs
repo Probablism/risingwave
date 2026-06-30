@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![feature(let_chains)]
 #![allow(clippy::derive_partial_eq_without_eq)]
 
 //! Data-driven tests.
@@ -40,6 +39,7 @@ use risingwave_frontend::{
     Binder, Explain, FrontendOpts, OptimizerContext, OptimizerContextRef, PlanRef, Planner,
     WithOptionsSecResolved, build_graph, explain_stream_graph,
 };
+use risingwave_license::{LicenseKey, LicenseManager};
 use risingwave_sqlparser::ast::{
     AstOption, BackfillOrderStrategy, DropMode, EmitMode, ExplainOptions, ObjectName, Statement,
 };
@@ -284,8 +284,8 @@ impl TestCase {
         let placeholder_empty_vec = vec![];
 
         // Since temp file will be deleted when it goes out of scope, so create source in advance.
-        self.do_create_source(session.clone()).await?;
-        self.do_create_table_with_connector(session.clone()).await?;
+        Box::pin(self.do_create_source(session.clone())).await?;
+        Box::pin(self.do_create_table_with_connector(session.clone())).await?;
 
         let mut result: Option<TestCaseResult> = None;
         for sql in self
@@ -295,14 +295,13 @@ impl TestCase {
             .iter()
             .chain(std::iter::once(self.sql()))
         {
-            result = self
-                .run_sql(
-                    Arc::from(sql.to_owned()),
-                    session.clone(),
-                    do_check_result,
-                    result,
-                )
-                .await?;
+            result = Box::pin(self.run_sql(
+                Arc::from(sql.to_owned()),
+                session.clone(),
+                do_check_result,
+                result,
+            ))
+            .await?;
         }
 
         let mut result = result.unwrap_or_default();
@@ -346,12 +345,12 @@ impl TestCase {
                         connector.encode,
                     );
                     let temp_file = create_proto_file(content.as_str());
-                    self.run_sql(
+                    Box::pin(self.run_sql(
                         Arc::from(sql + temp_file.path().to_str().unwrap() + "')"),
                         session.clone(),
                         false,
                         None,
-                    )
+                    ))
                     .await
                 } else {
                     panic!(
@@ -377,12 +376,12 @@ impl TestCase {
                         source.encode,
                     );
                     let temp_file = create_proto_file(content.as_str());
-                    self.run_sql(
+                    Box::pin(self.run_sql(
                         Arc::from(sql + temp_file.path().to_str().unwrap() + "')"),
                         session.clone(),
                         false,
                         None,
-                    )
+                    ))
                     .await
                 } else {
                     panic!(
@@ -438,7 +437,7 @@ impl TestCase {
                     source_watermarks,
                     append_only,
                     on_conflict,
-                    with_version_column,
+                    with_version_columns,
                     cdc_table_info,
                     include_column_options,
                     wildcard_idx,
@@ -448,7 +447,7 @@ impl TestCase {
                 } => {
                     let format_encode = format_encode.map(|schema| schema.into_v2_with_warning());
 
-                    create_table::handle_create_table(
+                    Box::pin(create_table::handle_create_table(
                         handler_args,
                         name,
                         columns,
@@ -459,12 +458,15 @@ impl TestCase {
                         source_watermarks,
                         append_only,
                         on_conflict,
-                        with_version_column.map(|x| x.real_value()),
+                        with_version_columns
+                            .iter()
+                            .map(|x| x.real_value())
+                            .collect(),
                         cdc_table_info,
                         include_column_options,
                         webhook_info,
                         engine,
-                    )
+                    ))
                     .await?;
                 }
                 Statement::CreateSource { stmt } => {
@@ -483,6 +485,7 @@ impl TestCase {
                 Statement::CreateIndex {
                     name,
                     table_name,
+                    method,
                     columns,
                     include,
                     distributed_by,
@@ -495,6 +498,7 @@ impl TestCase {
                         if_not_exists,
                         name,
                         table_name,
+                        method,
                         columns,
                         include,
                         distributed_by,
@@ -563,8 +567,13 @@ impl TestCase {
                     if result.is_some() {
                         panic!("two queries in one test case");
                     }
-                    let rsp =
-                        explain::handle_explain(handler_args, *statement, options, analyze).await?;
+                    let rsp = Box::pin(explain::handle_explain(
+                        handler_args,
+                        *statement,
+                        options,
+                        analyze,
+                    ))
+                    .await?;
 
                     let explain_output = get_explain_output(rsp).await;
                     let ret = TestCaseResult {
@@ -604,7 +613,7 @@ impl TestCase {
         let mut ret = TestCaseResult::default();
 
         let bound = {
-            let mut binder = Binder::new(&session);
+            let mut binder = Binder::new_for_batch(&session);
             match binder.bind(stmt.clone()) {
                 Ok(bound) => bound,
                 Err(err) => {
@@ -812,7 +821,7 @@ impl TestCase {
                     return Err(anyhow!("expect a query"));
                 };
 
-                let (stream_plan, table) = match create_mv::gen_create_mv_plan(
+                let (stream_plan, table) = match create_mv::explain_create_mv_plan(
                     &session,
                     context.clone(),
                     q,
@@ -858,7 +867,7 @@ impl TestCase {
 
         'sink: {
             if self.expected_outputs.contains(&TestType::SinkPlan) {
-                let plan_root = plan_root.clone();
+                let plan_root = plan_root;
                 let sink_name = "sink_test";
                 let mut options = BTreeMap::new();
                 options.insert("connector".to_owned(), "blackhole".to_owned());
@@ -874,6 +883,8 @@ impl TestCase {
                     "test_db".into(),
                     "test_table".into(),
                     format_desc,
+                    false,
+                    false,
                     false,
                     None,
                     None,
@@ -954,6 +965,8 @@ pub fn test_data_dir() -> PathBuf {
 }
 
 pub async fn run_test_file(file_path: &Path, file_content: &str) -> Result<()> {
+    LicenseManager::get().refresh(LicenseKey::default().as_ref());
+
     let file_name = file_path.file_name().unwrap().to_str().unwrap();
     println!("-- running {file_name} --");
 
@@ -980,7 +993,7 @@ pub async fn run_test_file(file_path: &Path, file_content: &str) -> Result<()> {
             c.id().clone().unwrap_or_else(|| "<none>".to_owned()),
             c.sql()
         );
-        match c.run(true).await {
+        match Box::pin(c.run(true)).await {
             Ok(case) => {
                 outputs.push(case);
             }

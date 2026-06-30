@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,26 +26,30 @@ use pgwire::pg_response::{PgResponse, StatementType};
 use prost::Message as _;
 use risingwave_common::catalog::{
     CdcTableDesc, ColumnCatalog, ColumnDesc, ConflictBehavior, DEFAULT_SCHEMA_NAME, Engine,
-    ObjectId, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME, TableId,
+    ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME,
+    TableId,
 };
 use risingwave_common::config::MetaBackend;
-use risingwave_common::global_jvm::JVM;
+use risingwave_common::global_jvm::Jvm;
 use risingwave_common::session_config::sink_decouple::SinkDecouple;
 use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_common::util::value_encoding::DatumToProtoExt;
 use risingwave_common::{bail, bail_not_implemented};
 use risingwave_connector::sink::decouple_checkpoint_log_sink::COMMIT_CHECKPOINT_INTERVAL;
-use risingwave_connector::source::cdc::build_cdc_table_id;
 use risingwave_connector::source::cdc::external::{
-    CdcTableType, DATABASE_NAME_KEY, ExternalTableConfig, ExternalTableImpl, SCHEMA_NAME_KEY,
-    TABLE_NAME_KEY,
+    DATABASE_NAME_KEY, ExternalCdcTableType, ExternalTableConfig, ExternalTableImpl,
+    SCHEMA_NAME_KEY, TABLE_NAME_KEY,
 };
-use risingwave_connector::{WithOptionsSecResolved, WithPropertiesExt, source};
+use risingwave_connector::source::cdc::{
+    build_cdc_table_id, normalize_simple_postgres_quoted_table_name,
+};
+use risingwave_connector::{
+    AUTO_SCHEMA_CHANGE_KEY, WithOptionsSecResolved, WithPropertiesExt, source,
+};
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::connection_params::ConnectionType;
 use risingwave_pb::catalog::{PbSource, PbWebhookSourceInfo, WatermarkDesc};
 use risingwave_pb::ddl_service::{PbTableJobType, TableJobType};
-use risingwave_pb::meta::PbThrottleTarget;
 use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
 use risingwave_pb::plan_common::{
     AdditionalColumn, ColumnDescVersion, DefaultColumnDesc, GeneratedColumnDesc,
@@ -59,14 +63,15 @@ use risingwave_sqlparser::ast::{
     FormatEncodeOptions, Ident, ObjectName, OnConflict, SecretRefAsType, SourceWatermark,
     Statement, TableConstraint, WebhookSourceInfo, WithProperties,
 };
-use risingwave_sqlparser::parser::{IncludeOption, Parser};
+use risingwave_sqlparser::parser::IncludeOption;
+use thiserror_ext::AsReport;
 
+use super::RwPgResponse;
 use super::create_source::{CreateSourceType, SqlColumnStrategy, bind_columns_from_source};
-use super::{RwPgResponse, alter_streaming_rate_limit, create_sink, create_source};
-use crate::binder::{Clause, SecureCompareContext, bind_data_type};
+use crate::binder::{Clause, SecureCompareContext, WEBHOOK_PAYLOAD_FIELD_NAME, bind_data_type};
 use crate::catalog::root_catalog::SchemaPath;
 use crate::catalog::source_catalog::SourceCatalog;
-use crate::catalog::table_catalog::{ICEBERG_SINK_PREFIX, ICEBERG_SOURCE_PREFIX, TableVersion};
+use crate::catalog::table_catalog::TableVersion;
 use crate::catalog::{ColumnId, DatabaseId, SchemaId, SourceId, check_column_name_not_reserved};
 use crate::error::{ErrorCode, Result, RwError, bail_bind_error};
 use crate::expr::{Expr, ExprImpl, ExprRewriter};
@@ -75,10 +80,13 @@ use crate::handler::create_source::{
     UPSTREAM_SOURCE_KEY, bind_connector_props, bind_create_source_or_table_with_connector,
     bind_source_watermark, handle_addition_columns,
 };
-use crate::handler::util::SourceSchemaCompatExt;
+use crate::handler::util::{
+    LongRunningNotificationAction, SourceSchemaCompatExt, execute_with_long_running_notification,
+};
 use crate::optimizer::plan_node::generic::{SourceNodeKind, build_cdc_scan_options_with_options};
 use crate::optimizer::plan_node::{
     LogicalCdcScan, LogicalPlanRef, LogicalSource, StreamPlanRef as PlanRef,
+    ensure_sync_log_store_fragment_root,
 };
 use crate::optimizer::property::{Order, RequiredDist};
 use crate::optimizer::{OptimizerContext, OptimizerContextRef, PlanRoot};
@@ -90,13 +98,22 @@ use crate::{Binder, Explain, TableCatalog, WithOptions};
 
 mod col_id_gen;
 pub use col_id_gen::*;
+use risingwave_connector::sink::SinkParam;
 use risingwave_connector::sink::iceberg::{
-    COMPACTION_INTERVAL_SEC, ENABLE_COMPACTION, ENABLE_SNAPSHOT_EXPIRATION,
-    ICEBERG_WRITE_MODE_COPY_ON_WRITE, ICEBERG_WRITE_MODE_MERGE_ON_READ, WRITE_MODE,
-    parse_partition_by_exprs,
+    COMPACTION_DELETE_FILES_COUNT_THRESHOLD, COMPACTION_INTERVAL_SEC, COMPACTION_MAX_SNAPSHOTS_NUM,
+    COMPACTION_SMALL_FILES_THRESHOLD_MB, COMPACTION_TARGET_FILE_SIZE_MB,
+    COMPACTION_TRIGGER_SNAPSHOT_COUNT, COMPACTION_TYPE, COMPACTION_WRITE_PARQUET_COMPRESSION,
+    COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES, COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS,
+    CompactionType, ENABLE_COMPACTION, ENABLE_PK_INDEX, ENABLE_SNAPSHOT_EXPIRATION, FORMAT_VERSION,
+    ICEBERG_WRITE_MODE_COPY_ON_WRITE, ICEBERG_WRITE_MODE_MERGE_ON_READ, IcebergSink,
+    IcebergWriteMode, ORDER_KEY, SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_FILES,
+    SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_META_DATA, SNAPSHOT_EXPIRATION_MAX_AGE_MILLIS,
+    SNAPSHOT_EXPIRATION_RETAIN_LAST, WRITE_MODE, parse_partition_by_exprs,
+    validate_order_key_columns,
 };
+use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 
-use crate::handler::drop_table::handle_drop_table;
+use crate::handler::create_sink::{SinkPlanContext, gen_sink_plan};
 
 fn ensure_column_options_supported(c: &ColumnDef) -> Result<()> {
     for option_def in &c.options {
@@ -250,7 +267,7 @@ pub fn bind_sql_column_constraints(
     };
 
     let mut binder = Binder::new_for_ddl(session);
-    binder.bind_columns_to_context(table_name.clone(), column_catalogs)?;
+    binder.bind_columns_to_context(table_name, column_catalogs)?;
 
     for column in columns {
         let Some(idx) = column_catalogs
@@ -473,7 +490,8 @@ pub(crate) async fn gen_create_table_plan_with_source(
     }
 
     let session = &handler_args.session;
-    let with_properties = bind_connector_props(&handler_args, &format_encode, false)?;
+    let (with_properties, refresh_mode) =
+        bind_connector_props(&handler_args, &format_encode, false)?;
     if with_properties.is_shareable_cdc_connector() {
         generated_columns_check_for_cdc_table(&column_defs)?;
         not_null_check_for_cdc_table(&wildcard_idx, &column_defs)?;
@@ -518,6 +536,7 @@ pub(crate) async fn gen_create_table_plan_with_source(
         CreateSourceType::Table,
         rate_limit,
         sql_column_strategy,
+        refresh_mode,
     )
     .await?;
 
@@ -585,7 +604,7 @@ pub(crate) fn gen_create_table_plan_without_source(
     let (mut columns, pk_column_ids, row_id_index) =
         bind_pk_and_row_id_on_relation(columns, pk_names, true)?;
 
-    let watermark_descs: Vec<WatermarkDesc> = bind_source_watermark(
+    let watermark_descs = bind_source_watermark(
         context.session_ctx(),
         table_name.real_value(),
         source_watermarks,
@@ -716,7 +735,7 @@ pub struct CreateTableProps {
     pub definition: String,
     pub append_only: bool,
     pub on_conflict: EitherOnConflict,
-    pub with_version_column: Option<String>,
+    pub with_version_columns: Vec<String>,
     pub webhook_info: Option<PbWebhookSourceInfo>,
     pub engine: Engine,
 }
@@ -764,7 +783,9 @@ fn gen_table_plan_inner(
         vec![],
     );
 
-    if !append_only && !watermark_descs.is_empty() {
+    let has_non_ttl_watermark = watermark_descs.iter().any(|d| !d.with_ttl);
+
+    if !append_only && has_non_ttl_watermark {
         return Err(ErrorCode::NotSupported(
             "Defining watermarks on table requires the table to be append only.".to_owned(),
             "Use the key words `APPEND ONLY`".to_owned(),
@@ -773,11 +794,27 @@ fn gen_table_plan_inner(
     }
 
     if !append_only && retention_seconds.is_some() {
-        return Err(ErrorCode::NotSupported(
-            "Defining retention seconds on table requires the table to be append only.".to_owned(),
-            "Use the key words `APPEND ONLY`".to_owned(),
-        )
-        .into());
+        if session
+            .config()
+            .unsafe_enable_storage_retention_for_non_append_only_tables()
+        {
+            tracing::warn!(
+                "Storage retention is enabled for non-append-only table {}. This may lead to stream inconsistency.",
+                table_name
+            );
+            const NOTICE: &str = "Storage retention is enabled for non-append-only table. \
+                                  This may lead to stream inconsistency and unrecoverable \
+                                  node failure if there is any row INSERT/UPDATE/DELETE operation \
+                                  corresponding to the TTLed primary keys";
+            session.notice_to_user(NOTICE);
+        } else {
+            return Err(ErrorCode::NotSupported(
+                "Defining retention seconds on table requires the table to be append only."
+                    .to_owned(),
+                "Use the key words `APPEND ONLY`".to_owned(),
+            )
+            .into());
+        }
     }
 
     let materialize =
@@ -786,7 +823,10 @@ fn gen_table_plan_inner(
     let mut table = materialize.table().clone();
     table.owner = session.user_id();
 
-    Ok((materialize.into(), table))
+    Ok((
+        ensure_sync_log_store_fragment_root(materialize.into()),
+        table,
+    ))
 }
 
 /// Generate stream plan for cdc table based on shared source.
@@ -798,12 +838,13 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     source: Arc<SourceCatalog>,
     external_table_name: String,
     column_defs: Vec<ColumnDef>,
+    source_watermarks: Vec<SourceWatermark>,
     mut columns: Vec<ColumnCatalog>,
     pk_names: Vec<String>,
     cdc_with_options: WithOptionsSecResolved,
     mut col_id_gen: ColumnIdGenerator,
     on_conflict: Option<OnConflict>,
-    with_version_column: Option<String>,
+    with_version_columns: Vec<String>,
     include_column_options: IncludeOption,
     table_name: ObjectName,
     resolved_table_name: String, // table name without schema prefix
@@ -829,6 +870,13 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
 
     let (mut columns, pk_column_ids, _row_id_index) =
         bind_pk_and_row_id_on_relation(columns, pk_names, true)?;
+
+    let watermark_descs = bind_source_watermark(
+        context.session_ctx(),
+        table_name.real_value(),
+        source_watermarks,
+        &columns,
+    )?;
 
     // NOTES: In auto schema change, default value is not provided in column definition.
     bind_sql_column_constraints(
@@ -861,14 +909,14 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
 
     let non_generated_column_descs = columns
         .iter()
-        .filter(|&c| (!c.is_generated()))
+        .filter(|&c| !c.is_generated())
         .map(|c| c.column_desc.clone())
         .collect_vec();
     let non_generated_column_num = non_generated_column_descs.len();
-    let cdc_table_type = CdcTableType::from_properties(&options);
+    let cdc_table_type = ExternalCdcTableType::from_properties(&options);
     let cdc_table_desc = CdcTableDesc {
         table_id,
-        source_id: source.id.into(), // id of cdc source streaming job
+        source_id: source.id, // id of cdc source streaming job
         external_table_name: external_table_name.clone(),
         pk: table_pk,
         columns: non_generated_column_descs,
@@ -878,7 +926,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     };
 
     tracing::debug!(?cdc_table_desc, "create cdc table");
-    let options = build_cdc_scan_options_with_options(context.with_options(), cdc_table_type)?;
+    let options = build_cdc_scan_options_with_options(context.with_options(), &cdc_table_type)?;
 
     let logical_scan = LogicalCdcScan::create(
         external_table_name.clone(),
@@ -897,7 +945,15 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
         vec![],
     );
 
-    let cdc_table_id = build_cdc_table_id(source.id, &external_table_name);
+    let cdc_table_id_external_table_name = if let ExternalCdcTableType::Postgres = cdc_table_type
+        && let Some(normalized_table_name) =
+            normalize_simple_postgres_quoted_table_name(&external_table_name)
+    {
+        normalized_table_name
+    } else {
+        external_table_name
+    };
+    let cdc_table_id = build_cdc_table_id(source.id, &cdc_table_id_external_table_name);
     let materialize = plan_root.gen_table_plan(
         context,
         resolved_table_name,
@@ -907,7 +963,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
             columns,
             pk_column_ids,
             row_id_index: None,
-            watermark_descs: vec![],
+            watermark_descs,
             source_catalog: Some((*source).clone()),
             version: col_id_gen.into_version(),
         },
@@ -915,7 +971,7 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
             definition,
             append_only: false,
             on_conflict: on_conflict.into(),
-            with_version_column,
+            with_version_columns,
             webhook_info: None,
             engine,
         },
@@ -924,14 +980,24 @@ pub(crate) fn gen_create_table_plan_for_cdc_table(
     let mut table = materialize.table().clone();
     table.owner = session.user_id();
     table.cdc_table_id = Some(cdc_table_id);
-
-    Ok((materialize.into(), table))
+    table.cdc_table_type = Some(cdc_table_type);
+    Ok((
+        ensure_sync_log_store_fragment_root(materialize.into()),
+        table,
+    ))
 }
 
+/// Derive connector properties and normalize `external_table_name` for CDC tables.
+///
+/// Returns (`connector_properties`, `normalized_external_table_name`) where:
+/// - For SQL Server: Normalizes 'db.schema.table' (3 parts) to 'schema.table' (2 parts),
+///   because users can optionally include database name for verification, but it needs to be
+///   stripped to match the format returned by Debezium's `extract_table_name()`.
+/// - For MySQL/Postgres: Returns the original `external_table_name` unchanged.
 fn derive_with_options_for_cdc_table(
     source_with_properties: &WithOptionsSecResolved,
     external_table_name: String,
-) -> Result<WithOptionsSecResolved> {
+) -> Result<(WithOptionsSecResolved, String)> {
     use source::cdc::{MYSQL_CDC_CONNECTOR, POSTGRES_CDC_CONNECTOR, SQL_SERVER_CDC_CONNECTOR};
     // we should remove the prefix from `full_table_name`
     let source_database_name: &str = source_with_properties
@@ -961,61 +1027,82 @@ fn derive_with_options_for_cdc_table(
                 }
                 with_options.insert(DATABASE_NAME_KEY.into(), db_name.into());
                 with_options.insert(TABLE_NAME_KEY.into(), table_name.into());
+                // Return original external_table_name unchanged for MySQL
+                return Ok((with_options, external_table_name));
             }
             POSTGRES_CDC_CONNECTOR => {
-                let (schema_name, table_name) = external_table_name
-                    .split_once('.')
-                    .ok_or_else(|| anyhow!("The upstream table name must contain schema name prefix, e.g. 'public.table'"))?;
+                let (schema_name, table_name) =
+                    parse_postgres_cdc_external_table_name(&external_table_name)?;
 
                 // insert 'schema.name' into connect properties
-                with_options.insert(SCHEMA_NAME_KEY.into(), schema_name.into());
-                with_options.insert(TABLE_NAME_KEY.into(), table_name.into());
+                with_options.insert(SCHEMA_NAME_KEY.into(), schema_name);
+                with_options.insert(TABLE_NAME_KEY.into(), table_name);
+                // Return original external_table_name unchanged for Postgres
+                return Ok((with_options, external_table_name));
             }
             SQL_SERVER_CDC_CONNECTOR => {
-                // SQL Server external table name can be in different formats:
-                // 1. 'databaseName.schemaName.tableName' (full format)
-                // 2. 'schemaName.tableName' (schema and table only)
-                // 3. 'tableName' (table only, will use default schema 'dbo')
-                // We will auto-fill missing parts from source configuration
+                // SQL Server external table name must be in one of two formats:
+                // 1. 'schemaName.tableName' (2 parts) - database is already specified in source
+                // 2. 'databaseName.schemaName.tableName' (3 parts) - for explicit verification
+                //
+                // We do NOT allow single table name (e.g., 't') because:
+                // - Unlike database name (already in source), schema name is NOT pre-specified
+                // - User must explicitly provide schema (even if it's 'dbo')
                 let parts: Vec<&str> = external_table_name.split('.').collect();
-                let (_, schema_name, table_name) = match parts.len() {
+                let (schema_name, table_name) = match parts.len() {
                     3 => {
-                        // Full format: database.schema.table
+                        // Format: database.schema.table
+                        // Verify that the database name matches the one in source definition
                         let db_name = parts[0];
                         let schema_name = parts[1];
                         let table_name = parts[2];
 
-                        // Verify database name matches source configuration
                         if db_name != source_database_name {
                             return Err(anyhow!(
-                                "The database name `{}` in the FROM clause is not the same as the database name `{}` in source definition",
+                                "The database name '{}' in FROM clause does not match the database name '{}' specified in source definition. \
+                                 You can either use 'schema.table' format (recommended) or ensure the database name matches.",
                                 db_name,
                                 source_database_name
                             ).into());
                         }
-                        (db_name, schema_name, table_name)
+                        (schema_name, table_name)
                     }
                     2 => {
-                        // Schema and table only: schema.table
+                        // Format: schema.table (recommended)
+                        // Database name is taken from source definition
                         let schema_name = parts[0];
                         let table_name = parts[1];
-                        (source_database_name, schema_name, table_name)
+                        (schema_name, table_name)
                     }
                     1 => {
-                        // Table only: table (use default schema 'dbo')
-                        let table_name = parts[0];
-                        (source_database_name, "dbo", table_name)
+                        // Format: table only
+                        // Reject with clear error message
+                        return Err(anyhow!(
+                            "Invalid table name format '{}'. For SQL Server CDC, you must specify the schema name. \
+                             Use 'schema.table' format (e.g., 'dbo.{}') or 'database.schema.table' format (e.g., '{}.dbo.{}').",
+                            external_table_name,
+                            external_table_name,
+                            source_database_name,
+                            external_table_name
+                        ).into());
                     }
                     _ => {
+                        // Invalid format (4+ parts or empty)
                         return Err(anyhow!(
-                            "The upstream table name must be in one of these formats: 'database.schema.table', 'schema.table', or 'table'"
+                            "Invalid table name format '{}'. Expected 'schema.table' or 'database.schema.table'.",
+                            external_table_name
                         ).into());
                     }
                 };
 
-                // insert 'schema.name' into connect properties
+                // Insert schema and table names into connector properties
                 with_options.insert(SCHEMA_NAME_KEY.into(), schema_name.into());
                 with_options.insert(TABLE_NAME_KEY.into(), table_name.into());
+
+                // Normalize external_table_name to 'schema.table' format
+                // This ensures consistency with extract_table_name() in message.rs
+                let normalized_external_table_name = format!("{}.{}", schema_name, table_name);
+                return Ok((with_options, normalized_external_table_name));
             }
             _ => {
                 return Err(RwError::from(anyhow!(
@@ -1025,7 +1112,85 @@ fn derive_with_options_for_cdc_table(
             }
         };
     }
-    Ok(with_options)
+    unreachable!("All valid CDC connectors should have returned by now")
+}
+
+/// Parse the schema/table name from the CDC `TABLE` clause.
+///
+/// Column names do not need the same parsing here: wildcard schema derivation reads
+/// them from PostgreSQL catalogs after the exact table has been identified.
+fn parse_postgres_cdc_external_table_name(external_table_name: &str) -> Result<(String, String)> {
+    let mut parts = vec![];
+    let mut current = String::new();
+    let mut chars = external_table_name.chars().peekable();
+    let mut in_quote = false;
+    let mut just_closed_quote = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quote = false;
+                    just_closed_quote = true;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '.' => {
+                    if current.is_empty() {
+                        return Err(anyhow!(
+                            "Invalid Postgres CDC table name '{}'. Expected 'schema.table'.",
+                            external_table_name
+                        )
+                        .into());
+                    }
+                    parts.push(std::mem::take(&mut current));
+                    just_closed_quote = false;
+                }
+                '"' if current.is_empty() => {
+                    in_quote = true;
+                }
+                '"' => {
+                    return Err(anyhow!(
+                        "Invalid Postgres CDC table name '{}'. Expected 'schema.table'.",
+                        external_table_name
+                    )
+                    .into());
+                }
+                _ if just_closed_quote => {
+                    return Err(anyhow!(
+                        "Invalid Postgres CDC table name '{}'. Expected 'schema.table'.",
+                        external_table_name
+                    )
+                    .into());
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+
+    if in_quote || current.is_empty() {
+        return Err(anyhow!(
+            "Invalid Postgres CDC table name '{}'. Expected 'schema.table'.",
+            external_table_name
+        )
+        .into());
+    }
+    parts.push(current);
+
+    if let [schema_name, table_name] = parts.as_slice() {
+        Ok((schema_name.clone(), table_name.clone()))
+    } else {
+        Err(
+            anyhow!("The upstream table name must contain schema name prefix, e.g. 'public.table'")
+                .into(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,7 +1206,7 @@ pub(super) async fn handle_create_table_plan(
     source_watermarks: Vec<SourceWatermark>,
     append_only: bool,
     on_conflict: Option<OnConflict>,
-    with_version_column: Option<String>,
+    with_version_columns: Vec<String>,
     include_column_options: IncludeOption,
     webhook_info: Option<WebhookSourceInfo>,
     engine: Engine,
@@ -1067,7 +1232,7 @@ pub(super) async fn handle_create_table_plan(
         definition: handler_args.normalized_sql.clone(),
         append_only,
         on_conflict: on_conflict.into(),
-        with_version_column: with_version_column.clone(),
+        with_version_columns: with_version_columns.clone(),
         webhook_info,
         engine,
     };
@@ -1133,13 +1298,13 @@ pub(super) async fn handle_create_table_plan(
                 session.get_database_and_schema_id_for_create(schema_name.clone())?;
 
             // cdc table cannot be append-only
-            let (format_encode, source_name) =
+            let (source_schema, source_name) =
                 Binder::resolve_schema_qualified_name(db_name, &cdc_table.source_name)?;
 
             let source = {
                 let catalog_reader = session.env().catalog_reader().read_guard();
                 let schema_path =
-                    SchemaPath::new(format_encode.as_deref(), &search_path, user_name);
+                    SchemaPath::new(source_schema.as_deref(), &search_path, user_name);
 
                 let (source, _) = catalog_reader.get_source_by_name(
                     db_name,
@@ -1148,10 +1313,11 @@ pub(super) async fn handle_create_table_plan(
                 )?;
                 source.clone()
             };
-            let cdc_with_options: WithOptionsSecResolved = derive_with_options_for_cdc_table(
-                &source.with_properties,
-                cdc_table.external_table_name.clone(),
-            )?;
+            let (cdc_with_options, normalized_external_table_name) =
+                derive_with_options_for_cdc_table(
+                    &source.with_properties,
+                    cdc_table.external_table_name.clone(),
+                )?;
 
             let (columns, pk_names) = match wildcard_idx {
                 Some(_) => bind_cdc_table_schema_externally(cdc_with_options.clone()).await?,
@@ -1177,7 +1343,6 @@ pub(super) async fn handle_create_table_plan(
                     let _config = ExternalTableConfig::try_from_btreemap(options, secret_refs)
                         .context("failed to extract external table config")?;
 
-                    // NOTE: if the external table has a default column, we will only treat it as a normal column.
                     (columns, pk_names)
                 }
             };
@@ -1188,14 +1353,15 @@ pub(super) async fn handle_create_table_plan(
             let (plan, table) = gen_create_table_plan_for_cdc_table(
                 context,
                 source,
-                cdc_table.external_table_name.clone(),
+                normalized_external_table_name,
                 column_defs,
+                source_watermarks,
                 columns,
                 pk_names,
                 cdc_with_options,
                 col_id_gen,
                 on_conflict,
-                with_version_column,
+                with_version_columns,
                 include_column_options,
                 table_name.clone(),
                 resolved_table_name,
@@ -1320,10 +1486,14 @@ fn sanity_check_for_table_on_cdc_source(
         .into());
     }
 
-    if !source_watermarks.is_empty() {
+    if !source_watermarks.is_empty()
+        && source_watermarks
+            .iter()
+            .any(|watermark| !watermark.with_ttl)
+    {
         return Err(ErrorCode::NotSupported(
-            "watermark defined on the table created from a CDC source".into(),
-            "Remove the Watermark definitions".into(),
+            "non-TTL watermark defined on the table created from a CDC source".into(),
+            "Use `WATERMARK ... WITH TTL` instead.".into(),
         )
         .into());
     }
@@ -1343,6 +1513,7 @@ async fn bind_cdc_table_schema_externally(
     let table = ExternalTableImpl::connect(config)
         .await
         .context("failed to auto derive table schema")?;
+
     Ok((
         table
             .column_descs()
@@ -1371,7 +1542,7 @@ fn bind_cdc_table_schema(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_create_table(
-    mut handler_args: HandlerArgs,
+    handler_args: HandlerArgs,
     table_name: ObjectName,
     column_defs: Vec<ColumnDef>,
     wildcard_idx: Option<usize>,
@@ -1381,7 +1552,7 @@ pub async fn handle_create_table(
     source_watermarks: Vec<SourceWatermark>,
     append_only: bool,
     on_conflict: Option<OnConflict>,
-    with_version_column: Option<String>,
+    with_version_columns: Vec<String>,
     cdc_table_info: Option<CdcTableInfo>,
     include_column_options: IncludeOption,
     webhook_info: Option<WebhookSourceInfo>,
@@ -1399,21 +1570,6 @@ pub async fn handle_create_table(
         risingwave_sqlparser::ast::Engine::Hummock => Engine::Hummock,
         risingwave_sqlparser::ast::Engine::Iceberg => Engine::Iceberg,
     };
-    if engine == Engine::Iceberg && handler_args.with_options.get_connector().is_some() {
-        // HACK: since we don't have atomic DDL, table with connector may lose data.
-        // FIXME: remove this after https://github.com/risingwavelabs/risingwave/issues/21863
-        if let Some(_rate_limit) = handler_args.with_options.insert(
-            OverwriteOptions::SOURCE_RATE_LIMIT_KEY.to_owned(),
-            "0".to_owned(),
-        ) {
-            // prevent user specified rate limit
-            return Err(ErrorCode::NotSupported(
-                "source_rate_limit for iceberg table engine during table creation".to_owned(),
-                "Please remove source_rate_limit from WITH options.".to_owned(),
-            )
-            .into());
-        }
-    }
 
     if let Either::Right(resp) = session.check_relation_name_duplicated(
         table_name.clone(),
@@ -1436,7 +1592,7 @@ pub async fn handle_create_table(
             source_watermarks,
             append_only,
             on_conflict,
-            with_version_column,
+            with_version_columns,
             include_column_options,
             webhook_info,
             engine,
@@ -1456,27 +1612,37 @@ pub async fn handle_create_table(
     );
 
     let dependencies = shared_source_id
-        .map(|id| HashSet::from([id as ObjectId]))
+        .map(|id| HashSet::from([id.as_object_id()]))
         .unwrap_or_default();
 
     // Handle engine
     match engine {
         Engine::Hummock => {
             let catalog_writer = session.catalog_writer()?;
-            catalog_writer
-                .create_table(
+            let action = match job_type {
+                TableJobType::SharedCdcSource => LongRunningNotificationAction::MonitorBackfillJob,
+                _ => LongRunningNotificationAction::DiagnoseBarrierLatency,
+            };
+            execute_with_long_running_notification(
+                catalog_writer.create_table(
                     source.map(|s| s.to_prost()),
                     hummock_table.to_prost(),
                     graph,
                     job_type,
                     if_not_exists,
                     dependencies,
-                )
-                .await?;
+                ),
+                &session,
+                "CREATE TABLE",
+                action,
+            )
+            .await?;
         }
         Engine::Iceberg => {
-            create_iceberg_engine_table(
-                session,
+            let hummock_table_name = hummock_table.name.clone();
+            session.create_staging_table(hummock_table.clone());
+            let res = Box::pin(create_iceberg_engine_table(
+                session.clone(),
                 handler_args,
                 source.map(|s| s.to_prost()),
                 hummock_table,
@@ -1484,8 +1650,10 @@ pub async fn handle_create_table(
                 table_name,
                 job_type,
                 if_not_exists,
-            )
-            .await?;
+            ))
+            .await;
+            session.drop_staging_table(&hummock_table_name);
+            res?
         }
     }
 
@@ -1511,80 +1679,18 @@ pub async fn create_iceberg_engine_table(
     job_type: PbTableJobType,
     if_not_exists: bool,
 ) -> Result<()> {
-    let meta_client = session.env().meta_client();
-    let meta_store_endpoint = meta_client.get_meta_store_endpoint().await?;
-
-    let meta_store_endpoint = url::Url::parse(&meta_store_endpoint).map_err(|_| {
-        ErrorCode::InternalError("failed to parse the meta store endpoint".to_owned())
-    })?;
-    let meta_store_backend = meta_store_endpoint.scheme().to_owned();
-    let meta_store_user = meta_store_endpoint.username().to_owned();
-    let meta_store_password = match meta_store_endpoint.password() {
-        Some(password) => percent_decode_str(password)
-            .decode_utf8()
-            .map_err(|_| {
-                ErrorCode::InternalError(
-                    "failed to parse password from meta store endpoint".to_owned(),
-                )
-            })?
-            .into_owned(),
-        None => "".to_owned(),
-    };
-    let meta_store_host = meta_store_endpoint
-        .host_str()
-        .ok_or_else(|| {
-            ErrorCode::InternalError("failed to parse host from meta store endpoint".to_owned())
-        })?
-        .to_owned();
-    let meta_store_port = meta_store_endpoint.port().ok_or_else(|| {
-        ErrorCode::InternalError("failed to parse port from meta store endpoint".to_owned())
-    })?;
-    let meta_store_database = meta_store_endpoint
-        .path()
-        .trim_start_matches('/')
-        .to_owned();
-
-    let Ok(meta_backend) = MetaBackend::from_str(&meta_store_backend, true) else {
-        bail!("failed to parse meta backend: {}", meta_store_backend);
-    };
-
-    let catalog_uri = match meta_backend {
-        MetaBackend::Postgres => {
-            format!(
-                "jdbc:postgresql://{}:{}/{}",
-                meta_store_host.clone(),
-                meta_store_port.clone(),
-                meta_store_database.clone()
-            )
-        }
-        MetaBackend::Mysql => {
-            format!(
-                "jdbc:mysql://{}:{}/{}",
-                meta_store_host.clone(),
-                meta_store_port.clone(),
-                meta_store_database.clone()
-            )
-        }
-        MetaBackend::Sqlite | MetaBackend::Sql | MetaBackend::Mem => {
-            bail!(
-                "Unsupported meta backend for iceberg engine table: {}",
-                meta_store_backend
-            );
-        }
-    };
-
     let rw_db_name = session
         .env()
         .catalog_reader()
         .read_guard()
-        .get_database_by_id(&table.database_id)?
+        .get_database_by_id(table.database_id)?
         .name()
         .to_owned();
     let rw_schema_name = session
         .env()
         .catalog_reader()
         .read_guard()
-        .get_schema_by_id(&table.database_id, &table.schema_id)?
+        .get_schema_by_id(table.database_id, table.schema_id)?
         .name()
         .clone();
     let iceberg_catalog_name = rw_db_name.clone();
@@ -1622,20 +1728,85 @@ pub async fn create_iceberg_engine_table(
 
                 let mut with_common = BTreeMap::new();
                 with_common.insert("connector".to_owned(), "iceberg".to_owned());
-                with_common.insert("database.name".to_owned(), iceberg_database_name.to_owned());
-                with_common.insert("table.name".to_owned(), iceberg_table_name.to_owned());
+                with_common.insert("database.name".to_owned(), iceberg_database_name);
+                with_common.insert("table.name".to_owned(), iceberg_table_name);
 
-                if let Some(s) = params.properties.get("hosted_catalog")
-                    && s.eq_ignore_ascii_case("true")
-                {
+                let hosted_catalog = params
+                    .properties
+                    .get("hosted_catalog")
+                    .map(|s| s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if hosted_catalog {
+                    let meta_client = session.env().meta_client();
+                    let meta_store_endpoint = meta_client.get_meta_store_endpoint().await?;
+
+                    let meta_store_endpoint =
+                        url::Url::parse(&meta_store_endpoint).map_err(|_| {
+                            ErrorCode::InternalError(
+                                "failed to parse the meta store endpoint".to_owned(),
+                            )
+                        })?;
+                    let meta_store_backend = meta_store_endpoint.scheme().to_owned();
+                    let meta_store_user = meta_store_endpoint.username().to_owned();
+                    let meta_store_password = match meta_store_endpoint.password() {
+                        Some(password) => percent_decode_str(password)
+                            .decode_utf8()
+                            .map_err(|_| {
+                                ErrorCode::InternalError(
+                                    "failed to parse password from meta store endpoint".to_owned(),
+                                )
+                            })?
+                            .into_owned(),
+                        None => "".to_owned(),
+                    };
+                    let meta_store_host = meta_store_endpoint
+                        .host_str()
+                        .ok_or_else(|| {
+                            ErrorCode::InternalError(
+                                "failed to parse host from meta store endpoint".to_owned(),
+                            )
+                        })?
+                        .to_owned();
+                    let meta_store_port = meta_store_endpoint.port().ok_or_else(|| {
+                        ErrorCode::InternalError(
+                            "failed to parse port from meta store endpoint".to_owned(),
+                        )
+                    })?;
+                    let meta_store_database = meta_store_endpoint
+                        .path()
+                        .trim_start_matches('/')
+                        .to_owned();
+
+                    let Ok(meta_backend) = MetaBackend::from_str(&meta_store_backend, true) else {
+                        bail!("failed to parse meta backend: {}", meta_store_backend);
+                    };
+
+                    let catalog_uri = match meta_backend {
+                        MetaBackend::Postgres => {
+                            format!(
+                                "jdbc:postgresql://{}:{}/{}",
+                                meta_store_host, meta_store_port, meta_store_database
+                            )
+                        }
+                        MetaBackend::Mysql => {
+                            format!(
+                                "jdbc:mysql://{}:{}/{}",
+                                meta_store_host, meta_store_port, meta_store_database
+                            )
+                        }
+                        MetaBackend::Sqlite | MetaBackend::Sql | MetaBackend::Mem => {
+                            bail!(
+                                "Unsupported meta backend for iceberg engine table: {}",
+                                meta_store_backend
+                            );
+                        }
+                    };
+
                     with_common.insert("catalog.type".to_owned(), "jdbc".to_owned());
-                    with_common.insert("catalog.uri".to_owned(), catalog_uri.to_owned());
-                    with_common.insert("catalog.jdbc.user".to_owned(), meta_store_user.to_owned());
-                    with_common.insert(
-                        "catalog.jdbc.password".to_owned(),
-                        meta_store_password.clone(),
-                    );
-                    with_common.insert("catalog.name".to_owned(), iceberg_catalog_name.to_owned());
+                    with_common.insert("catalog.uri".to_owned(), catalog_uri);
+                    with_common.insert("catalog.jdbc.user".to_owned(), meta_store_user);
+                    with_common.insert("catalog.jdbc.password".to_owned(), meta_store_password);
+                    with_common.insert("catalog.name".to_owned(), iceberg_catalog_name);
                 }
 
                 with_common
@@ -1660,24 +1831,12 @@ pub async fn create_iceberg_engine_table(
         .map(|c| c.to_string())
         .collect::<Vec<String>>();
 
-    // For the table without primary key. We will use `_row_id` as primary key
-    let sink_from = if pks.len() == 1 && pks[0].eq(ROW_ID_COLUMN_NAME) {
+    // For the table without primary key. We will use `_row_id` as primary key.
+    if pks.len() == 1 && pks[0].eq(ROW_ID_COLUMN_NAME) {
         pks = vec![RISINGWAVE_ICEBERG_ROW_ID.to_owned()];
-        let [stmt]: [_; 1] = Parser::parse_sql(&format!(
-            "select {} as {}, * from {}",
-            ROW_ID_COLUMN_NAME, RISINGWAVE_ICEBERG_ROW_ID, table_name
-        ))
-        .context("unable to parse query")?
-        .try_into()
-        .unwrap();
+    }
 
-        let Statement::Query(query) = &stmt else {
-            panic!("unexpected statement: {:?}", stmt);
-        };
-        CreateSink::AsQuery(query.clone())
-    } else {
-        CreateSink::From(table_name.clone())
-    };
+    let sink_from = CreateSink::From(table_name.clone());
 
     let mut sink_name = table_name.clone();
     *sink_name.0.last_mut().unwrap() = Ident::from(
@@ -1698,11 +1857,23 @@ pub async fn create_iceberg_engine_table(
 
     let mut sink_with = with_common.clone();
 
+    let enable_pk_index = handler_args
+        .with_options
+        .get(ENABLE_PK_INDEX)
+        .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+
+    // Iceberg with pk index does not support auto schema change yet.
+    if !enable_pk_index {
+        sink_with.insert(AUTO_SCHEMA_CHANGE_KEY.to_owned(), "true".to_owned());
+    }
+
     if table.append_only {
         sink_with.insert("type".to_owned(), "append-only".to_owned());
     } else {
-        sink_with.insert("primary_key".to_owned(), pks.join(","));
         sink_with.insert("type".to_owned(), "upsert".to_owned());
+        if !enable_pk_index {
+            sink_with.insert("primary_key".to_owned(), pks.join(","));
+        }
     }
     // sink_with.insert(SINK_SNAPSHOT_OPTION.to_owned(), "false".to_owned());
     //
@@ -1729,13 +1900,13 @@ pub async fn create_iceberg_engine_table(
         .unwrap_or_else(|| "60".to_owned());
     let commit_checkpoint_interval = commit_checkpoint_interval.parse::<u32>().map_err(|_| {
         ErrorCode::InvalidInputSyntax(format!(
-            "commit_checkpoint_interval must be a positive integer: {}",
+            "commit_checkpoint_interval must be greater than 0: {}",
             commit_checkpoint_interval
         ))
     })?;
 
     if commit_checkpoint_interval == 0 {
-        bail!("commit_checkpoint_interval must be a positive integer: 0");
+        bail!("commit_checkpoint_interval must be greater than 0");
     }
 
     // remove commit_checkpoint_interval from source options, otherwise it will be considered as an unknown field.
@@ -1761,10 +1932,6 @@ pub async fn create_iceberg_engine_table(
     if let Some(enable_compaction) = handler_args.with_options.get(ENABLE_COMPACTION) {
         match enable_compaction.to_lowercase().as_str() {
             "true" => {
-                risingwave_common::license::Feature::IcebergCompaction
-                    .check_available()
-                    .map_err(|e| anyhow::anyhow!(e))?;
-
                 sink_with.insert(ENABLE_COMPACTION.to_owned(), "true".to_owned());
             }
             "false" => {
@@ -1784,24 +1951,18 @@ pub async fn create_iceberg_engine_table(
             .as_mut()
             .map(|x| x.with_properties.remove("enable_compaction"));
     } else {
-        sink_with.insert(
-            ENABLE_COMPACTION.to_owned(),
-            risingwave_common::license::Feature::IcebergCompaction
-                .check_available()
-                .is_ok()
-                .to_string(),
-        );
+        sink_with.insert(ENABLE_COMPACTION.to_owned(), "true".to_owned());
     }
 
     if let Some(compaction_interval_sec) = handler_args.with_options.get(COMPACTION_INTERVAL_SEC) {
         let compaction_interval_sec = compaction_interval_sec.parse::<u64>().map_err(|_| {
             ErrorCode::InvalidInputSyntax(format!(
-                "compaction_interval_sec must be a positive integer: {}",
+                "compaction_interval_sec must be greater than 0: {}",
                 commit_checkpoint_interval
             ))
         })?;
         if compaction_interval_sec == 0 {
-            bail!("compaction_interval_sec must be a positive integer: 0");
+            bail!("compaction_interval_sec must be greater than 0");
         }
         sink_with.insert(
             "compaction_interval_sec".to_owned(),
@@ -1813,18 +1974,21 @@ pub async fn create_iceberg_engine_table(
             .map(|x| x.with_properties.remove("compaction_interval_sec"));
     }
 
-    if let Some(enable_snapshot_expiration) =
+    let has_enabled_snapshot_expiration = if let Some(enable_snapshot_expiration) =
         handler_args.with_options.get(ENABLE_SNAPSHOT_EXPIRATION)
     {
+        // remove enable_snapshot_expiration from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(ENABLE_SNAPSHOT_EXPIRATION));
         match enable_snapshot_expiration.to_lowercase().as_str() {
             "true" => {
-                risingwave_common::license::Feature::IcebergCompaction
-                    .check_available()
-                    .map_err(|e| anyhow::anyhow!(e))?;
                 sink_with.insert(ENABLE_SNAPSHOT_EXPIRATION.to_owned(), "true".to_owned());
+                true
             }
             "false" => {
                 sink_with.insert(ENABLE_SNAPSHOT_EXPIRATION.to_owned(), "false".to_owned());
+                false
             }
             _ => {
                 return Err(ErrorCode::InvalidInputSyntax(format!(
@@ -1834,35 +1998,104 @@ pub async fn create_iceberg_engine_table(
                 .into());
             }
         }
+    } else {
+        sink_with.insert(ENABLE_SNAPSHOT_EXPIRATION.to_owned(), "true".to_owned());
+        true
+    };
 
-        // remove enable_snapshot_expiration from source options, otherwise it will be considered as an unknown field.
+    if has_enabled_snapshot_expiration {
+        // configuration for snapshot expiration
+        if let Some(snapshot_expiration_retain_last) = handler_args
+            .with_options
+            .get(SNAPSHOT_EXPIRATION_RETAIN_LAST)
+        {
+            sink_with.insert(
+                SNAPSHOT_EXPIRATION_RETAIN_LAST.to_owned(),
+                snapshot_expiration_retain_last.to_owned(),
+            );
+            // remove snapshot_expiration_retain_last from source options, otherwise it will be considered as an unknown field.
+            source
+                .as_mut()
+                .map(|x| x.with_properties.remove(SNAPSHOT_EXPIRATION_RETAIN_LAST));
+        }
+
+        if let Some(snapshot_expiration_max_age) = handler_args
+            .with_options
+            .get(SNAPSHOT_EXPIRATION_MAX_AGE_MILLIS)
+        {
+            sink_with.insert(
+                SNAPSHOT_EXPIRATION_MAX_AGE_MILLIS.to_owned(),
+                snapshot_expiration_max_age.to_owned(),
+            );
+            // remove snapshot_expiration_max_age from source options, otherwise it will be considered as an unknown field.
+            source
+                .as_mut()
+                .map(|x| x.with_properties.remove(SNAPSHOT_EXPIRATION_MAX_AGE_MILLIS));
+        }
+
+        if let Some(snapshot_expiration_clear_expired_files) = handler_args
+            .with_options
+            .get(SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_FILES)
+        {
+            sink_with.insert(
+                SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_FILES.to_owned(),
+                snapshot_expiration_clear_expired_files.to_owned(),
+            );
+            // remove snapshot_expiration_clear_expired_files from source options, otherwise it will be considered as an unknown field.
+            source.as_mut().map(|x| {
+                x.with_properties
+                    .remove(SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_FILES)
+            });
+        }
+
+        if let Some(snapshot_expiration_clear_expired_meta_data) = handler_args
+            .with_options
+            .get(SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_META_DATA)
+        {
+            sink_with.insert(
+                SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_META_DATA.to_owned(),
+                snapshot_expiration_clear_expired_meta_data.to_owned(),
+            );
+            // remove snapshot_expiration_clear_expired_meta_data from source options, otherwise it will be considered as an unknown field.
+            source.as_mut().map(|x| {
+                x.with_properties
+                    .remove(SNAPSHOT_EXPIRATION_CLEAR_EXPIRED_META_DATA)
+            });
+        }
+    }
+
+    if let Some(format_version) = handler_args.with_options.get(FORMAT_VERSION) {
+        let format_version = format_version.parse::<u8>().map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "format_version must be 1, 2 or 3: {}",
+                format_version
+            ))
+        })?;
+        if format_version != 1 && format_version != 2 && format_version != 3 {
+            bail!("format_version must be 1, 2 or 3");
+        }
+        sink_with.insert(FORMAT_VERSION.to_owned(), format_version.to_string());
+
+        // remove format_version from source options, otherwise it will be considered as an unknown field.
         source
             .as_mut()
-            .map(|x| x.with_properties.remove(ENABLE_SNAPSHOT_EXPIRATION));
-    } else {
-        sink_with.insert(
-            ENABLE_SNAPSHOT_EXPIRATION.to_owned(),
-            risingwave_common::license::Feature::IcebergCompaction
-                .check_available()
-                .is_ok()
-                .to_string(),
-        );
+            .map(|x| x.with_properties.remove(FORMAT_VERSION));
     }
 
     if let Some(write_mode) = handler_args.with_options.get(WRITE_MODE) {
-        match write_mode.to_lowercase().as_str() {
-            ICEBERG_WRITE_MODE_MERGE_ON_READ => {
-                sink_with.insert(
-                    WRITE_MODE.to_owned(),
-                    ICEBERG_WRITE_MODE_MERGE_ON_READ.to_owned(),
-                );
+        let write_mode = IcebergWriteMode::try_from(write_mode.as_str()).map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "invalid write_mode: {}, must be one of: {}, {}",
+                write_mode, ICEBERG_WRITE_MODE_MERGE_ON_READ, ICEBERG_WRITE_MODE_COPY_ON_WRITE
+            ))
+        })?;
+
+        match write_mode {
+            IcebergWriteMode::MergeOnRead => {
+                sink_with.insert(WRITE_MODE.to_owned(), write_mode.as_str().to_owned());
             }
 
-            ICEBERG_WRITE_MODE_COPY_ON_WRITE => {
-                risingwave_common::license::Feature::IcebergCompaction
-                    .check_available()
-                    .map_err(|e| anyhow::anyhow!(e))?;
-
+            IcebergWriteMode::CopyOnWrite => {
                 if table.append_only {
                     return Err(ErrorCode::NotSupported(
                         "COPY ON WRITE is not supported for append-only iceberg table".to_owned(),
@@ -1871,18 +2104,7 @@ pub async fn create_iceberg_engine_table(
                     .into());
                 }
 
-                sink_with.insert(
-                    WRITE_MODE.to_owned(),
-                    ICEBERG_WRITE_MODE_COPY_ON_WRITE.to_owned(),
-                );
-            }
-
-            _ => {
-                return Err(ErrorCode::InvalidInputSyntax(format!(
-                    "write_mode must be one of: {}, {}",
-                    ICEBERG_WRITE_MODE_MERGE_ON_READ, ICEBERG_WRITE_MODE_COPY_ON_WRITE
-                ))
-                .into());
+                sink_with.insert(WRITE_MODE.to_owned(), write_mode.as_str().to_owned());
             }
         }
 
@@ -1895,6 +2117,265 @@ pub async fn create_iceberg_engine_table(
             WRITE_MODE.to_owned(),
             ICEBERG_WRITE_MODE_MERGE_ON_READ.to_owned(),
         );
+    }
+
+    if let Some(enable_pk_index) = handler_args.with_options.get(ENABLE_PK_INDEX) {
+        match enable_pk_index.to_lowercase().as_str() {
+            "true" => {
+                sink_with.insert(ENABLE_PK_INDEX.to_owned(), "true".to_owned());
+            }
+            "false" => {
+                sink_with.insert(ENABLE_PK_INDEX.to_owned(), "false".to_owned());
+            }
+            _ => {
+                return Err(ErrorCode::InvalidInputSyntax(format!(
+                    "enable_pk_index must be true or false: {}",
+                    enable_pk_index
+                ))
+                .into());
+            }
+        }
+
+        // remove enable_pk_index from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(ENABLE_PK_INDEX));
+    }
+
+    if let Some(max_snapshots_num_before_compaction) =
+        handler_args.with_options.get(COMPACTION_MAX_SNAPSHOTS_NUM)
+    {
+        let max_snapshots_num_before_compaction = max_snapshots_num_before_compaction
+            .parse::<u32>()
+            .map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "{} must be greater than 0: {}",
+                    COMPACTION_MAX_SNAPSHOTS_NUM, max_snapshots_num_before_compaction
+                ))
+            })?;
+
+        if max_snapshots_num_before_compaction == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_MAX_SNAPSHOTS_NUM
+            ));
+        }
+
+        sink_with.insert(
+            COMPACTION_MAX_SNAPSHOTS_NUM.to_owned(),
+            max_snapshots_num_before_compaction.to_string(),
+        );
+
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(COMPACTION_MAX_SNAPSHOTS_NUM));
+    }
+
+    if let Some(small_files_threshold_mb) = handler_args
+        .with_options
+        .get(COMPACTION_SMALL_FILES_THRESHOLD_MB)
+    {
+        let small_files_threshold_mb = small_files_threshold_mb.parse::<u64>().map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "{} must be greater than 0: {}",
+                COMPACTION_SMALL_FILES_THRESHOLD_MB, small_files_threshold_mb
+            ))
+        })?;
+        if small_files_threshold_mb == 0 {
+            bail!(format!(
+                "{} must be a greater than 0",
+                COMPACTION_SMALL_FILES_THRESHOLD_MB
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_SMALL_FILES_THRESHOLD_MB.to_owned(),
+            small_files_threshold_mb.to_string(),
+        );
+
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source.as_mut().map(|x| {
+            x.with_properties
+                .remove(COMPACTION_SMALL_FILES_THRESHOLD_MB)
+        });
+    }
+
+    if let Some(delete_files_count_threshold) = handler_args
+        .with_options
+        .get(COMPACTION_DELETE_FILES_COUNT_THRESHOLD)
+    {
+        let delete_files_count_threshold =
+            delete_files_count_threshold.parse::<usize>().map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "{} must be greater than 0: {}",
+                    COMPACTION_DELETE_FILES_COUNT_THRESHOLD, delete_files_count_threshold
+                ))
+            })?;
+        if delete_files_count_threshold == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_DELETE_FILES_COUNT_THRESHOLD
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_DELETE_FILES_COUNT_THRESHOLD.to_owned(),
+            delete_files_count_threshold.to_string(),
+        );
+
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source.as_mut().map(|x| {
+            x.with_properties
+                .remove(COMPACTION_DELETE_FILES_COUNT_THRESHOLD)
+        });
+    }
+
+    if let Some(trigger_snapshot_count) = handler_args
+        .with_options
+        .get(COMPACTION_TRIGGER_SNAPSHOT_COUNT)
+    {
+        let trigger_snapshot_count = trigger_snapshot_count.parse::<usize>().map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "{} must be greater than 0: {}",
+                COMPACTION_TRIGGER_SNAPSHOT_COUNT, trigger_snapshot_count
+            ))
+        })?;
+        if trigger_snapshot_count == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_TRIGGER_SNAPSHOT_COUNT
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_TRIGGER_SNAPSHOT_COUNT.to_owned(),
+            trigger_snapshot_count.to_string(),
+        );
+
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(COMPACTION_TRIGGER_SNAPSHOT_COUNT));
+    }
+
+    if let Some(target_file_size_mb) = handler_args
+        .with_options
+        .get(COMPACTION_TARGET_FILE_SIZE_MB)
+    {
+        let target_file_size_mb = target_file_size_mb.parse::<u64>().map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "{} must be greater than 0: {}",
+                COMPACTION_TARGET_FILE_SIZE_MB, target_file_size_mb
+            ))
+        })?;
+        if target_file_size_mb == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_TARGET_FILE_SIZE_MB
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_TARGET_FILE_SIZE_MB.to_owned(),
+            target_file_size_mb.to_string(),
+        );
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(COMPACTION_TARGET_FILE_SIZE_MB));
+    }
+
+    if let Some(compaction_type) = handler_args.with_options.get(COMPACTION_TYPE) {
+        let compaction_type = CompactionType::try_from(compaction_type.as_str()).map_err(|_| {
+            ErrorCode::InvalidInputSyntax(format!(
+                "invalid compaction_type: {}, must be one of {:?}",
+                compaction_type,
+                [
+                    CompactionType::Full,
+                    CompactionType::SmallFiles,
+                    CompactionType::FilesWithDelete
+                ]
+            ))
+        })?;
+
+        sink_with.insert(
+            COMPACTION_TYPE.to_owned(),
+            compaction_type.as_str().to_owned(),
+        );
+
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source
+            .as_mut()
+            .map(|x| x.with_properties.remove(COMPACTION_TYPE));
+    }
+
+    if let Some(write_parquet_compression) = handler_args
+        .with_options
+        .get(COMPACTION_WRITE_PARQUET_COMPRESSION)
+    {
+        sink_with.insert(
+            COMPACTION_WRITE_PARQUET_COMPRESSION.to_owned(),
+            write_parquet_compression.to_owned(),
+        );
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source.as_mut().map(|x| {
+            x.with_properties
+                .remove(COMPACTION_WRITE_PARQUET_COMPRESSION)
+        });
+    }
+
+    if let Some(write_parquet_max_row_group_rows) = handler_args
+        .with_options
+        .get(COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS)
+    {
+        let write_parquet_max_row_group_rows = write_parquet_max_row_group_rows
+            .parse::<usize>()
+            .map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "{} must be a positive integer: {}",
+                    COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS, write_parquet_max_row_group_rows
+                ))
+            })?;
+        if write_parquet_max_row_group_rows == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS.to_owned(),
+            write_parquet_max_row_group_rows.to_string(),
+        );
+        // remove from source options, otherwise it will be considered as an unknown field.
+        source.as_mut().map(|x| {
+            x.with_properties
+                .remove(COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_ROWS)
+        });
+    }
+
+    if let Some(write_parquet_max_row_group_bytes) = handler_args
+        .with_options
+        .get(COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES)
+    {
+        let write_parquet_max_row_group_bytes = write_parquet_max_row_group_bytes
+            .parse::<usize>()
+            .map_err(|_| {
+                ErrorCode::InvalidInputSyntax(format!(
+                    "{} must be a positive integer: {}",
+                    COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES, write_parquet_max_row_group_bytes
+                ))
+            })?;
+        if write_parquet_max_row_group_bytes == 0 {
+            bail!(format!(
+                "{} must be greater than 0",
+                COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES
+            ));
+        }
+        sink_with.insert(
+            COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES.to_owned(),
+            write_parquet_max_row_group_bytes.to_string(),
+        );
+        source.as_mut().map(|x| {
+            x.with_properties
+                .remove(COMPACTION_WRITE_PARQUET_MAX_ROW_GROUP_BYTES)
+        });
     }
 
     let partition_by = handler_args
@@ -1916,7 +2397,7 @@ pub async fn create_iceberg_engine_table(
                     ))
                 })?;
 
-            partition_columns.push(column.to_owned());
+            partition_columns.push(column);
         }
 
         ensure_partition_columns_are_prefix_of_primary_key(&partition_columns, &pks).map_err(
@@ -1935,8 +2416,27 @@ pub async fn create_iceberg_engine_table(
             .map(|x| x.with_properties.remove("partition_by"));
     }
 
+    let order_key = handler_args
+        .with_options
+        .get(ORDER_KEY)
+        .map(|v| v.to_owned());
+    if let Some(order_key) = &order_key {
+        validate_order_key_columns(order_key, table.columns().iter().map(|col| col.name()))
+            .map_err(|err| ErrorCode::InvalidInputSyntax(err.to_report_string()))?;
+
+        sink_with.insert(ORDER_KEY.to_owned(), order_key.to_owned());
+
+        source.as_mut().map(|x| x.with_properties.remove(ORDER_KEY));
+    }
+
     sink_handler_args.with_options =
         WithOptions::new(sink_with, Default::default(), connection_ref.clone());
+    let SinkPlanContext {
+        sink_plan,
+        sink_catalog,
+        ..
+    } = gen_sink_plan(sink_handler_args, create_sink_stmt, None, true).await?;
+    let sink_graph = build_graph(sink_plan, Some(GraphJobType::Sink))?;
 
     let mut source_name = table_name.clone();
     *source_name.0.last_mut().unwrap() = Ident::from(
@@ -1960,44 +2460,95 @@ pub async fn create_iceberg_engine_table(
     source_handler_args.with_options =
         WithOptions::new(source_with, Default::default(), connection_ref);
 
+    let overwrite_options = OverwriteOptions::new(&mut source_handler_args);
+    let format_encode = create_source_stmt.format_encode.into_v2_with_warning();
+    let (with_properties, refresh_mode) =
+        bind_connector_props(&source_handler_args, &format_encode, true)?;
+
+    // Create iceberg sink table, used for iceberg source column binding. See `bind_columns_from_source_for_non_cdc` for more details.
+    // TODO: We can derive the columns directly from table definition in the future, so that we don't need to pre-create the table catalog.
+    let (iceberg_catalog, table_identifier) = {
+        let sink_param = SinkParam::try_from_sink_catalog(sink_catalog.clone())?;
+        let iceberg_sink = IcebergSink::try_from(sink_param)?;
+        iceberg_sink.create_table_if_not_exists().await?;
+
+        let iceberg_catalog = iceberg_sink.config.create_catalog().await?;
+        let table_identifier = iceberg_sink.config.full_table_name()?;
+        (iceberg_catalog, table_identifier)
+    };
+
+    let create_source_type = CreateSourceType::for_newly_created(&session, &*with_properties);
+    let (columns_from_resolve_source, source_info) = bind_columns_from_source(
+        &session,
+        &format_encode,
+        Either::Left(&with_properties),
+        create_source_type,
+    )
+    .await?;
+    let mut col_id_gen = ColumnIdGenerator::new_initial();
+
+    let iceberg_source_catalog = bind_create_source_or_table_with_connector(
+        source_handler_args,
+        create_source_stmt.source_name,
+        format_encode,
+        with_properties,
+        &create_source_stmt.columns,
+        create_source_stmt.constraints,
+        create_source_stmt.wildcard_idx,
+        create_source_stmt.source_watermarks,
+        columns_from_resolve_source,
+        source_info,
+        create_source_stmt.include_column_options,
+        &mut col_id_gen,
+        create_source_type,
+        overwrite_options.source_rate_limit,
+        SqlColumnStrategy::FollowChecked,
+        refresh_mode,
+    )
+    .await?;
+
     // before we create the table, ensure the JVM is initialized as we use jdbc catalog right now.
     // If JVM isn't initialized successfully, current not atomic ddl will result in a partially created iceberg engine table.
-    let _ = JVM.get_or_init()?;
+    let _ = Jvm::get_or_init()?;
 
     let catalog_writer = session.catalog_writer()?;
-    // TODO(iceberg): make iceberg engine table creation ddl atomic
-    let has_connector = source.is_some();
-    catalog_writer
-        .create_table(
-            source,
-            table.to_prost(),
-            graph,
-            job_type,
+    let action = match job_type {
+        TableJobType::SharedCdcSource => LongRunningNotificationAction::MonitorBackfillJob,
+        _ => LongRunningNotificationAction::DiagnoseBarrierLatency,
+    };
+    let res = execute_with_long_running_notification(
+        catalog_writer.create_iceberg_table(
+            PbTableJobInfo {
+                source,
+                table: Some(table.to_prost()),
+                fragment_graph: Some(graph),
+                job_type: job_type as _,
+            },
+            PbSinkJobInfo {
+                sink: Some(sink_catalog.to_proto()),
+                fragment_graph: Some(sink_graph),
+            },
+            iceberg_source_catalog.to_prost(),
             if_not_exists,
-            HashSet::default(),
-        )
-        .await?;
-    let res = create_sink::handle_create_sink(sink_handler_args, create_sink_stmt, true).await;
-    if res.is_err() {
-        // Since we don't support ddl atomicity, we need to drop the partial created table.
-        handle_drop_table(handler_args.clone(), table_name.clone(), true, true).await?;
-        res?;
-    }
-    let res = create_source::handle_create_source(source_handler_args, create_source_stmt).await;
-    if res.is_err() {
-        // Since we don't support ddl atomicity, we need to drop the partial created table.
-        handle_drop_table(handler_args.clone(), table_name.clone(), true, true).await?;
-        res?;
-    }
+        ),
+        &session,
+        "CREATE TABLE",
+        action,
+    )
+    .await;
 
-    if has_connector {
-        alter_streaming_rate_limit::handle_alter_streaming_rate_limit(
-            handler_args,
-            PbThrottleTarget::TableWithSource,
-            table_name,
-            -1,
-        )
-        .await?;
+    if res.is_err() {
+        let _ = iceberg_catalog
+            .drop_table(&table_identifier)
+            .await
+            .inspect_err(|err| {
+                tracing::error!(
+                    "failed to drop iceberg table {} after create iceberg engine table failed: {}",
+                    table_identifier,
+                    err.as_report()
+                );
+            });
+        res?
     }
 
     Ok(())
@@ -2070,7 +2621,7 @@ pub async fn generate_stream_graph_for_replace_table(
         source_watermarks,
         append_only,
         on_conflict,
-        with_version_column,
+        with_version_columns,
         wildcard_idx,
         cdc_table_info,
         format_encode,
@@ -2108,7 +2659,10 @@ pub async fn generate_stream_graph_for_replace_table(
         definition: handler_args.normalized_sql.clone(),
         append_only,
         on_conflict: on_conflict.into(),
-        with_version_column: with_version_column.as_ref().map(|x| x.real_value()),
+        with_version_columns: with_version_columns
+            .iter()
+            .map(|col| col.real_value())
+            .collect(),
         webhook_info: original_catalog.webhook_info.clone(),
         engine,
     };
@@ -2147,14 +2701,23 @@ pub async fn generate_stream_graph_for_replace_table(
             ((plan, None, table), TableJobType::General)
         }
         (None, Some(cdc_table)) => {
+            sanity_check_for_table_on_cdc_source(
+                append_only,
+                &columns,
+                &wildcard_idx,
+                &constraints,
+                &source_watermarks,
+            )?;
+
             let session = &handler_args.session;
-            let (source, resolved_table_name, database_id, schema_id) =
+            let (source, resolved_table_name) =
                 get_source_and_resolved_table_name(session, cdc_table.clone(), table_name.clone())?;
 
-            let cdc_with_options = derive_with_options_for_cdc_table(
-                &source.with_properties,
-                cdc_table.external_table_name.clone(),
-            )?;
+            let (cdc_with_options, normalized_external_table_name) =
+                derive_with_options_for_cdc_table(
+                    &source.with_properties,
+                    cdc_table.external_table_name.clone(),
+                )?;
 
             let (column_catalogs, pk_names) = bind_cdc_table_schema(&columns, &constraints, true)?;
 
@@ -2163,19 +2726,23 @@ pub async fn generate_stream_graph_for_replace_table(
             let (plan, table) = gen_create_table_plan_for_cdc_table(
                 context,
                 source,
-                cdc_table.external_table_name.clone(),
+                normalized_external_table_name,
                 columns,
+                source_watermarks,
                 column_catalogs,
                 pk_names,
                 cdc_with_options,
                 col_id_gen,
                 on_conflict,
-                with_version_column.map(|x| x.real_value()),
+                with_version_columns
+                    .iter()
+                    .map(|col| col.real_value())
+                    .collect(),
                 include_column_options,
                 table_name,
                 resolved_table_name,
-                database_id,
-                schema_id,
+                original_catalog.database_id,
+                original_catalog.schema_id,
                 original_catalog.id(),
                 engine,
             )?;
@@ -2206,7 +2773,7 @@ pub async fn generate_stream_graph_for_replace_table(
         table.associated_source_id = Some(source_id);
 
         let source = source.as_mut().unwrap();
-        source.id = source_id.table_id;
+        source.id = source_id;
         source.associated_table_id = Some(table.id());
     }
 
@@ -2217,19 +2784,16 @@ fn get_source_and_resolved_table_name(
     session: &Arc<SessionImpl>,
     cdc_table: CdcTableInfo,
     table_name: ObjectName,
-) -> Result<(Arc<SourceCatalog>, String, DatabaseId, SchemaId)> {
+) -> Result<(Arc<SourceCatalog>, String)> {
     let db_name = &session.database();
-    let (schema_name, resolved_table_name) =
-        Binder::resolve_schema_qualified_name(db_name, &table_name)?;
-    let (database_id, schema_id) =
-        session.get_database_and_schema_id_for_create(schema_name.clone())?;
+    let (_, resolved_table_name) = Binder::resolve_schema_qualified_name(db_name, &table_name)?;
 
-    let (format_encode, source_name) =
+    let (source_schema, source_name) =
         Binder::resolve_schema_qualified_name(db_name, &cdc_table.source_name)?;
 
     let source = {
         let catalog_reader = session.env().catalog_reader().read_guard();
-        let schema_name = format_encode.unwrap_or(DEFAULT_SCHEMA_NAME.to_owned());
+        let schema_name = source_schema.unwrap_or(DEFAULT_SCHEMA_NAME.to_owned());
         let (source, _) = catalog_reader.get_source_by_name(
             db_name,
             SchemaPath::Name(schema_name.as_str()),
@@ -2238,30 +2802,51 @@ fn get_source_and_resolved_table_name(
         source.clone()
     };
 
-    Ok((source, resolved_table_name, database_id, schema_id))
+    Ok((source, resolved_table_name))
 }
 
 // validate the webhook_info and also bind the webhook_info to protobuf
 fn bind_webhook_info(
     session: &Arc<SessionImpl>,
-    columns_defs: &[ColumnDef],
+    column_defs: &[ColumnDef],
     webhook_info: WebhookSourceInfo,
 ) -> Result<PbWebhookSourceInfo> {
-    // validate columns
-    if columns_defs.len() != 1 || columns_defs[0].data_type.as_ref().unwrap() != &AstDataType::Jsonb
-    {
-        return Err(ErrorCode::InvalidInputSyntax(
-            "Table with webhook source should have exactly one JSONB column".to_owned(),
-        )
-        .into());
-    }
-
     let WebhookSourceInfo {
         secret_ref,
         signature_expr,
         wait_for_persistence,
         is_batched,
     } = webhook_info;
+
+    for column in column_defs {
+        for option_def in &column.options {
+            match option_def.option {
+                ColumnOption::Null => {}
+                ColumnOption::GeneratedColumns(_) => {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "generated columns are not supported for webhook tables".to_owned(),
+                    )
+                    .into());
+                }
+                ColumnOption::DefaultValue(_) | ColumnOption::DefaultValueInternal { .. } => {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "default values are not supported for webhook tables".to_owned(),
+                    )
+                    .into());
+                }
+                ColumnOption::NotNull
+                | ColumnOption::Unique { .. }
+                | ColumnOption::ForeignKey { .. }
+                | ColumnOption::Check(_)
+                | ColumnOption::DialectSpecific(_) => {
+                    return Err(ErrorCode::InvalidInputSyntax(
+                        "only NULL column option is supported for webhook tables".to_owned(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
 
     // validate secret_ref
     let (pb_secret_ref, secret_name) = if let Some(secret_ref) = secret_ref {
@@ -2271,7 +2856,7 @@ fn bind_webhook_info(
         let secret_catalog = session.get_secret_by_name(schema_name, &secret_name)?;
         (
             Some(PbSecretRef {
-                secret_id: secret_catalog.id.secret_id(),
+                secret_id: secret_catalog.id,
                 ref_as: match secret_ref.ref_as {
                     SecretRefAsType::Text => PbRefAsType::Text,
                     SecretRefAsType::File => PbRefAsType::File,
@@ -2284,27 +2869,43 @@ fn bind_webhook_info(
         (None, None)
     };
 
-    let secure_compare_context = SecureCompareContext {
-        column_name: columns_defs[0].name.real_value(),
-        secret_name,
-    };
-    let mut binder = Binder::new_for_ddl_with_secure_compare(session, secure_compare_context);
-    let expr = binder.bind_expr(&signature_expr)?;
+    let signature_expr = if let Some(signature_expr) = signature_expr {
+        let payload_name = if column_defs.len() == 1
+            && column_defs[0].data_type.as_ref() == Some(&AstDataType::Jsonb)
+        {
+            column_defs[0].name.real_value()
+        } else {
+            WEBHOOK_PAYLOAD_FIELD_NAME.to_owned()
+        };
+        let secure_compare_context = SecureCompareContext {
+            payload_name,
+            secret_name,
+        };
+        let mut binder = Binder::new_for_ddl(session).with_secure_compare(secure_compare_context);
+        let expr = binder.bind_expr(&signature_expr)?;
 
-    // validate expr, ensuring it is SECURE_COMPARE()
-    if expr.as_function_call().is_none()
-        || expr.as_function_call().unwrap().func_type()
-            != crate::optimizer::plan_node::generic::ExprType::SecureCompare
-    {
-        return Err(ErrorCode::InvalidInputSyntax(
-            "The signature verification function must be SECURE_COMPARE()".to_owned(),
-        )
-        .into());
-    }
+        // validate expr, ensuring it is SECURE_COMPARE()
+        if expr.as_function_call().is_none()
+            || expr.as_function_call().unwrap().func_type()
+                != crate::optimizer::plan_node::generic::ExprType::SecureCompare
+        {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "The signature verification function must be SECURE_COMPARE()".to_owned(),
+            )
+            .into());
+        }
+
+        Some(expr.to_expr_proto())
+    } else {
+        session.notice_to_user(
+            "VALIDATE clause is strongly recommended for safety or production usages",
+        );
+        None
+    };
 
     let pb_webhook_info = PbWebhookSourceInfo {
         secret_ref: pb_secret_ref,
-        signature_expr: Some(expr.to_expr_proto()),
+        signature_expr,
         wait_for_persistence,
         is_batched,
     };
@@ -2357,6 +2958,179 @@ mod tests {
         };
 
         assert_eq!(columns, expected_columns, "{columns:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_create_webhook_table_with_arbitrary_columns() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql("create schema ingest_schema;")
+            .await
+            .unwrap();
+        frontend
+            .run_sql(
+                r#"
+                create table ingest_schema.orders (
+                    id int,
+                    customer_name varchar,
+                    amount double precision,
+                    primary key (id)
+                ) with (
+                    connector = 'webhook'
+                ) validate as secure_compare(
+                    headers->>'x-rw-signature',
+                    'sha256=' || encode(hmac('webhook-secret', payload, 'sha256'), 'hex')
+                );
+                "#,
+            )
+            .await
+            .unwrap();
+
+        let session = frontend.session_ref();
+        let catalog_reader = session.env().catalog_reader().read_guard();
+        let (table, _) = catalog_reader
+            .get_created_table_by_name(
+                DEFAULT_DATABASE_NAME,
+                SchemaPath::Name("ingest_schema"),
+                "orders",
+            )
+            .unwrap();
+
+        assert!(table.webhook_info.is_some());
+        assert_eq!(
+            table
+                .columns
+                .iter()
+                .filter(|column| column.can_dml())
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_webhook_table_uses_single_jsonb_column_name_in_validate() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend
+            .run_sql(
+                r#"
+                create table webhook_single_column (
+                    body jsonb
+                ) with (
+                    connector = 'webhook'
+                ) validate as secure_compare(
+                    headers->>'x-rw-signature',
+                    'sha256=' || encode(hmac('webhook-secret', body, 'sha256'), 'hex')
+                );
+                "#,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_create_webhook_table_with_generated_columns() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let err = frontend
+            .run_sql(
+                r#"
+                create table webhook_generated_columns (
+                    id int,
+                    amount double precision,
+                    amount_with_fee double precision as amount + 1.0
+                ) with (
+                    connector = 'webhook'
+                );
+                "#,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("generated columns are not supported for webhook tables"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_webhook_table_with_default_value() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let err = frontend
+            .run_sql(
+                r#"
+                create table webhook_default_value (
+                    id int default 42,
+                    amount double precision
+                ) with (
+                    connector = 'webhook'
+                );
+                "#,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("default values are not supported for webhook tables"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_webhook_table_with_not_null_option() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        let err = frontend
+            .run_sql(
+                r#"
+                create table webhook_not_null (
+                    id int not null,
+                    amount double precision
+                ) with (
+                    connector = 'webhook'
+                );
+                "#,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("only NULL column option is supported for webhook tables"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_postgres_cdc_external_table_name() {
+        for (input, expected) in [
+            ("public.Note", ("public", "Note")),
+            ("public.\"Note\"", ("public", "Note")),
+            (
+                "\"Mixed.Schema\".\"Note.Table\"",
+                ("Mixed.Schema", "Note.Table"),
+            ),
+            ("public.\"Note\"\"Archive\"", ("public", "Note\"Archive")),
+        ] {
+            assert_eq!(
+                parse_postgres_cdc_external_table_name(input).unwrap(),
+                (expected.0.to_owned(), expected.1.to_owned()),
+                "input: {input}"
+            );
+        }
+
+        for input in [
+            "Note",
+            "public.",
+            ".Note",
+            "public.\"Note",
+            "public.\"Note\"Archive",
+            "public.Note.Archive",
+        ] {
+            assert!(
+                parse_postgres_cdc_external_table_name(input).is_err(),
+                "input should be rejected: {input}"
+            );
+        }
     }
 
     #[test]

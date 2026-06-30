@@ -81,9 +81,10 @@ psql_validate.py --db $__DATABASE__ --sql "DESCRIBE FRAGMENTS describe_plan_test
 StreamMaterialize { columns: [id, name, age, created_at, data], stream_key: [id], pk_columns: [id], pk_conflict: Overwrite }
 ├── output: [ id, name, age, created_at, data ]
 ├── stream key: [ id ]
-└── StreamFilter { predicate: IsNotNull(name) } { output: [ id, name, age, created_at, data ], stream key: [] }
+└── StreamFilter [upsert] { predicate: IsNotNull(name) } { output: [ id, name, age, created_at, data ], stream key: [] }
     └── StreamUnion { all: true } { output: [ id, name, age, created_at, data ], stream key: [] }
-        └── MergeExecutor { output: [ id, name, age, created_at, data ], stream key: [] }
+        ├── MergeExecutor { output: [ id, name, age, created_at, data ], stream key: [] }
+        └── StreamUpstreamSinkUnion { output: [ id, name, age, created_at, data ], stream key: [] }
 (empty)
 Fragment % (Actor %)
 StreamDml { columns: [id, name, age, created_at, data] } { output: [ id, name, age, created_at, data ], stream key: [] }
@@ -108,12 +109,10 @@ psql_validate.py --db $__DATABASE__ --sql "DESCRIBE FRAGMENTS describe_plan_test
 StreamMaterialize { columns: [name, count, avg_age, all_data], stream_key: [name], pk_columns: [name], pk_conflict: NoCheck }
 ├── output: [ tbl.name, count, $expr1, jsonb_agg(tbl.data) ]
 ├── stream key: [ tbl.name ]
-└── StreamProject { exprs: [tbl.name, count, (sum(tbl.age)::Decimal / count(tbl.age)::Decimal) as $expr1, jsonb_agg(tbl.data)] }
+└── StreamProject { exprs: [tbl.name, count, Case((count(tbl.age) = 0:Int32), null:Decimal, (sum(tbl.age)::Decimal / count(tbl.age)::Decimal)) as $expr1, jsonb_agg(tbl.data)] }
     ├── output: [ tbl.name, count, $expr1, jsonb_agg(tbl.data) ]
     ├── stream key: [ tbl.name ]
-    └── StreamFilter { predicate: (count > 1:Int32) }
-        ├── output: [ tbl.name, count, sum(tbl.age), count(tbl.age), jsonb_agg(tbl.data) ]
-        ├── stream key: [ tbl.name ]
+    └── StreamFilter { predicate: (count > 1:Int32) } { output: [ tbl.name, count, sum(tbl.age), count(tbl.age), jsonb_agg(tbl.data) ], stream key: [ tbl.name ] }
         └── StreamHashAgg { group_key: [tbl.name], aggs: [count, sum(tbl.age), count(tbl.age), jsonb_agg(tbl.data)] }
             ├── output: [ tbl.name, count, sum(tbl.age), count(tbl.age), jsonb_agg(tbl.data) ]
             ├── stream key: [ tbl.name ]
@@ -121,9 +120,7 @@ StreamMaterialize { columns: [name, count, avg_age, all_data], stream_key: [name
 (empty)
 Fragment % (Actor %)
 StreamFilter { predicate: (tbl.age > 18:Int32) } { output: [ tbl.name, tbl.age, tbl.data, tbl.id ], stream key: [ tbl.id ] }
-└── StreamTableScan { table: tbl, columns: [name, age, data, id] }
-    ├── output: [ tbl.name, tbl.age, tbl.data, tbl.id ]
-    ├── stream key: [ tbl.id ]
+└── StreamTableScan { table: tbl, columns: [name, age, data, id] } { output: [ tbl.name, tbl.age, tbl.data, tbl.id ], stream key: [ tbl.id ] }
     ├── Upstream { output: [ name, age, data, id ], stream key: [] }
     └── BatchPlanNode { output: [ name, age, data, id ], stream key: [] }'
 
@@ -132,41 +129,23 @@ skipif madsim
 system ok
 psql_validate.py --db $__DATABASE__ --sql "DESCRIBE FRAGMENTS describe_plan_test.idx" \
 --expected 'Fragment % (Actor %)
-StreamMaterialize { columns: [name, age, created_at, tbl.id(hidden)], stream_key: [tbl.id], pk_columns: [name, age, tbl.id], pk_conflict: NoCheck }
+StreamMaterialize { columns: [name, age, created_at, tbl.id(hidden)], stream_key: [name, tbl.id], pk_columns: [name, age, tbl.id], pk_conflict: NoCheck }
 ├── output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ]
-├── stream key: [ tbl.id ]
+├── stream key: [ tbl.name, tbl.id ]
 └── MergeExecutor { output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ], stream key: [ tbl.id ] }
 (empty)
 Fragment % (Actor %)
-StreamTableScan { table: tbl, columns: [name, age, created_at, id] }
-├── output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ]
-├── stream key: [ tbl.id ]
+StreamTableScan { table: tbl, columns: [name, age, created_at, id] } { output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ], stream key: [ tbl.id ] }
 ├── Upstream { output: [ name, age, created_at, id ], stream key: [] }
 └── BatchPlanNode { output: [ name, age, created_at, id ], stream key: [] }'
 
-
-skipif madsim
-system ok
-psql_validate.py --db $__DATABASE__ --sql "DESCRIBE FRAGMENTS describe_plan_test.idx" \
---expected 'Fragment % (Actor %)
-StreamMaterialize { columns: [name, age, created_at, tbl.id(hidden)], stream_key: [tbl.id], pk_columns: [name, age, tbl.id], pk_conflict: NoCheck }
-├── output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ]
-├── stream key: [ tbl.id ]
-└── MergeExecutor { output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ], stream key: [ tbl.id ] }
-(empty)
-Fragment % (Actor %)
-StreamTableScan { table: tbl, columns: [name, age, created_at, id] }
-├── output: [ tbl.name, tbl.age, tbl.created_at, tbl.id ]
-├── stream key: [ tbl.id ]
-├── Upstream { output: [ name, age, created_at, id ], stream key: [] }
-└── BatchPlanNode { output: [ name, age, created_at, id ], stream key: [] }'
 
 
 skipif madsim
 system ok
 psql_validate.py --db $__DATABASE__ --sql "DESCRIBE FRAGMENTS describe_plan_test.snk" \
 --expected 'Fragment % (Actor %)
-StreamSink { type: upsert, columns: [id, name, age, created_at, type], downstream_pk: [] }
+StreamSink { type: upsert, columns: [id, name, age, created_at, type] }
 ├── output: [ tbl.id, tbl.name, tbl.age, tbl.created_at, $expr1 ]
 ├── stream key: [ tbl.id ]
 └── StreamProject { exprs: [tbl.id, tbl.name, tbl.age, tbl.created_at, JsonbAccessStr(tbl.data, '\''type'\'':Varchar) as $expr1] }

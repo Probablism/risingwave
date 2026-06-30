@@ -21,12 +21,19 @@ pub mod batch;
 pub use batch::BatchConfig;
 pub mod frontend;
 pub use frontend::FrontendConfig;
+pub mod hba;
+pub use hba::{AddressPattern, AuthMethod, ConnectionType, HbaConfig, HbaEntry};
 pub mod meta;
-pub use meta::{CompactionConfig, DefaultParallelism, MetaBackend, MetaConfig, MetaStoreConfig};
+pub use meta::{
+    CheckpointCompression, CompactionConfig, DefaultParallelism, MetaBackend, MetaConfig,
+    MetaStoreConfig,
+};
 pub mod streaming;
 pub use streaming::{AsyncStackTraceOption, StreamingConfig};
 pub mod server;
 pub use server::{HeapProfilingConfig, ServerConfig};
+
+pub use crate::session_config::SessionInitConfig;
 pub mod udf;
 pub use udf::UdfConfig;
 pub mod storage;
@@ -34,8 +41,12 @@ pub use storage::{
     CacheEvictionConfig, EvictionConfig, ObjectStoreConfig, StorageConfig, StorageMemoryConfig,
     extract_storage_memory_config,
 };
+pub mod merge;
+pub mod mutate;
+pub mod none_as_empty_string;
 pub mod system;
 pub mod utils;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -43,6 +54,7 @@ use std::num::NonZeroUsize;
 use anyhow::Context;
 use clap::ValueEnum;
 use educe::Educe;
+pub use merge::*;
 use risingwave_common_proc_macro::ConfigDoc;
 pub use risingwave_common_proc_macro::OverrideConfig;
 use risingwave_pb::meta::SystemParams;
@@ -99,6 +111,10 @@ pub struct RwConfig {
     #[config_doc(nested)]
     pub udf: UdfConfig,
 
+    #[serde(default)]
+    #[config_doc(nested)]
+    pub session_init: SessionInitConfig,
+
     #[serde(flatten)]
     #[config_doc(omitted)]
     pub unrecognized: Unrecognized<Self>,
@@ -110,10 +126,15 @@ pub struct RwConfig {
 /// `[batch.developer.batch_compute_client_config]`
 /// `[batch.developer.batch_frontend_client_config]`
 /// `[streaming.developer.stream_compute_client_config]`
+#[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
 #[derive(Clone, Debug, Serialize, Deserialize, DefaultFromSerde, ConfigDoc)]
 pub struct RpcClientConfig {
     #[serde(default = "default::developer::rpc_client_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    /// Maximum concurrency when setting up an RPC client pool.
+    /// Set to 0 to keep the previous unlimited behavior.
+    #[serde(default = "default::developer::rpc_client_pool_setup_concurrency")]
+    pub pool_setup_concurrency: usize,
 }
 
 pub use risingwave_common_metrics::MetricLevel;
@@ -191,6 +212,10 @@ pub mod default {
             10
         }
 
+        pub fn stream_topn_cache_min_capacity() -> usize {
+            10
+        }
+
         pub fn stream_chunk_size() -> usize {
             256
         }
@@ -258,8 +283,17 @@ pub mod default {
         pub fn time_travel_vacuum_interval_sec() -> u64 {
             30
         }
+
+        pub fn time_travel_vacuum_max_version_count() -> Option<u32> {
+            Some(10000)
+        }
+
         pub fn hummock_time_travel_epoch_version_insert_batch_size() -> usize {
             1000
+        }
+
+        pub fn hummock_time_travel_delta_fetch_batch_size() -> usize {
+            100
         }
 
         pub fn hummock_gc_history_insert_batch_size() -> usize {
@@ -322,11 +356,19 @@ pub mod default {
             true
         }
 
+        pub fn stream_enable_snapshot_backfill() -> bool {
+            true
+        }
+
         pub fn enable_shared_source() -> bool {
             true
         }
 
         pub fn stream_high_join_amplification_threshold() -> usize {
+            2048
+        }
+
+        pub fn stream_high_gap_fill_amplification_threshold() -> usize {
             2048
         }
 
@@ -336,7 +378,7 @@ pub mod default {
         }
 
         pub fn enable_actor_tokio_metrics() -> bool {
-            false
+            true
         }
 
         pub fn stream_enable_auto_schema_change() -> bool {
@@ -352,6 +394,18 @@ pub mod default {
             30000
         }
 
+        pub fn streaming_join_hash_map_evict_interval_rows() -> u32 {
+            16
+        }
+
+        pub fn streaming_now_progress_ratio() -> Option<f32> {
+            None
+        }
+
+        pub fn stream_snapshot_iter_rebuild_interval_secs() -> u64 {
+            10 * 60
+        }
+
         pub fn enable_explain_analyze_stats() -> bool {
             true
         }
@@ -360,8 +414,12 @@ pub mod default {
             5
         }
 
+        pub fn rpc_client_pool_setup_concurrency() -> usize {
+            0
+        }
+
         pub fn iceberg_list_interval_sec() -> u64 {
-            1
+            10
         }
 
         pub fn iceberg_fetch_batch_size() -> u64 {
@@ -375,6 +433,46 @@ pub mod default {
         pub fn iceberg_sink_write_parquet_max_row_group_rows() -> usize {
             100_000
         }
+
+        pub fn materialize_force_overwrite_on_no_check() -> bool {
+            false
+        }
+
+        pub fn refresh_scheduler_interval_sec() -> u64 {
+            60
+        }
+
+        pub fn sync_log_store_pause_duration_ms() -> usize {
+            64
+        }
+
+        pub fn sync_log_store_buffer_size() -> usize {
+            2048
+        }
+
+        pub fn disable_sync_log_store_dispatcher() -> bool {
+            false
+        }
+
+        pub fn table_change_log_insert_batch_size() -> u64 {
+            1000
+        }
+
+        pub fn table_change_log_delete_batch_size() -> u64 {
+            1000
+        }
+
+        pub fn enable_state_table_vnode_stats_pruning() -> bool {
+            false
+        }
+
+        pub fn enable_vnode_key_stats_for_materialize() -> bool {
+            false
+        }
+
+        pub fn max_concurrent_kv_log_store_historical_read() -> usize {
+            0
+        }
     }
 }
 
@@ -384,6 +482,7 @@ pub const MAX_BLOCK_CACHE_SHARD_BITS: usize = 6; // It means that there will be 
 
 #[cfg(test)]
 pub mod tests {
+    use expect_test::expect;
     use risingwave_license::LicenseKey;
 
     use super::*;
@@ -392,6 +491,8 @@ pub mod tests {
         let mut config = RwConfig::default();
         // Set `license_key` to empty in the docs to avoid any confusion.
         config.system.license_key = Some(LicenseKey::empty());
+        // Keep generated docs and example config aligned with the production-safe default.
+        config.frontend.unsafe_enable_local_fs_connector = false;
         config
     }
 
@@ -412,6 +513,60 @@ pub mod tests {
         let expected = rw_config_to_markdown();
         let actual = expect_test::expect_file!["../../../config/docs.md"];
         actual.assert_eq(&expected);
+    }
+
+    #[test]
+    fn test_session_init_entries_distinguishes_omitted_from_default() {
+        let config: RwConfig = toml::from_str(
+            r#"
+            [session_init]
+            streaming_parallelism = "bounded(8)"
+            streaming_parallelism_for_table = "default"
+            "#,
+        )
+        .unwrap();
+
+        // Omitted fields are `None`; an explicit `default` is `Some("default")`.
+        assert_eq!(
+            config.session_init.streaming_parallelism.as_deref(),
+            Some("bounded(8)")
+        );
+        assert_eq!(
+            config
+                .session_init
+                .streaming_parallelism_for_table
+                .as_deref(),
+            Some("default")
+        );
+        assert_eq!(config.session_init.streaming_parallelism_for_sink, None);
+
+        // Only explicitly-configured parameters are reported, by their session parameter name.
+        assert_eq!(
+            config.session_init.entries(),
+            vec![
+                ("streaming_parallelism", "bounded(8)"),
+                ("streaming_parallelism_for_table", "default"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_session_init_default_is_empty() {
+        assert!(SessionInitConfig::default().entries().is_empty());
+    }
+
+    #[test]
+    fn test_session_init_rejects_unrecognized_key() {
+        let err = toml::from_str::<RwConfig>(
+            r#"
+            [session_init]
+            streaming_parallelism = "bounded(8)"
+            not_a_real_param = "oops"
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("unknown field `not_a_real_param`"));
     }
 
     #[derive(Debug)]
@@ -477,8 +632,7 @@ pub mod tests {
     ) {
         // Set the default value if it's a config name-value pair, otherwise it's a sub-section (Table) that should be recursively processed.
         if let toml::Value::Table(table) = value {
-            let section_configs: BTreeMap<String, toml::Value> =
-                table.clone().into_iter().collect();
+            let section_configs: BTreeMap<String, toml::Value> = table.into_iter().collect();
             let sub_section = if section.is_empty() {
                 name
             } else {
@@ -612,5 +766,150 @@ pub mod tests {
             assert_eq!(config.meta.table_high_write_throughput_threshold, 10);
             assert_eq!(config.meta.table_low_write_throughput_threshold, 5);
         }
+    }
+
+    #[test]
+    fn test_meta_max_normalize_splits_per_round_must_be_positive() {
+        let config = toml::from_str::<RwConfig>(
+            r#"
+            [meta]
+            max_normalize_splits_per_round = 0
+            "#,
+        )
+        .unwrap_err();
+
+        expect![[r#"
+            TOML parse error at line 3, column 46
+              |
+            3 |             max_normalize_splits_per_round = 0
+              |                                              ^
+            meta.max_normalize_splits_per_round must be greater than 0
+        "#]]
+        .assert_eq(&config.to_string());
+    }
+
+    // Previously, we have prefixes like `stream_` for all configs under `streaming.developer`.
+    // Later we removed the prefixes, but we still want to guarantee the backward compatibility.
+    #[test]
+    fn test_prefix_alias() {
+        let config: RwConfig = toml::from_str(
+            "
+            [streaming.developer]
+            stream_chunk_size = 114514
+
+            [streaming.developer.stream_compute_client_config]
+            connect_timeout_secs = 42
+            pool_setup_concurrency = 10
+            ",
+        )
+        .unwrap();
+
+        assert_eq!(config.streaming.developer.chunk_size, 114514);
+        assert_eq!(
+            config
+                .streaming
+                .developer
+                .compute_client_config
+                .connect_timeout_secs,
+            42
+        );
+        assert_eq!(
+            config
+                .streaming
+                .developer
+                .compute_client_config
+                .pool_setup_concurrency,
+            10
+        );
+    }
+
+    #[test]
+    fn test_prefix_alias_duplicate() {
+        let config = toml::from_str::<RwConfig>(
+            "
+            [streaming.developer]
+            stream_chunk_size = 114514
+            chunk_size = 1919810
+            ",
+        )
+        .unwrap_err();
+
+        expect![[r#"
+            TOML parse error at line 2, column 13
+              |
+            2 |             [streaming.developer]
+              |             ^^^^^^^^^^^^^^^^^^^^^
+            duplicate field `chunk_size`
+        "#]]
+        .assert_eq(&config.to_string());
+
+        let config = toml::from_str::<RwConfig>(
+            "
+            [streaming.developer.stream_compute_client_config]
+            connect_timeout_secs = 5
+
+            [streaming.developer.compute_client_config]
+            connect_timeout_secs = 10
+            ",
+        )
+        .unwrap_err();
+
+        expect![[r#"
+            TOML parse error at line 2, column 24
+              |
+            2 |             [streaming.developer.stream_compute_client_config]
+              |                        ^^^^^^^^^
+            duplicate field `compute_client_config`
+        "#]]
+        .assert_eq(&config.to_string());
+    }
+
+    #[test]
+    fn test_storage_max_prefetch_block_number_must_be_positive() {
+        let config = toml::from_str::<RwConfig>(
+            r#"
+            [storage]
+            max_prefetch_block_number = 0
+            "#,
+        )
+        .unwrap_err();
+
+        expect![[r#"
+            TOML parse error at line 3, column 41
+              |
+            3 |             max_prefetch_block_number = 0
+              |                                         ^
+            storage.max_prefetch_block_number must be greater than 0
+        "#]]
+        .assert_eq(&config.to_string());
+    }
+
+    #[test]
+    fn test_iceberg_compaction_enable_prefetch_default_is_false() {
+        let config = StorageConfig::default();
+        assert!(
+            !config.iceberg_compaction_enable_prefetch,
+            "enable_prefetch must default to false to avoid unexpected memory usage in existing deployments"
+        );
+    }
+
+    #[test]
+    fn test_storage_iceberg_compaction_pull_interval_ms_must_be_positive() {
+        let config = toml::from_str::<RwConfig>(
+            r#"
+            [storage]
+            iceberg_compaction_pull_interval_ms = 0
+            "#,
+        )
+        .unwrap_err();
+
+        expect![[r#"
+            TOML parse error at line 3, column 51
+              |
+            3 |             iceberg_compaction_pull_interval_ms = 0
+              |                                                   ^
+            storage.iceberg_compaction_pull_interval_ms must be greater than 0
+        "#]]
+        .assert_eq(&config.to_string());
     }
 }

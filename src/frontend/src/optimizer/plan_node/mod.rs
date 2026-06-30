@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -55,7 +55,8 @@ use super::property::{
     Distribution, FunctionalDependencySet, MonotonicityMap, Order, WatermarkColumns,
 };
 use crate::error::{ErrorCode, Result};
-use crate::optimizer::ExpressionSimplifyRewriter;
+use crate::optimizer::property::StreamKind;
+use crate::optimizer::{ExpressionSimplifyRewriter, PlanVisitor};
 use crate::session::current::notice_to_user;
 use crate::utils::{PrettySerde, build_graph_from_pretty};
 
@@ -67,6 +68,7 @@ pub trait ConventionMarker: 'static + Sized + Clone + Debug + Eq + PartialEq + H
     type Extra: 'static + Eq + Hash + Clone + Debug;
     type ShareNode: ShareNode<Self>;
     type PlanRefDyn: PlanNodeCommon<Self> + Eq + Hash + ?Sized;
+    type PlanNodeType;
 
     fn as_share(plan: &Self::PlanRefDyn) -> Option<&Self::ShareNode>;
 }
@@ -101,7 +103,7 @@ impl<C: ConventionMarker> PlanTreeNodeUnary<C> for NoShareNode<C> {
 }
 
 impl<C: ConventionMarker> AnyPlanNodeMeta<C> for NoShareNode<C> {
-    fn node_type(&self) -> PlanNodeType {
+    fn node_type(&self) -> C::PlanNodeType {
         unreachable!()
     }
 
@@ -115,6 +117,7 @@ impl<C: ConventionMarker> AnyPlanNodeMeta<C> for NoShareNode<C> {
 pub struct Logical;
 impl ConventionMarker for Logical {
     type Extra = plan_base::NoExtra;
+    type PlanNodeType = LogicalPlanNodeType;
     type PlanRefDyn = dyn LogicalPlanNode;
     type ShareNode = LogicalShare;
 
@@ -128,6 +131,7 @@ impl ConventionMarker for Logical {
 pub struct Batch;
 impl ConventionMarker for Batch {
     type Extra = plan_base::BatchExtra;
+    type PlanNodeType = BatchPlanNodeType;
     type PlanRefDyn = dyn BatchPlanNode;
     type ShareNode = NoShareNode<Batch>;
 
@@ -141,6 +145,7 @@ impl ConventionMarker for Batch {
 pub struct Stream;
 impl ConventionMarker for Stream {
     type Extra = plan_base::StreamExtra;
+    type PlanNodeType = StreamPlanNodeType;
     type PlanRefDyn = dyn StreamPlanNode;
     type ShareNode = StreamShare;
 
@@ -152,9 +157,7 @@ impl ConventionMarker for Stream {
 /// The trait for accessing the meta data and [`PlanBase`] for plan nodes.
 pub trait PlanNodeMeta {
     type Convention: ConventionMarker;
-
-    const NODE_TYPE: PlanNodeType;
-
+    const NODE_TYPE: <Self::Convention as ConventionMarker>::PlanNodeType;
     /// Get the reference to the [`PlanBase`] with corresponding convention.
     fn plan_base(&self) -> &PlanBase<Self::Convention>;
 }
@@ -167,7 +170,7 @@ mod plan_node_meta {
     ///
     /// Check [`PlanNodeMeta`] for more details.
     pub trait AnyPlanNodeMeta<C: ConventionMarker> {
-        fn node_type(&self) -> PlanNodeType;
+        fn node_type(&self) -> C::PlanNodeType;
         fn plan_base(&self) -> &PlanBase<C>;
     }
 
@@ -176,7 +179,7 @@ mod plan_node_meta {
     where
         P: PlanNodeMeta,
     {
-        fn node_type(&self) -> PlanNodeType {
+        fn node_type(&self) -> <P::Convention as ConventionMarker>::PlanNodeType {
             P::NODE_TYPE
         }
 
@@ -196,15 +199,17 @@ pub trait PlanNodeCommon<C: ConventionMarker> = PlanTreeNode<C>
     + Downcast
     + ExprRewritable<C>
     + ExprVisitable
-    + AnyPlanNodeMeta<C>
-    + ToPb;
+    + AnyPlanNodeMeta<C>;
 
 /// The common trait over all plan nodes. Used by optimizer framework which will treat all node as
 /// `dyn PlanNode`
 ///
 /// We split the trait into lots of sub-trait so that we can easily use macro to impl them.
-pub trait StreamPlanNode: PlanNodeCommon<Stream> {}
-pub trait BatchPlanNode: PlanNodeCommon<Batch> + ToDistributedBatch + ToLocalBatch {}
+pub trait StreamPlanNode: PlanNodeCommon<Stream> + TryToStreamPb {}
+pub trait BatchPlanNode:
+    PlanNodeCommon<Batch> + ToDistributedBatch + ToLocalBatch + TryToBatchPb
+{
+}
 pub trait LogicalPlanNode:
     PlanNodeCommon<Logical> + ColPrunable + PredicatePushdown + ToBatch + ToStream
 {
@@ -239,7 +244,7 @@ impl_downcast!(StreamPlanNode);
 
 // Using a new type wrapper allows direct function implementation on `PlanRef`,
 // and we currently need a manual implementation of `PartialEq` for `PlanRef`.
-#[allow(clippy::derived_hash_with_manual_eq)]
+#[expect(clippy::derived_hash_with_manual_eq)]
 #[derive(Debug, Eq, Hash)]
 pub struct PlanRef<C: ConventionMarker>(Rc<C::PlanRefDyn>);
 
@@ -255,7 +260,7 @@ pub type BatchPlanRef = PlanRef<Batch>;
 
 // Cannot use the derived implementation for now.
 // See https://github.com/rust-lang/rust/issues/31740
-#[allow(clippy::op_ref)]
+#[expect(clippy::op_ref)]
 impl<C: ConventionMarker> PartialEq for PlanRef<C> {
     fn eq(&self, other: &Self) -> bool {
         &self.0 == &other.0
@@ -308,6 +313,12 @@ impl<C: ConventionMarker> Layer for PlanRef<C> {
 
 #[derive(Clone, Debug, Copy, Serialize, Hash, Eq, PartialEq, PartialOrd, Ord)]
 pub struct PlanNodeId(pub i32);
+
+impl PlanNodeId {
+    pub fn to_stream_node_operator_id(self) -> StreamNodeLocalOperatorId {
+        StreamNodeLocalOperatorId::new(self.0 as _)
+    }
+}
 
 /// A more sophisticated `Endo` taking into account of the DAG structure of `PlanRef`.
 /// In addition to `Endo`, one have to specify the `cached` function
@@ -410,7 +421,7 @@ impl LogicalPlanRef {
 
                 // If it is the first visit, recursively call `prune_col` for its input and
                 // replace it.
-                if ctx.visit_share_at_second_round(self.id()) {
+                if ctx.visit_share_at_first_round(self.id()) {
                     let new_logical_share: &LogicalShare = new_share
                         .as_logical_share()
                         .expect("must be share operator");
@@ -552,10 +563,45 @@ impl LogicalPlanRef {
             dyn_t.predicate_pushdown(predicate, ctx)
         }
     }
+
+    pub fn forbid_snapshot_backfill(&self) -> Option<String> {
+        struct ForbidSnapshotBackfill {
+            warning_msg: Option<String>,
+        }
+        impl LogicalPlanVisitor for ForbidSnapshotBackfill {
+            type Result = ();
+
+            type DefaultBehavior = impl DefaultBehavior<Self::Result>;
+
+            fn default_behavior() -> Self::DefaultBehavior {
+                DefaultValue
+            }
+
+            fn visit_logical_join(&mut self, plan: &LogicalJoin) -> Self::Result {
+                self.visit(plan.left());
+                self.visit(plan.right());
+                if self.warning_msg.is_none() && plan.should_be_temporal_join() {
+                    self.warning_msg =
+                        Some("snapshot backfill disabled due to temporal join".to_owned());
+                }
+            }
+
+            fn visit_logical_source(&mut self, plan: &LogicalSource) -> Self::Result {
+                if self.warning_msg.is_none() && plan.is_shared_source() {
+                    self.warning_msg = Some(format!(
+                        "snapshot backfill disabled due to using shared source {:?}",
+                        plan.core.catalog.as_ref().map(|c| &c.name)
+                    ));
+                }
+            }
+        }
+        let mut forbid_snapshot = ForbidSnapshotBackfill { warning_msg: None };
+        forbid_snapshot.visit(self.clone());
+        forbid_snapshot.warning_msg
+    }
 }
 
 impl ColPrunable for LogicalPlanRef {
-    #[allow(clippy::let_and_return)]
     fn prune_col(&self, required_cols: &[usize], ctx: &mut ColumnPruningContext) -> LogicalPlanRef {
         let res = self.prune_col_inner(required_cols, ctx);
         #[cfg(debug_assertions)]
@@ -569,7 +615,6 @@ impl ColPrunable for LogicalPlanRef {
 }
 
 impl PredicatePushdown for LogicalPlanRef {
-    #[allow(clippy::let_and_return)]
     fn predicate_pushdown(
         &self,
         predicate: Condition,
@@ -607,12 +652,12 @@ impl<C: ConventionMarker> PlanRef<C> {
 }
 
 /// Implement again for the `dyn` newtype wrapper.
-impl<C: ConventionMarker> AnyPlanNodeMeta<C> for PlanRef<C> {
-    fn node_type(&self) -> PlanNodeType {
+impl<C: ConventionMarker> PlanRef<C> {
+    pub fn node_type(&self) -> C::PlanNodeType {
         self.0.node_type()
     }
 
-    fn plan_base(&self) -> &PlanBase<C> {
+    pub fn plan_base(&self) -> &PlanBase<C> {
         self.0.plan_base()
     }
 }
@@ -658,8 +703,8 @@ impl PhysicalPlanRef for StreamPlanRef {
 /// Allow access to all fields defined in [`StreamPlanNodeMetadata`] for the type-erased plan node.
 // TODO: may also implement on `dyn PlanNode` directly.
 impl StreamPlanNodeMetadata for StreamPlanRef {
-    fn append_only(&self) -> bool {
-        self.plan_base().append_only()
+    fn stream_kind(&self) -> StreamKind {
+        self.plan_base().stream_kind()
     }
 
     fn emit_on_window_close(&self) -> bool {
@@ -680,6 +725,10 @@ impl StreamPlanNodeMetadata for StreamPlanRef {
 impl BatchPlanNodeMetadata for BatchPlanRef {
     fn order(&self) -> &Order {
         self.plan_base().order()
+    }
+
+    fn orders(&self) -> Vec<Order> {
+        self.plan_base().orders()
     }
 }
 
@@ -887,7 +936,7 @@ impl dyn StreamPlanNode {
                 input,
                 identity: self.explain_myself_to_string(),
                 node_body: node,
-                operator_id: self.id().0 as _,
+                operator_id: self.id().to_stream_node_operator_id(),
                 stream_key: self
                     .stream_key()
                     .unwrap_or_default()
@@ -895,7 +944,7 @@ impl dyn StreamPlanNode {
                     .map(|x| *x as u32)
                     .collect(),
                 fields: self.schema().to_prost(),
-                append_only: self.plan_base().append_only(),
+                stream_kind: self.plan_base().stream_kind().to_protobuf() as i32,
             })
         })
     }
@@ -966,6 +1015,7 @@ mod batch_delete;
 mod batch_exchange;
 mod batch_expand;
 mod batch_filter;
+mod batch_get_channel_delta_stats;
 mod batch_group_topn;
 mod batch_hash_agg;
 mod batch_hash_join;
@@ -994,25 +1044,26 @@ mod logical_agg;
 mod logical_apply;
 mod logical_cdc_scan;
 mod logical_changelog;
-mod logical_cte_ref;
 mod logical_dedup;
 mod logical_delete;
 mod logical_except;
 mod logical_expand;
 mod logical_filter;
+mod logical_gap_fill;
+mod logical_get_channel_delta_stats;
 mod logical_hop_window;
 mod logical_insert;
 mod logical_intersect;
 mod logical_join;
 mod logical_kafka_scan;
 mod logical_limit;
+mod logical_locality_provider;
 mod logical_max_one_row;
 mod logical_multi_join;
 mod logical_now;
 mod logical_over_window;
 mod logical_project;
 mod logical_project_set;
-mod logical_recursive_union;
 mod logical_scan;
 mod logical_share;
 mod logical_source;
@@ -1028,18 +1079,23 @@ mod stream_dedup;
 mod stream_delta_join;
 mod stream_dml;
 mod stream_dynamic_filter;
+mod stream_eowc_gap_fill;
 mod stream_eowc_over_window;
 mod stream_exchange;
 mod stream_expand;
 mod stream_filter;
 mod stream_fs_fetch;
+mod stream_gap_fill;
 mod stream_global_approx_percentile;
 mod stream_group_topn;
 mod stream_hash_agg;
 mod stream_hash_join;
 mod stream_hop_window;
+mod stream_iceberg_with_pk_index_dv_merger;
+mod stream_iceberg_with_pk_index_writer;
 mod stream_join_common;
 mod stream_local_approx_percentile;
+mod stream_locality_provider;
 mod stream_materialize;
 mod stream_materialized_exprs;
 mod stream_now;
@@ -1057,6 +1113,7 @@ mod stream_stateless_simple_agg;
 mod stream_sync_log_store;
 mod stream_table_scan;
 mod stream_topn;
+mod stream_union;
 mod stream_values;
 mod stream_watermark_filter;
 
@@ -1068,14 +1125,20 @@ mod batch_postgres_query;
 mod batch_mysql_query;
 mod derive;
 mod logical_file_scan;
+mod logical_iceberg_intermediate_scan;
 mod logical_iceberg_scan;
 mod logical_postgres_query;
 
+mod batch_vector_search;
 mod logical_mysql_query;
+mod logical_vector_search;
+mod logical_vector_search_lookup_join;
 mod stream_cdc_table_scan;
 mod stream_share;
 mod stream_temporal_join;
-mod stream_union;
+mod stream_upstream_sink_union;
+mod stream_vector_index_lookup_join;
+mod stream_vector_index_write;
 pub mod utils;
 
 pub use batch_delete::BatchDelete;
@@ -1083,6 +1146,7 @@ pub use batch_exchange::BatchExchange;
 pub use batch_expand::BatchExpand;
 pub use batch_file_scan::BatchFileScan;
 pub use batch_filter::BatchFilter;
+pub use batch_get_channel_delta_stats::BatchGetChannelDeltaStats;
 pub use batch_group_topn::BatchGroupTopN;
 pub use batch_hash_agg::BatchHashAgg;
 pub use batch_hash_join::BatchHashJoin;
@@ -1111,24 +1175,28 @@ pub use batch_topn::BatchTopN;
 pub use batch_union::BatchUnion;
 pub use batch_update::BatchUpdate;
 pub use batch_values::BatchValues;
+pub use batch_vector_search::BatchVectorSearch;
 pub use logical_agg::LogicalAgg;
 pub use logical_apply::LogicalApply;
 pub use logical_cdc_scan::LogicalCdcScan;
 pub use logical_changelog::LogicalChangeLog;
-pub use logical_cte_ref::LogicalCteRef;
 pub use logical_dedup::LogicalDedup;
 pub use logical_delete::LogicalDelete;
 pub use logical_except::LogicalExcept;
 pub use logical_expand::LogicalExpand;
 pub use logical_file_scan::LogicalFileScan;
 pub use logical_filter::LogicalFilter;
+pub use logical_gap_fill::LogicalGapFill;
+pub use logical_get_channel_delta_stats::LogicalGetChannelDeltaStats;
 pub use logical_hop_window::LogicalHopWindow;
+pub use logical_iceberg_intermediate_scan::{HummockRewriteInfo, LogicalIcebergIntermediateScan};
 pub use logical_iceberg_scan::LogicalIcebergScan;
 pub use logical_insert::LogicalInsert;
 pub use logical_intersect::LogicalIntersect;
 pub use logical_join::LogicalJoin;
 pub use logical_kafka_scan::LogicalKafkaScan;
 pub use logical_limit::LogicalLimit;
+pub use logical_locality_provider::LogicalLocalityProvider;
 pub use logical_max_one_row::LogicalMaxOneRow;
 pub use logical_multi_join::{LogicalMultiJoin, LogicalMultiJoinBuilder};
 pub use logical_mysql_query::LogicalMySqlQuery;
@@ -1137,7 +1205,6 @@ pub use logical_over_window::LogicalOverWindow;
 pub use logical_postgres_query::LogicalPostgresQuery;
 pub use logical_project::LogicalProject;
 pub use logical_project_set::LogicalProjectSet;
-pub use logical_recursive_union::LogicalRecursiveUnion;
 pub use logical_scan::LogicalScan;
 pub use logical_share::LogicalShare;
 pub use logical_source::LogicalSource;
@@ -1147,6 +1214,9 @@ pub use logical_topn::LogicalTopN;
 pub use logical_union::LogicalUnion;
 pub use logical_update::LogicalUpdate;
 pub use logical_values::LogicalValues;
+pub use logical_vector_search::LogicalVectorSearch;
+pub use logical_vector_search_lookup_join::LogicalVectorSearchLookupJoin;
+use risingwave_pb::id::StreamNodeLocalOperatorId;
 pub use stream_asof_join::StreamAsOfJoin;
 pub use stream_cdc_table_scan::StreamCdcTableScan;
 pub use stream_changelog::StreamChangeLog;
@@ -1154,18 +1224,23 @@ pub use stream_dedup::StreamDedup;
 pub use stream_delta_join::StreamDeltaJoin;
 pub use stream_dml::StreamDml;
 pub use stream_dynamic_filter::StreamDynamicFilter;
+pub use stream_eowc_gap_fill::StreamEowcGapFill;
 pub use stream_eowc_over_window::StreamEowcOverWindow;
 pub use stream_exchange::StreamExchange;
 pub use stream_expand::StreamExpand;
 pub use stream_filter::StreamFilter;
 pub use stream_fs_fetch::StreamFsFetch;
+pub use stream_gap_fill::StreamGapFill;
 pub use stream_global_approx_percentile::StreamGlobalApproxPercentile;
 pub use stream_group_topn::StreamGroupTopN;
 pub use stream_hash_agg::StreamHashAgg;
 pub use stream_hash_join::StreamHashJoin;
 pub use stream_hop_window::StreamHopWindow;
+pub use stream_iceberg_with_pk_index_dv_merger::StreamIcebergWithPkIndexDvMerger;
+pub use stream_iceberg_with_pk_index_writer::StreamIcebergWithPkIndexWriter;
 use stream_join_common::StreamJoinCommon;
 pub use stream_local_approx_percentile::StreamLocalApproxPercentile;
+pub use stream_locality_provider::StreamLocalityProvider;
 pub use stream_materialize::StreamMaterialize;
 pub use stream_materialized_exprs::StreamMaterializedExprs;
 pub use stream_now::StreamNow;
@@ -1182,18 +1257,24 @@ pub use stream_source::StreamSource;
 pub use stream_source_scan::StreamSourceScan;
 pub use stream_stateless_simple_agg::StreamStatelessSimpleAgg;
 pub use stream_sync_log_store::StreamSyncLogStore;
+pub(crate) use stream_sync_log_store::ensure_sync_log_store_fragment_root;
 pub use stream_table_scan::StreamTableScan;
 pub use stream_temporal_join::StreamTemporalJoin;
 pub use stream_topn::StreamTopN;
 pub use stream_union::StreamUnion;
+pub use stream_upstream_sink_union::StreamUpstreamSinkUnion;
 pub use stream_values::StreamValues;
+pub use stream_vector_index_lookup_join::StreamVectorIndexLookupJoin;
+pub use stream_vector_index_write::StreamVectorIndexWrite;
 pub use stream_watermark_filter::StreamWatermarkFilter;
 
 use crate::expr::{ExprImpl, ExprRewriter, ExprVisitor, InputRef, Literal};
 use crate::optimizer::optimizer_context::OptimizerContextRef;
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_rewriter::PlanCloner;
-use crate::optimizer::plan_visitor::ExprCorrelatedIdFinder;
+use crate::optimizer::plan_visitor::{
+    DefaultBehavior, DefaultValue, ExprCorrelatedIdFinder, LogicalPlanVisitor,
+};
 use crate::scheduler::SchedulerResult;
 use crate::stream_fragmenter::BuildFragmentGraphState;
 use crate::utils::{ColIndexMapping, Condition, DynEq, DynHash, Endo, Layer, Visit};
@@ -1244,12 +1325,16 @@ macro_rules! for_all_plan_nodes {
             , { Logical, MaxOneRow }
             , { Logical, KafkaScan }
             , { Logical, IcebergScan }
-            , { Logical, RecursiveUnion }
-            , { Logical, CteRef }
+            , { Logical, IcebergIntermediateScan }
             , { Logical, ChangeLog }
             , { Logical, FileScan }
             , { Logical, PostgresQuery }
             , { Logical, MySqlQuery }
+            , { Logical, GapFill }
+            , { Logical, VectorSearch }
+            , { Logical, GetChannelDeltaStats }
+            , { Logical, LocalityProvider }
+            , { Logical, VectorSearchLookupJoin }
             , { Batch, SimpleAgg }
             , { Batch, HashAgg }
             , { Batch, SortAgg }
@@ -1283,6 +1368,8 @@ macro_rules! for_all_plan_nodes {
             , { Batch, FileScan }
             , { Batch, PostgresQuery }
             , { Batch, MySqlQuery }
+            , { Batch, GetChannelDeltaStats }
+            , { Batch, VectorSearch }
             , { Stream, Project }
             , { Stream, Filter }
             , { Stream, TableScan }
@@ -1323,6 +1410,14 @@ macro_rules! for_all_plan_nodes {
             , { Stream, AsOfJoin }
             , { Stream, SyncLogStore }
             , { Stream, MaterializedExprs }
+            , { Stream, VectorIndexWrite }
+            , { Stream, VectorIndexLookupJoin }
+            , { Stream, UpstreamSinkUnion }
+            , { Stream, LocalityProvider }
+            , { Stream, EowcGapFill }
+            , { Stream, GapFill }
+            , { Stream, IcebergWithPkIndexWriter }
+            , { Stream, IcebergWithPkIndexDvMerger }
             $(,$rest)*
         }
     };
@@ -1354,103 +1449,42 @@ macro_rules! for_each_convention_all_plan_nodes {
     }
 }
 
-/// `for_logical_plan_nodes` includes all plan nodes with logical convention.
-#[macro_export]
-macro_rules! for_logical_plan_nodes {
-    ($macro:ident) => {
-        $crate::for_each_convention_all_plan_nodes! {
-              $crate::for_logical_plan_nodes, $macro
-        }
-    };
-    (
-        {
-            Logical, { $( $logical_name:ident ),* },
-            Batch, { $( $batch_name:ident ),* },
-            Stream, { $( $stream_name:ident ),* }
-        }
-        , $macro:ident
-    ) => {
-        $macro! {
-            $( { Logical, $logical_name } ),*
-        }
-    }
-}
-
-/// `for_batch_plan_nodes` includes all plan nodes with batch convention.
-#[macro_export]
-macro_rules! for_batch_plan_nodes {
-    ($macro:ident) => {
-        $crate::for_each_convention_all_plan_nodes! {
-              $crate::for_batch_plan_nodes, $macro
-        }
-    };
-    (
-        {
-            Logical, { $( $logical_name:ident ),* },
-            Batch, { $( $batch_name:ident ),* },
-            Stream, { $( $stream_name:ident ),* }
-        }
-        , $macro:ident
-    ) => {
-        $macro! {
-            $( { Batch, $batch_name } ),*
-        }
-    }
-}
-
-/// `for_stream_plan_nodes` includes all plan nodes with stream convention.
-#[macro_export]
-macro_rules! for_stream_plan_nodes {
-    ($macro:ident) => {
-        $crate::for_each_convention_all_plan_nodes! {
-              $crate::for_stream_plan_nodes, $macro
-        }
-    };
-    (
-        {
-            Logical, { $( $logical_name:ident ),* },
-            Batch, { $( $batch_name:ident ),* },
-            Stream, { $( $stream_name:ident ),* }
-        }
-        , $macro:ident
-    ) => {
-        $macro! {
-            $( { Stream, $stream_name } ),*
-        }
-    }
-}
-
-/// impl [`PlanNodeType`] fn for each node.
+/// impl `PlanNodeType` fn for each node.
 macro_rules! impl_plan_node_meta {
-    ($( { $convention:ident, $name:ident }),*) => {
+    ({
+        $( $convention:ident, { $( $name:ident ),* }),*
+    }) => {
         paste!{
-            /// each enum value represent a `PlanNode` struct type, help us to dispatch and downcast
-            #[derive(Copy, Clone, PartialEq, Debug, Hash, Eq, Serialize)]
-            pub enum PlanNodeType {
-                $( [<$convention $name>] ),*
-            }
-
-            $(impl PlanNodeMeta for [<$convention $name>] {
-                type Convention = $convention;
-                const NODE_TYPE: PlanNodeType = PlanNodeType::[<$convention $name>];
-
-                fn plan_base(&self) -> &PlanBase<$convention> {
-                    &self.base
+            $(
+                /// each enum value represent a `PlanNode` struct type, help us to dispatch and downcast
+                #[derive(Copy, Clone, PartialEq, Debug, Hash, Eq, Serialize)]
+                pub enum [<$convention PlanNodeType>] {
+                    $( [<$convention $name>] ),*
                 }
-            }
+            )*
+            $(
+                $(impl PlanNodeMeta for [<$convention $name>] {
+                    type Convention = $convention;
+                    const NODE_TYPE: [<$convention PlanNodeType>] = [<$convention PlanNodeType>]::[<$convention $name>];
 
-            impl Deref for [<$convention $name>] {
-                type Target = PlanBase<$convention>;
-
-                fn deref(&self) -> &Self::Target {
-                    &self.base
+                    fn plan_base(&self) -> &PlanBase<$convention> {
+                        &self.base
+                    }
                 }
-            })*
+
+                impl Deref for [<$convention $name>] {
+                    type Target = PlanBase<$convention>;
+
+                    fn deref(&self) -> &Self::Target {
+                        &self.base
+                    }
+                })*
+            )*
         }
     }
 }
 
-for_all_plan_nodes! { impl_plan_node_meta }
+for_each_convention_all_plan_nodes! { impl_plan_node_meta }
 
 macro_rules! impl_plan_node {
     ($({ $convention:ident, $name:ident }),*) => {

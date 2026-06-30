@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -106,7 +106,7 @@ impl BoolAndUpdatable {
         if input { state } else { state - 1 }
     }
 
-    #[allow(dead_code)] // TODO: support merge
+    #[expect(dead_code)] // TODO: support merge
     fn merge(&self, state1: i64, state2: i64) -> i64 {
         state1 + state2
     }

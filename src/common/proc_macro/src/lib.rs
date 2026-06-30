@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![feature(coverage_attribute)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 use estimate_size::{
     add_trait_bounds, extract_ignored_generics_list, has_nested_flag_attribute_list,
@@ -20,11 +20,12 @@ use estimate_size::{
 use proc_macro::TokenStream;
 use proc_macro_error::proc_macro_error;
 use quote::quote;
-use syn::parse_macro_input;
+use syn::{AttributeArgs, DeriveInput, parse_macro_input};
 
 mod config;
 mod config_doc;
 mod estimate_size;
+mod serde_prefix_all;
 mod session_config;
 
 /// Sections in the configuration file can use `#[derive(OverrideConfig)]` to generate the
@@ -253,6 +254,7 @@ pub fn derive_estimate_size(input: TokenStream) -> TokenStream {
 /// A default value is required by setting the `default` option.
 /// The field name will be the parameter name. You can overwrite the parameter name by setting the `rename` option.
 /// To check the input parameter, you can use `check_hook` option.
+/// To emit a user-facing notice on `SET`, use the `deprecated` option.
 ///
 /// `flags` options include
 /// - `SETTER`: to manually write a `set_your_parameter_name` function, in which you should call `set_your_parameter_name_inner`.
@@ -305,4 +307,22 @@ pub fn config_doc(input: TokenStream) -> TokenStream {
     let r#gen = config_doc::generate_config_doc_fn(input);
 
     r#gen.into()
+}
+
+/// Add `#[serde(rename = "prefix_field_name")]` or `#[serde(alias = "prefix_field_name")]` to all fields/variants
+/// of a struct or enum.
+///
+/// Use `mode = "rename"` (default) to emit `#[serde(rename = "...")]` or `mode = "alias"` to emit
+/// `#[serde(alias = "...")]`.
+///
+/// Individual fields/variants can opt-out with `#[serde_prefix_all(skip)]`.
+#[proc_macro_attribute]
+pub fn serde_prefix_all(attrs: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    let args = parse_macro_input!(attrs as AttributeArgs);
+
+    match serde_prefix_all::try_prefix_all(args, input) {
+        Ok(token_stream) => token_stream,
+        Err(err) => err.into_compile_error().into(),
+    }
 }

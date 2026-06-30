@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,17 +18,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use foyer::{
-    Engine, Hint, HybridCache, HybridCacheBuilder, LargeEngineOptions, StorageKey as HybridKey,
-    StorageValue as HybridValue,
+    Hint, HybridCache, HybridCacheBuilder, StorageKey as HybridKey, StorageValue as HybridValue,
 };
 use futures::TryFutureExt;
 use itertools::Itertools;
-use risingwave_common::catalog::TableId;
+use risingwave_common::catalog::{TableId, TableOption};
 use risingwave_common::config::EvictionConfig;
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::util::epoch::test_epoch;
 use risingwave_common::util::row_serde::OrderedRowSerde;
-use risingwave_hummock_sdk::compaction_group::StateTableId;
 use risingwave_hummock_sdk::key::{FullKey, TableKey, TableKeyRange, UserKey};
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
@@ -50,8 +48,9 @@ use crate::hummock::shared_buffer::shared_buffer_batch::{
 };
 use crate::hummock::value::HummockValue;
 use crate::hummock::{
-    BlockedXor16FilterBuilder, CachePolicy, FilterBuilder, LruCache, Sstable, SstableBuilder,
-    SstableBuilderOptions, SstableStoreRef, SstableWriter, TableHolder, Xor16FilterBuilder,
+    BlockedXor16FilterBuilder, CachePolicy, DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP,
+    FilterBuilder, FilterBuilderOptions, LruCache, Sstable, SstableBuilder, SstableBuilderOptions,
+    SstableStoreRef, SstableWriter, TableHolder, Xor16FilterBuilder,
 };
 use crate::monitor::StoreLocalStatistic;
 use crate::opts::StorageOpts;
@@ -126,7 +125,7 @@ pub fn gen_dummy_sst_info(
             right_exclusive: false,
         },
         file_size,
-        table_ids: vec![table_id.table_id],
+        table_ids: vec![table_id],
         uncompressed_file_size: file_size,
         min_epoch: epoch,
         max_epoch: epoch,
@@ -167,7 +166,7 @@ pub async fn gen_test_sstable_data(
     kv_iter: impl Iterator<Item = (FullKey<Vec<u8>>, HummockValue<Vec<u8>>)>,
 ) -> (Bytes, SstableMeta) {
     let table_id_to_vnode = HashMap::from_iter(vec![(
-        TableId::default().table_id(),
+        TableId::default().as_raw_id(),
         VirtualNode::COUNT_FOR_TEST,
     )]);
     let table_id_to_watermark_serde = HashMap::from_iter(vec![(0, None)]);
@@ -210,12 +209,16 @@ pub async fn put_sst(
 
     // dummy
     let bloom_filter = {
-        let mut filter_builder = BlockedXor16FilterBuilder::new(100);
+        let mut filter_builder = BlockedXor16FilterBuilder::create(FilterBuilderOptions {
+            estimated_key_count: 0,
+            estimated_block_count: meta.block_metas.len(),
+            hash_prealloc_key_count_cap: DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP,
+        });
         for _ in &meta.block_metas {
             filter_builder.switch_block(None);
         }
 
-        filter_builder.finish(None)
+        filter_builder.finish(None).unwrap_or_default()
     };
 
     meta.meta_offset = writer.data_len() as u64;
@@ -231,7 +234,7 @@ pub async fn put_sst(
         file_size: meta.estimated_size as u64,
         meta_offset: meta.meta_offset,
         uncompressed_file_size: meta.estimated_size as u64,
-        table_ids,
+        table_ids: table_ids.into_iter().map(Into::into).collect(),
         ..Default::default()
     }
     .into();
@@ -261,14 +264,21 @@ pub async fn gen_test_sstable_impl<B: AsRef<[u8]> + Clone + Default + Eq, F: Fil
 
     let compaction_catalog_agent_ref = Arc::new(CompactionCatalogAgent::new(
         FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor),
-        table_id_to_vnode,
-        table_id_to_watermark_serde,
+        table_id_to_vnode
+            .into_iter()
+            .map(|(table_id, v)| (table_id.into(), v))
+            .collect(),
+        table_id_to_watermark_serde
+            .into_iter()
+            .map(|(table_id, v)| (table_id.into(), v))
+            .collect(),
+        HashMap::default(),
     ));
 
     let mut b = SstableBuilder::<_, F>::new(
         object_id,
         writer,
-        F::create(opts.bloom_false_positive, opts.capacity / 16),
+        F::create(opts.filter_builder_options()),
         opts,
         compaction_catalog_agent_ref,
         None,
@@ -297,12 +307,12 @@ pub async fn gen_test_sstable<B: AsRef<[u8]> + Clone + Default + Eq>(
     sstable_store: SstableStoreRef,
 ) -> (TableHolder, SstableInfo) {
     let table_id_to_vnode = HashMap::from_iter(vec![(
-        TableId::default().table_id(),
+        TableId::default().as_raw_id(),
         VirtualNode::COUNT_FOR_TEST,
     )]);
 
     let table_id_to_watermark_serde =
-        HashMap::from_iter(vec![(TableId::default().table_id(), None)]);
+        HashMap::from_iter(vec![(TableId::default().as_raw_id(), None)]);
 
     let sst_info = gen_test_sstable_impl::<_, Xor16FilterBuilder>(
         opts,
@@ -329,7 +339,7 @@ pub async fn gen_test_sstable_with_table_ids<B: AsRef<[u8]> + Clone + Default + 
     object_id: u64,
     kv_iter: impl Iterator<Item = (FullKey<B>, HummockValue<B>)>,
     sstable_store: SstableStoreRef,
-    table_ids: Vec<StateTableId>,
+    table_ids: Vec<u32>,
 ) -> (TableHolder, SstableInfo) {
     let table_id_to_vnode = table_ids
         .iter()
@@ -365,12 +375,12 @@ pub async fn gen_test_sstable_info<B: AsRef<[u8]> + Clone + Default + Eq>(
     sstable_store: SstableStoreRef,
 ) -> SstableInfo {
     let table_id_to_vnode = HashMap::from_iter(vec![(
-        TableId::default().table_id(),
+        TableId::default().as_raw_id(),
         VirtualNode::COUNT_FOR_TEST,
     )]);
 
     let table_id_to_watermark_serde =
-        HashMap::from_iter(vec![(TableId::default().table_id(), None)]);
+        HashMap::from_iter(vec![(TableId::default().as_raw_id(), None)]);
 
     gen_test_sstable_impl::<_, BlockedXor16FilterBuilder>(
         opts,
@@ -392,12 +402,12 @@ pub async fn gen_test_sstable_with_range_tombstone(
     sstable_store: SstableStoreRef,
 ) -> SstableInfo {
     let table_id_to_vnode = HashMap::from_iter(vec![(
-        TableId::default().table_id(),
+        TableId::default().as_raw_id(),
         VirtualNode::COUNT_FOR_TEST,
     )]);
 
     let table_id_to_watermark_serde =
-        HashMap::from_iter(vec![(TableId::default().table_id(), None)]);
+        HashMap::from_iter(vec![(TableId::default().as_raw_id(), None)]);
 
     gen_test_sstable_impl::<_, Xor16FilterBuilder>(
         opts,
@@ -478,7 +488,7 @@ where
 {
     HybridCacheBuilder::new()
         .memory(10)
-        .storage(Engine::Large(LargeEngineOptions::new()))
+        .storage()
         .build()
         .await
         .unwrap()
@@ -515,7 +525,6 @@ impl From<StateStoreTestReadOptions> for crate::store::ReadOptions {
             prefix_hint: val.prefix_hint,
             prefetch_options: val.prefetch_options,
             cache_policy: val.cache_policy,
-            retention_seconds: val.retention_seconds,
         }
     }
 }
@@ -545,7 +554,7 @@ pub trait StateStoreReadTestExt: StateStore {
     }
 
     /// Opens and returns an iterator for given `prefix_hint` and `full_key_range`
-    /// Internally, `prefix_hint` will be used to for checking `bloom_filter` and
+    /// Internally, `prefix_hint` will be used for checking the SST filter and
     /// `full_key_range` used for iter. (if the `prefix_hint` not None, it should be be included
     /// in `key_range`) The returned iterator will iterate data based on a snapshot
     /// corresponding to the given `epoch`.
@@ -584,6 +593,9 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                 read_options.get_read_epoch(epoch),
                 NewReadSnapshotOptions {
                     table_id: read_options.table_id,
+                    table_option: TableOption {
+                        retention_seconds: read_options.retention_seconds,
+                    },
                 },
             )
             .await?;
@@ -605,6 +617,9 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                 read_options.get_read_epoch(epoch),
                 NewReadSnapshotOptions {
                     table_id: read_options.table_id,
+                    table_option: TableOption {
+                        retention_seconds: read_options.retention_seconds,
+                    },
                 },
             )
             .await?;
@@ -622,6 +637,9 @@ impl<S: StateStore> StateStoreReadTestExt for S {
                 read_options.get_read_epoch(epoch),
                 NewReadSnapshotOptions {
                     table_id: read_options.table_id,
+                    table_option: TableOption {
+                        retention_seconds: read_options.retention_seconds,
+                    },
                 },
             )
             .await?;

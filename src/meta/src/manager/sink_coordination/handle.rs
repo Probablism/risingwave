@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -116,7 +116,8 @@ impl SinkWriterCoordinationHandle {
     ) -> Poll<anyhow::Result<coordinate_request::Msg>> {
         let result = try {
             let request = ready!(self.request_stream.try_poll_next_unpin(cx))
-                .ok_or_else(|| anyhow!("end of request stream"))??;
+                .ok_or_else(|| anyhow!("end of request stream"))?
+                .map_err(anyhow::Error::from)?;
             let request = request.msg.ok_or_else(|| anyhow!("None msg in request"))?;
             match &request {
                 coordinate_request::Msg::StartRequest(_)

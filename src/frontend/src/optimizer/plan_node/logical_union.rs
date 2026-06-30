@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -324,6 +324,15 @@ impl ToStream for LogicalUnion {
             Ok((new_union.into(), out_col_change))
         }
     }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        let new_inputs = self
+            .inputs()
+            .iter()
+            .map(|input| input.try_better_locality(columns))
+            .collect::<Option<Vec<PlanRef>>>()?;
+        Some(self.clone_with_inputs(&new_inputs))
+    }
 }
 
 #[cfg(test)]
@@ -338,11 +347,11 @@ mod tests {
     #[tokio::test]
     async fn test_prune_union() {
         let ty = DataType::Int32;
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
             Field::with_name(ty.clone(), "v2"),
-            Field::with_name(ty.clone(), "v3"),
+            Field::with_name(ty, "v3"),
         ];
         let values1 = LogicalValues::new(vec![], Schema { fields }, ctx);
 
@@ -365,11 +374,11 @@ mod tests {
     #[tokio::test]
     async fn test_union_to_batch() {
         let ty = DataType::Int32;
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
             Field::with_name(ty.clone(), "v2"),
-            Field::with_name(ty.clone(), "v3"),
+            Field::with_name(ty, "v3"),
         ];
         let values1 = LogicalValues::new(vec![], Schema { fields }, ctx);
 

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,6 +48,11 @@ impl UserInfoManager {
 
     pub fn get_user_by_name(&self, user_name: &str) -> Option<&UserCatalog> {
         self.user_by_name.get(user_name)
+    }
+
+    pub fn get_user_by_id(&self, id: &UserId) -> Option<&UserCatalog> {
+        let name = self.user_name_by_id.get(id)?;
+        self.user_by_name.get(name)
     }
 
     pub fn get_user_name_by_id(&self, id: UserId) -> Option<String> {

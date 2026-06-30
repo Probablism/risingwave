@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,29 +13,73 @@
 // limitations under the License.
 
 mod context_impl;
-mod recovery;
+pub(crate) mod recovery;
 
 use std::future::Future;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use risingwave_common::catalog::DatabaseId;
+use risingwave_common::catalog::{DatabaseId, TableId};
+use risingwave_common::id::JobId;
+use risingwave_meta_model::SinkId;
 use risingwave_pb::common::WorkerNode;
 use risingwave_pb::hummock::HummockVersionStats;
+use risingwave_pb::stream_service::barrier_complete_response::{
+    IcebergV3SinkMetadata as PbIcebergV3SinkMetadata, PbListFinishedSource, PbLoadFinishedSource,
+};
 use risingwave_pb::stream_service::streaming_control_stream_request::PbInitRequest;
 use risingwave_rpc_client::StreamingControlHandle;
 
 use crate::MetaResult;
-use crate::barrier::command::CommandContext;
+use crate::barrier::checkpoint::independent_job::BatchRefreshJobTriggerContext;
+use crate::barrier::command::{PostCollectCommand, SinceTimestampResolvedEpoch};
 use crate::barrier::progress::TrackingJob;
 use crate::barrier::schedule::{MarkReadyOptions, ScheduledBarriers};
 use crate::barrier::{
-    BarrierManagerStatus, BarrierWorkerRuntimeInfoSnapshot, DatabaseRuntimeInfoSnapshot,
-    RecoveryReason, Scheduled,
+    BarrierManagerStatus, BarrierScheduler, BarrierWorkerRuntimeInfoSnapshot, BatchRefreshInfo,
+    CreateStreamingJobCommandInfo, CreateStreamingJobType, DatabaseRuntimeInfoSnapshot,
+    RecoveryReason, Scheduled, SnapshotBackfillInfo,
 };
 use crate::hummock::{CommitEpochInfo, HummockManagerRef};
+use crate::manager::iceberg_v3_sink::IcebergV3SinkManager;
+use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{MetaSrvEnv, MetadataManager};
-use crate::stream::{ScaleControllerRef, SourceManagerRef};
+use crate::stream::source_manager::SplitAssignment;
+use crate::stream::{GlobalRefreshManagerRef, ScaleControllerRef, SourceManagerRef};
+
+#[derive(Debug)]
+pub(super) struct CreateSnapshotBackfillJobCommandInfo {
+    pub info: CreateStreamingJobCommandInfo,
+    pub snapshot_backfill_info: SnapshotBackfillInfo,
+    pub cross_db_snapshot_backfill_info: SnapshotBackfillInfo,
+    pub resolved_split_assignment: SplitAssignment,
+    /// If set, this is a batch refresh job rather than a regular snapshot backfill.
+    pub refresh_interval_sec: Option<u64>,
+}
+
+impl CreateSnapshotBackfillJobCommandInfo {
+    pub(super) fn into_post_collect(self) -> PostCollectCommand {
+        let job_type = if let Some(refresh_interval_sec) = self.refresh_interval_sec {
+            CreateStreamingJobType::BatchRefresh(BatchRefreshInfo {
+                snapshot_backfill_info: self.snapshot_backfill_info,
+                refresh_interval_sec,
+            })
+        } else {
+            CreateStreamingJobType::SnapshotBackfill {
+                snapshot_backfill_info: self.snapshot_backfill_info,
+                // `since_epoch` is only used before job creation barriers are injected, and
+                // post-collect snapshot backfill does not go through that path.
+                since_epoch: None,
+            }
+        };
+        PostCollectCommand::CreateStreamingJob {
+            info: self.info,
+            job_type,
+            cross_db_snapshot_backfill_info: self.cross_db_snapshot_backfill_info,
+            resolved_split_assignment: self.resolved_split_assignment,
+        }
+    }
+}
 
 pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
     fn commit_epoch(
@@ -50,31 +94,81 @@ pub(super) trait GlobalBarrierWorkerContext: Send + Sync + 'static {
         recovery_reason: RecoveryReason,
     );
     fn mark_ready(&self, options: MarkReadyOptions);
-
-    fn post_collect_command<'a>(
+    fn resolve_log_store_epoch<'a>(
         &'a self,
-        command: &'a CommandContext,
-    ) -> impl Future<Output = MetaResult<()>> + Send + 'a;
+        upstream_table_ids: impl Iterator<Item = TableId> + Send + 'a,
+        since_epoch: u64,
+    ) -> impl Future<Output = MetaResult<SinceTimestampResolvedEpoch>> + Send + 'a;
 
-    async fn notify_creating_job_failed(&self, database_id: Option<DatabaseId>, err: String);
+    fn post_collect_command(
+        &self,
+        command: PostCollectCommand,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
+    fn notify_creating_job_failed(
+        &self,
+        database_id: Option<DatabaseId>,
+        err: String,
+    ) -> impl Future<Output = ()> + Send + '_;
 
     fn finish_creating_job(
         &self,
         job: TrackingJob,
     ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
-    async fn new_control_stream(
+    fn finish_cdc_table_backfill(
         &self,
-        node: &WorkerNode,
-        init_request: &PbInitRequest,
-    ) -> MetaResult<StreamingControlHandle>;
+        job_id: JobId,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 
-    async fn reload_runtime_info(&self) -> MetaResult<BarrierWorkerRuntimeInfoSnapshot>;
+    fn new_control_stream<'a>(
+        &'a self,
+        node: &'a WorkerNode,
+        init_request: &'a PbInitRequest,
+    ) -> impl Future<Output = MetaResult<StreamingControlHandle>> + Send + 'a;
+
+    fn reload_runtime_info(
+        &self,
+    ) -> impl Future<Output = MetaResult<BarrierWorkerRuntimeInfoSnapshot>> + Send + '_;
 
     async fn reload_database_runtime_info(
         &self,
         database_id: DatabaseId,
-    ) -> MetaResult<Option<DatabaseRuntimeInfoSnapshot>>;
+    ) -> MetaResult<DatabaseRuntimeInfoSnapshot>;
+
+    fn handle_list_finished_source_ids(
+        &self,
+        list_finished_source_ids: Vec<PbListFinishedSource>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
+    fn handle_load_finished_source_ids(
+        &self,
+        load_finished_source_ids: Vec<PbLoadFinishedSource>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
+    fn handle_refresh_finished_table_ids(
+        &self,
+        refresh_finished_table_job_ids: Vec<JobId>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
+
+    /// Load the trigger context for a batch refresh job: fragment metadata, job model,
+    /// upstream log epochs, and target upstream epoch — all bundled in one struct.
+    fn load_batch_refresh_trigger_context(
+        &self,
+        job_id: JobId,
+        database_id: DatabaseId,
+        last_committed_epoch: u64,
+    ) -> impl Future<Output = MetaResult<BatchRefreshJobTriggerContext>> + Send + '_;
+
+    fn pre_commit_iceberg_v3_sink_metadata(
+        &self,
+        reports: Vec<PbIcebergV3SinkMetadata>,
+    ) -> impl Future<Output = MetaResult<Vec<SinkId>>> + Send + '_;
+
+    fn commit_iceberg_v3_sink_metadata(
+        &self,
+        sink_ids: Vec<SinkId>,
+    ) -> impl Future<Output = MetaResult<()>> + Send + '_;
 }
 
 pub(super) struct GlobalBarrierWorkerContextImpl {
@@ -88,12 +182,22 @@ pub(super) struct GlobalBarrierWorkerContextImpl {
 
     source_manager: SourceManagerRef,
 
-    scale_controller: ScaleControllerRef,
+    _scale_controller: ScaleControllerRef,
 
     pub(super) env: MetaSrvEnv,
+
+    /// Barrier scheduler for scheduling load finish commands
+    barrier_scheduler: BarrierScheduler,
+
+    pub(super) refresh_manager: GlobalRefreshManagerRef,
+
+    sink_manager: SinkCoordinatorManager,
+
+    pub(super) iceberg_v3_sink_manager: IcebergV3SinkManager,
 }
 
 impl GlobalBarrierWorkerContextImpl {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         scheduled_barriers: ScheduledBarriers,
         status: Arc<ArcSwap<BarrierManagerStatus>>,
@@ -102,6 +206,10 @@ impl GlobalBarrierWorkerContextImpl {
         source_manager: SourceManagerRef,
         scale_controller: ScaleControllerRef,
         env: MetaSrvEnv,
+        barrier_scheduler: BarrierScheduler,
+        refresh_manager: GlobalRefreshManagerRef,
+        sink_manager: SinkCoordinatorManager,
+        iceberg_v3_sink_manager: IcebergV3SinkManager,
     ) -> Self {
         Self {
             scheduled_barriers,
@@ -109,8 +217,12 @@ impl GlobalBarrierWorkerContextImpl {
             metadata_manager,
             hummock_manager,
             source_manager,
-            scale_controller,
+            _scale_controller: scale_controller,
             env,
+            barrier_scheduler,
+            refresh_manager,
+            sink_manager,
+            iceberg_v3_sink_manager,
         }
     }
 

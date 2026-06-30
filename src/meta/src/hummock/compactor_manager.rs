@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,13 +23,16 @@ use risingwave_hummock_sdk::compact_task::CompactTask;
 use risingwave_hummock_sdk::{HummockCompactionTaskId, HummockContextId};
 use risingwave_pb::hummock::subscribe_compaction_event_response::Event as ResponseEvent;
 use risingwave_pb::hummock::{
-    CancelCompactTask, CompactTaskAssignment, CompactTaskProgress, SubscribeCompactionEventResponse,
+    CancelCompactTask, CompactTaskProgress, SubscribeCompactionEventResponse,
 };
-use risingwave_pb::iceberg_compaction::SubscribeIcebergCompactionEventResponse;
 use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event as IcebergResponseEvent;
+use risingwave_pb::iceberg_compaction::{
+    CancelCompactTask as IcebergCancelCompactTask, SubscribeIcebergCompactionEventResponse,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::MetaResult;
+use crate::hummock::model::ext::compaction_task_model_to_assignment;
 use crate::manager::MetaSrvEnv;
 use crate::model::MetadataModelError;
 
@@ -154,12 +157,12 @@ impl CompactorManagerInner {
         use risingwave_meta_model::compaction_task;
         use sea_orm::EntityTrait;
         // Retrieve the existing task assignments from metastore.
-        let task_assignment: Vec<CompactTaskAssignment> = compaction_task::Entity::find()
+        let task_assignment: Vec<_> = compaction_task::Entity::find()
             .all(&env.meta_store_ref().conn)
             .await
             .map_err(MetadataModelError::from)?
             .into_iter()
-            .map(Into::into)
+            .map(compaction_task_model_to_assignment)
             .collect();
         let mut manager = Self {
             task_expired_seconds: env.opts.compaction_task_max_progress_interval_secs,
@@ -169,7 +172,7 @@ impl CompactorManagerInner {
         };
         // Initialize heartbeat for existing tasks.
         task_assignment.into_iter().for_each(|assignment| {
-            manager.initiate_task_heartbeat(CompactTask::from(assignment.compact_task.unwrap()));
+            manager.initiate_task_heartbeat(assignment.compact_task);
         });
         Ok(manager)
     }
@@ -211,7 +214,7 @@ impl CompactorManagerInner {
         self.compactor_map
             .insert(context_id, Arc::new(Compactor::new(context_id, tx)));
 
-        tracing::info!(context_id = context_id, "Added compactor session");
+        tracing::info!(context_id = %context_id, "Added compactor session");
 
         rx
     }
@@ -225,7 +228,7 @@ impl CompactorManagerInner {
 
     pub fn remove_compactor(&mut self, context_id: HummockContextId) {
         if self.compactor_map.remove(&context_id).is_some() {
-            tracing::info!(context_id = context_id, "Removed compactor session")
+            tracing::info!(context_id = %context_id, "Removed compactor session")
         };
     }
 
@@ -512,6 +515,12 @@ impl IcebergCompactor {
 
         Ok(())
     }
+
+    pub fn cancel_task(&self, task_id: u64) -> MetaResult<()> {
+        self.send_event(IcebergResponseEvent::CancelCompactTask(
+            IcebergCancelCompactTask { task_id },
+        ))
+    }
 }
 
 pub struct IcebergCompactorManagerInner {
@@ -540,7 +549,7 @@ impl IcebergCompactorManager {
             .write()
             .compactor_map
             .insert(context_id, Arc::new(IcebergCompactor::new(context_id, tx)));
-        tracing::info!(context_id = context_id, "Added iceberg compactor session");
+        tracing::info!(context_id = %context_id, "Added iceberg compactor session");
         rx
     }
 
@@ -552,7 +561,7 @@ impl IcebergCompactorManager {
             .remove(&context_id)
             .is_some()
         {
-            tracing::info!(context_id = context_id, "Removed iceberg compactor session");
+            tracing::info!(context_id = %context_id, "Removed iceberg compactor session");
         }
     }
 
@@ -582,6 +591,7 @@ mod tests {
 
     use risingwave_hummock_sdk::compaction_group::StaticCompactionGroupId;
     use risingwave_pb::hummock::CompactTaskProgress;
+    use risingwave_pb::iceberg_compaction::subscribe_iceberg_compaction_event_response::Event as IcebergResponseEvent;
     use risingwave_rpc_client::HummockMetaClient;
 
     use crate::hummock::compaction::selector::default_compaction_selector;
@@ -603,7 +613,7 @@ mod tests {
             register_table_ids_to_compaction_group(
                 hummock_manager.as_ref(),
                 &[1],
-                StaticCompactionGroupId::StateDefault.into(),
+                StaticCompactionGroupId::StateDefault,
             )
             .await;
             let _sst_infos =
@@ -611,8 +621,8 @@ mod tests {
             let _receiver = compactor_manager.add_compactor(context_id);
             hummock_manager
                 .get_compact_task(
-                    StaticCompactionGroupId::StateDefault.into(),
-                    &mut default_compaction_selector(),
+                    StaticCompactionGroupId::StateDefault,
+                    &mut *default_compaction_selector(),
                 )
                 .await
                 .unwrap()
@@ -676,7 +686,7 @@ mod tests {
     #[test]
     fn test_iceberg_compactor_manager() {
         // Test Add and Remove Iceberg Compactor
-        let iceberg_context_id = 1000;
+        let iceberg_context_id = 1000.into();
         let iceberg_compactor_manager = IcebergCompactorManager::new();
         assert_eq!(iceberg_compactor_manager.compactor_num(), 0);
         assert!(
@@ -684,15 +694,22 @@ mod tests {
                 .get_compactor(iceberg_context_id)
                 .is_none()
         );
-        iceberg_compactor_manager.add_compactor(iceberg_context_id);
+        let mut receiver = iceberg_compactor_manager.add_compactor(iceberg_context_id);
         assert_eq!(iceberg_compactor_manager.compactor_num(), 1);
-        assert_eq!(
-            iceberg_compactor_manager
-                .get_compactor(iceberg_context_id)
-                .unwrap()
-                .context_id(),
-            iceberg_context_id
-        );
+        let compactor = iceberg_compactor_manager
+            .get_compactor(iceberg_context_id)
+            .unwrap();
+        assert_eq!(compactor.context_id(), iceberg_context_id);
+
+        compactor.cancel_task(42).unwrap();
+        let event = receiver.try_recv().unwrap().unwrap().event.unwrap();
+        match event {
+            IcebergResponseEvent::CancelCompactTask(cancel_task) => {
+                assert_eq!(cancel_task.task_id, 42);
+            }
+            other => panic!("unexpected iceberg compactor event: {other:?}"),
+        }
+
         // Test remove
         iceberg_compactor_manager.remove_compactor(iceberg_context_id);
         assert_eq!(iceberg_compactor_manager.compactor_num(), 0);

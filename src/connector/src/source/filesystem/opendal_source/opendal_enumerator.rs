@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
-use opendal::{Metakey, Operator};
+use opendal::Operator;
 use risingwave_common::types::Timestamptz;
 
 use super::OpendalSource;
@@ -27,6 +27,14 @@ use crate::error::ConnectorResult;
 use crate::source::filesystem::file_common::CompressionFormat;
 use crate::source::filesystem::{FsPageItem, OpendalFsSplit};
 use crate::source::{SourceEnumeratorContextRef, SplitEnumerator};
+
+#[inline]
+fn to_timestamptz(ts: Option<opendal::raw::Timestamp>) -> Timestamptz {
+    let system_time = ts
+        .map(std::time::SystemTime::from)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    Timestamptz::from(DateTime::<Utc>::from(system_time))
+}
 
 #[derive(Debug, Clone)]
 pub struct OpendalEnumerator<Src: OpendalSource> {
@@ -85,36 +93,43 @@ impl<Src: OpendalSource> OpendalEnumerator<Src> {
     pub async fn list(&self) -> ConnectorResult<ObjectMetadataIter> {
         let prefix = self.prefix.as_deref().unwrap_or("/");
         let list_prefix = Self::extract_list_prefix(prefix);
-        let object_lister = self
-            .op
-            .lister_with(&list_prefix)
-            .recursive(true)
-            .metakey(Metakey::ContentLength | Metakey::LastModified)
-            .await?;
-        let stream = stream::unfold(object_lister, |mut object_lister| async move {
-            match object_lister.next().await {
-                Some(Ok(object)) => {
-                    let name = object.path().to_owned();
-                    let om = object.metadata();
+        let object_lister = self.op.lister_with(&list_prefix).recursive(true).await?;
 
-                    let t = match om.last_modified() {
-                        Some(t) => t,
-                        None => DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default(),
-                    };
-                    let timestamp = Timestamptz::from(t);
-                    let size = om.content_length() as i64;
+        let op = self.op.clone();
+        let stream = stream::unfold(object_lister, move |mut object_lister| {
+            let op = op.clone();
 
-                    let metadata = FsPageItem {
-                        name,
-                        size,
-                        timestamp,
-                    };
-                    Some((Ok(metadata), object_lister))
-                }
-                Some(Err(err)) => Some((Err(err.into()), object_lister)),
-                None => {
-                    tracing::info!("list object completed.");
-                    None
+            async move {
+                match object_lister.next().await {
+                    Some(Ok(object)) => {
+                        let name = object.path().to_owned();
+
+                        // OpenDAL 0.55 removed list metadata capability flags and reports
+                        // unknown content length as 0. Use listed metadata first, and call
+                        // stat() if timestamp is missing or size is 0 to avoid treating
+                        // unknown sizes as real zero-byte objects.
+                        let meta = object.metadata();
+                        let mut t = meta.last_modified();
+                        let mut size = meta.content_length() as i64;
+                        if t.is_none() || size == 0 {
+                            let stat_meta = op.stat(&name).await.ok()?;
+                            t = stat_meta.last_modified();
+                            size = stat_meta.content_length() as i64;
+                        }
+
+                        let timestamp = to_timestamptz(t);
+                        let metadata = FsPageItem {
+                            name,
+                            size,
+                            timestamp,
+                        };
+                        Some((Ok(metadata), object_lister))
+                    }
+                    Some(Err(err)) => Some((Err(err.into()), object_lister)),
+                    None => {
+                        tracing::info!("list object completed.");
+                        None
+                    }
                 }
             }
         });

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ use std::str::FromStr;
 
 use itertools::Itertools;
 use risingwave_common::catalog::{ColumnCatalog, ColumnDesc, ColumnId};
+use risingwave_common::id::SourceId;
 use risingwave_common::types::{
     DataType, Datum, DatumCow, Int256, ListValue, Scalar, ScalarImpl, ScalarRefImpl, StructValue,
     Timestamp, Timestamptz, ToDatumRef, ToOwnedDatum,
@@ -25,6 +26,13 @@ use risingwave_pb::plan_common::additional_column::ColumnType;
 use thiserror_ext::AsReport;
 
 use super::{Access, AccessError, AccessResult, ChangeEvent, ChangeEventOperation};
+
+/// JDBC type constants found in Debezium schema change events.
+mod debezium_sql_types {
+    pub const STRUCT: i32 = 2002;
+    pub const ARRAY: i32 = 2003;
+}
+use crate::connector_common::{create_pg_client_from_properties, discover_pgvector_dimensions};
 use crate::parser::TransactionControl;
 use crate::parser::debezium::schema_change::{SchemaChangeEnvelope, TableSchemaChange};
 use crate::parser::schema_change::TableChangeType;
@@ -32,7 +40,130 @@ use crate::source::cdc::build_cdc_table_id;
 use crate::source::cdc::external::mysql::{
     mysql_type_to_rw_type, timestamp_val_to_timestamptz, type_name_to_mysql_type,
 };
+use crate::source::cdc::external::postgres::{pg_type_to_rw_type, type_name_to_pg_type};
 use crate::source::{ConnectorProperties, SourceColumnDesc};
+
+/// Parse Debezium `tableChanges[].id` into `(schema_name, table_name)`.
+///
+/// Input examples observed in Debezium schema-change events:
+/// - `"public"."orders"` (quoted format)
+/// - `public.orders` (plain dotted format)
+/// - `db.public.orders` (database-prefixed dotted format)
+///
+/// Why two parsing branches:
+/// - Different Debezium versions/connectors may emit quoted or plain identifiers.
+/// - We normalize both forms so downstream lookup can consistently query upstream catalogs.
+///
+/// Output:
+/// - `Some((schema, table))` when both schema and table are successfully extracted.
+/// - `None` when the id is malformed or does not contain enough segments.
+fn parse_schema_table_from_debezium_id(id: &str) -> Option<(String, String)> {
+    let trimmed = id.trim();
+    if trimmed.contains("\".\"") {
+        let parts = trimmed
+            .split("\".\"")
+            .map(|s| s.trim_matches('"').trim())
+            .collect_vec();
+        if parts.len() >= 2 {
+            let schema = parts[parts.len() - 2].to_owned();
+            let table = parts[parts.len() - 1].to_owned();
+            if !schema.is_empty() && !table.is_empty() {
+                return Some((schema, table));
+            }
+        }
+    }
+
+    let cleaned = trimmed.trim_matches('"');
+    let parts = cleaned.split('.').collect_vec();
+    if parts.len() >= 2 {
+        let schema = parts[parts.len() - 2].trim().to_owned();
+        let table = parts[parts.len() - 1].trim().to_owned();
+        if !schema.is_empty() && !table.is_empty() {
+            return Some((schema, table));
+        }
+    }
+    None
+}
+
+async fn fetch_pgvector_dimensions_for_table(
+    connector_props: &ConnectorProperties,
+    schema: &str,
+    table: &str,
+) -> AccessResult<std::collections::HashMap<String, usize>> {
+    let ConnectorProperties::PostgresCdc(cdc_props) = connector_props else {
+        return Ok(std::collections::HashMap::new());
+    };
+
+    let client = create_pg_client_from_properties(&cdc_props.properties, None)
+        .await
+        .map_err(|err| AccessError::Uncategorized {
+            message: format!(
+                "failed to connect upstream postgres for schema change lookup: {}",
+                err.as_report()
+            ),
+        })?;
+
+    discover_pgvector_dimensions(&client, schema, table)
+        .await
+        .map_err(|err| AccessError::Uncategorized {
+            message: format!(
+                "failed to query upstream postgres schema for {schema}.{table}: {}",
+                err.as_report()
+            ),
+        })
+}
+
+/// Decide whether an unknown array column type (one not resolved by
+/// `type_name_to_pg_type`) can be represented as `varchar[]` in RW. This is the
+/// single question this function answers; the criteria behind it may grow over
+/// time.
+///
+/// Right now the answer is "yes iff the array's element type is a user-defined
+/// enum". Debezium does not expose element enum metadata on the array column
+/// (the `enumValues` field is only set for scalar enum columns), so we ask the
+/// upstream catalog directly: follow the array type's `typelem` to its element
+/// type and check `typtype = 'e'`. Enum values are plain text, hence `varchar[]`.
+///
+/// TODO(composite): arrays of composite types (`typtype = 'c'`) should likewise
+/// map to `varchar[]`. That is deferred to a follow-up PR — the snapshot/streaming
+/// side for composite arrays is handled in #25818, and this predicate should be
+/// extended to `typtype IN ('e', 'c')` once that lands.
+async fn can_fallback_array_to_varchar(
+    connector_props: &ConnectorProperties,
+    array_type_name: &str,
+) -> AccessResult<bool> {
+    let ConnectorProperties::PostgresCdc(cdc_props) = connector_props else {
+        return Ok(false);
+    };
+
+    let client = create_pg_client_from_properties(&cdc_props.properties, None)
+        .await
+        .map_err(|err| AccessError::Uncategorized {
+            message: format!(
+                "failed to connect upstream postgres for schema change lookup: {}",
+                err.as_report()
+            ),
+        })?;
+
+    let row = client
+        .query_opt(
+            "SELECT t_elem.typtype = 'e' \
+             FROM pg_type t \
+             JOIN pg_type t_elem ON t.typelem = t_elem.oid \
+             WHERE t.typname = $1 \
+             LIMIT 1",
+            &[&array_type_name],
+        )
+        .await
+        .map_err(|err| AccessError::Uncategorized {
+            message: format!(
+                "failed to query upstream postgres for array element type of `{array_type_name}`: {}",
+                err.as_report()
+            ),
+        })?;
+
+    Ok(row.map(|r| r.get::<_, bool>(0)).unwrap_or(false))
+}
 
 // Example of Debezium JSON value:
 // {
@@ -162,12 +293,17 @@ macro_rules! jsonb_access_field {
 /// Parse the schema change message from Debezium.
 /// The layout of MySQL schema change message can refer to
 /// <https://debezium.io/documentation/reference/2.6/connectors/mysql.html#mysql-schema-change-topic>
-pub fn parse_schema_change(
+pub async fn parse_schema_change(
     accessor: &impl Access,
-    source_id: u32,
+    source_id: SourceId,
+    source_name: &str,
     connector_props: &ConnectorProperties,
 ) -> AccessResult<SchemaChangeEnvelope> {
     let mut schema_changes = vec![];
+    let mut pgvector_dims_cache: std::collections::HashMap<
+        (String, String),
+        std::collections::HashMap<String, usize>,
+    > = std::collections::HashMap::new();
 
     let upstream_ddl: String = accessor
         .access(&[UPSTREAM_DDL], &DataType::Varchar)?
@@ -177,7 +313,7 @@ pub fn parse_schema_change(
         .to_string();
 
     if let Some(ScalarRefImpl::List(table_changes)) = accessor
-        .access(&[TABLE_CHANGES], &DataType::List(Box::new(DataType::Jsonb)))?
+        .access(&[TABLE_CHANGES], &DataType::Jsonb.list())?
         .to_datum_ref()
     {
         for datum in table_changes.iter() {
@@ -185,9 +321,10 @@ pub fn parse_schema_change(
                 Some(ScalarRefImpl::Jsonb(jsonb)) => jsonb,
                 _ => unreachable!(""),
             };
-
-            let id = jsonb_access_field!(jsonb, "id", string);
+            let id: String = jsonb_access_field!(jsonb, "id", string);
             let ty = jsonb_access_field!(jsonb, "type", string);
+
+            let table_name = id.trim_matches('"').to_owned();
             let ddl_type: TableChangeType = ty.as_str().into();
             if matches!(ddl_type, TableChangeType::Create | TableChangeType::Drop) {
                 tracing::debug!("skip table schema change for create/drop command");
@@ -201,27 +338,132 @@ pub fn parse_schema_change(
                 for col in columns.array_elements().unwrap() {
                     let name = jsonb_access_field!(col, "name", string);
                     let type_name = jsonb_access_field!(col, "typeName", string);
+                    // User-defined types (enum, composite) are not in the
+                    // `type_name_to_pg_type` whitelist because their type names are
+                    // user-chosen. We detect them via Debezium metadata instead:
+                    //  - Enum: has a non-null `enumValues` field in the column descriptor.
+                    //  - Composite (STRUCT): identified by `jdbcType == 2002`.
+                    // Both are mapped to Varchar — enum values are plain strings, and
+                    // composite values are converted to text by our CustomConverter.
+                    let is_enum = matches!(col.access_object_field("enumValues"), Some(val) if !val.is_jsonb_null());
+                    let jdbc_type = col
+                        .access_object_field("jdbcType")
+                        .and_then(|v| v.as_number().ok())
+                        .map(|n| n.0 as i32);
+                    let is_composite = jdbc_type == Some(debezium_sql_types::STRUCT);
 
                     let data_type = match *connector_props {
                         ConnectorProperties::PostgresCdc(_) => {
-                            DataType::from_str(type_name.as_str()).map_err(|err| {
-                                tracing::warn!(error=%err.as_report(), "unsupported postgres type in schema change message");
-                                AccessError::UnsupportedType {
-                                    ty: type_name.clone(),
+                            if is_composite || is_enum {
+                                tracing::debug!(target: "auto_schema_change",
+                                    "Convert PostgreSQL user-defined type '{}' ({}) to VARCHAR",
+                                    type_name,
+                                    if is_composite { "composite" } else { "enum" });
+                                DataType::Varchar
+                            } else if type_name.eq_ignore_ascii_case("vector") {
+                                let Some((schema_name, table_name_only)) =
+                                    parse_schema_table_from_debezium_id(id.as_str())
+                                else {
+                                    return Err(AccessError::CdcAutoSchemaChangeError {
+                                        ty: type_name,
+                                        table_name: format!("{}.{}", source_name, table_name),
+                                    });
+                                };
+
+                                // Cache by normalized `(schema, table)` tuple to avoid split/join churn on id text.
+                                let cache_key = (schema_name, table_name_only);
+                                if !pgvector_dims_cache.contains_key(&cache_key) {
+                                    let fetched = fetch_pgvector_dimensions_for_table(
+                                        connector_props,
+                                        &cache_key.0,
+                                        &cache_key.1,
+                                    )
+                                    .await?;
+                                    pgvector_dims_cache.insert(cache_key.clone(), fetched);
                                 }
-                            })?
+
+                                match pgvector_dims_cache
+                                    .get(&cache_key)
+                                    .and_then(|m| m.get(name.as_str()).copied())
+                                {
+                                    Some(dim) if (1..=DataType::VEC_MAX_SIZE).contains(&dim) => {
+                                        DataType::Vector(dim)
+                                    }
+                                    _ => {
+                                        // No fallback to VARCHAR: a dimension-less vector cannot be mapped to
+                                        // RW's required `vector(n)` type safely.
+                                        return Err(AccessError::CdcAutoSchemaChangeError {
+                                            ty: type_name,
+                                            table_name: format!("{}.{}", source_name, table_name),
+                                        });
+                                    }
+                                }
+                            } else {
+                                // Resolve builtin types first, so arrays of builtin element
+                                // types keep their proper element type (e.g. `_int4` -> int[],
+                                // `_text` -> text[]). `type_name_to_pg_type` only covers PG
+                                // builtins (the `PgType` it returns carries a static OID);
+                                // user-defined and extension types are not representable here
+                                // and fall through to the catalog lookup below.
+                                let ty = type_name_to_pg_type(type_name.as_str());
+                                match ty {
+                                    Some(ty) => match pg_type_to_rw_type(&ty) {
+                                        Ok(data_type) => data_type,
+                                        Err(err) => {
+                                            tracing::warn!(error=%err.as_report(), "unsupported postgres type in schema change message");
+                                            return Err(AccessError::CdcAutoSchemaChangeError {
+                                                ty: type_name,
+                                                table_name: format!(
+                                                    "{}.{}",
+                                                    source_name, table_name
+                                                ),
+                                            });
+                                        }
+                                    },
+                                    // An unrecognized ARRAY type may be an array of a
+                                    // user-defined enum (e.g. `_mood_enum`). Debezium carries
+                                    // no enum metadata on the array column, so ask upstream
+                                    // whether the element is an enum; if so, map to
+                                    // `varchar[]` (enum values are plain text).
+                                    None if jdbc_type == Some(debezium_sql_types::ARRAY)
+                                        && can_fallback_array_to_varchar(
+                                            connector_props,
+                                            type_name.as_str(),
+                                        )
+                                        .await? =>
+                                    {
+                                        tracing::debug!(target: "auto_schema_change",
+                                            "Fall back PostgreSQL array type '{}' to VARCHAR[]",
+                                            type_name);
+                                        DataType::Varchar.list()
+                                    }
+                                    None => {
+                                        return Err(AccessError::CdcAutoSchemaChangeError {
+                                            ty: type_name,
+                                            table_name: format!("{}.{}", source_name, table_name),
+                                        });
+                                    }
+                                }
+                            }
                         }
                         ConnectorProperties::MysqlCdc(_) => {
                             let ty = type_name_to_mysql_type(type_name.as_str());
                             match ty {
-                                Some(ty) => mysql_type_to_rw_type(&ty).map_err(|err| {
-                                    tracing::warn!(error=%err.as_report(), "unsupported mysql type in schema change message");
-                                    AccessError::UnsupportedType {
-                                        ty: type_name.clone(),
+                                Some(ty) => match mysql_type_to_rw_type(&ty) {
+                                    Ok(data_type) => data_type,
+                                    Err(err) => {
+                                        tracing::warn!(error=%err.as_report(), "unsupported mysql type in schema change message");
+                                        return Err(AccessError::CdcAutoSchemaChangeError {
+                                            ty: type_name,
+                                            table_name: format!("{}.{}", source_name, table_name),
+                                        });
                                     }
-                                })?,
+                                },
                                 None => {
-                                    Err(AccessError::UnsupportedType { ty: type_name })?
+                                    return Err(AccessError::CdcAutoSchemaChangeError {
+                                        ty: type_name,
+                                        table_name: format!("{}.{}", source_name, table_name),
+                                    });
                                 }
                             }
                         }
@@ -230,11 +472,24 @@ pub fn parse_schema_change(
                         }
                     };
 
-                    // handle default value expression, currently we only support constant expression
+                    // Handle default value expression. Non-constant defaults (`now()`,
+                    // `gen_random_uuid()`, `nextval('seq'::regclass)` for BIGSERIAL, etc.)
+                    // will fail `ScalarImpl::from_text` and fall through to the fail-open
+                    // branch below — the column is added without a default and a warning is
+                    // logged, rather than aborting the whole auto schema change.
+                    //
+                    // TODO: the schema change event carries the **full** set of columns of
+                    // the table, so here we cannot tell "columns newly added by this ALTER"
+                    // from "columns that already existed". A better approach would be to
+                    // only process the delta columns that actually changed in this event,
+                    // which would let us precisely tell the user: which columns have
+                    // existing rows filled with NULL (needs attention), and which ones are
+                    // pre-existing columns merely surfaced by the event (harmless, can be
+                    // ignored silently).
                     let column_desc = match col.access_object_field("defaultValueExpression") {
                         Some(default_val_expr_str) if !default_val_expr_str.is_jsonb_null() => {
-                            let value_text: Option<String>;
                             let default_val_expr_str = default_val_expr_str.as_str().unwrap();
+                            let value_text: Option<String>;
                             match *connector_props {
                                 ConnectorProperties::PostgresCdc(_) => {
                                     // default value of non-number data type will be stored as
@@ -273,23 +528,25 @@ pub fn parse_schema_change(
                                 }
                             }
 
-                            let snapshot_value: Datum = if let Some(value_text) = value_text {
-                                Some(ScalarImpl::from_text(value_text.as_str(), &data_type).map_err(
-                                    |err| {
-                                        tracing::error!(target: "auto_schema_change", error=%err.as_report(), "failed to parse default value expression");
-                                        AccessError::TypeError {
-                                            expected: "constant expression".into(),
-                                            got: data_type.to_string(),
-                                            value: value_text,
-                                        }
-                                    },
-                                )?)
-                            } else {
-                                None
-                            };
+                            let snapshot_value: Datum = value_text.and_then(|value_text| {
+                                ScalarImpl::from_text(value_text.as_str(), &data_type)
+                                    .inspect_err(|err| {
+                                        tracing::warn!(
+                                            target: "auto_schema_change",
+                                            error = %err.as_report(),
+                                            column = %name,
+                                            data_type = %data_type,
+                                            default_value_expression = default_val_expr_str,
+                                            upstream_ddl = %upstream_ddl,
+                                            "non-constant default expression, column added without default. \
+                                             If this column is not newly added by this schema change, it is safe to ignore this warning. \
+                                             If this column is newly added by this schema change, existing rows will be NULL in this column — consider using COALESCE in queries to provide a fallback value."
+                                        );
+                                    })
+                                    .ok()
+                            });
 
                             if snapshot_value.is_none() {
-                                tracing::warn!(target: "auto_schema_change", "failed to parse default value expression: {}", default_val_expr_str);
                                 ColumnDesc::named(name, ColumnId::placeholder(), data_type)
                             } else {
                                 ColumnDesc::named_with_default_value(
@@ -510,7 +767,7 @@ pub fn extract_bson_id(id_type: &DataType, bson_doc: &serde_json::Value) -> Acce
         DataType::Varchar => match id_field {
             serde_json::Value::String(s) => Some(ScalarImpl::Utf8(s.clone().into())),
             serde_json::Value::Object(obj) if obj.contains_key("$oid") => Some(ScalarImpl::Utf8(
-                obj["$oid"].as_str().to_owned().unwrap_or_default().into(),
+                obj["$oid"].as_str().unwrap_or_default().into(),
             )),
             _ => return Err(type_error()),
         },
@@ -711,13 +968,14 @@ pub fn extract_bson_field(
         }
 
         DataType::List(list_type) => {
+            let elem_type = list_type.elem();
             let Some(d_array) = datum.as_array() else {
                 return Err(type_error(datum));
             };
 
-            let mut builder = list_type.create_array_builder(d_array.len());
+            let mut builder = elem_type.create_array_builder(d_array.len());
             for item in d_array {
-                builder.append(extract_bson_field(list_type, item, None)?);
+                builder.append(extract_bson_field(elem_type, item, None)?);
             }
             Some(ScalarImpl::from(ListValue::new(builder.finish())))
         }

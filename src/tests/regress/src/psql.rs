@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,8 +34,7 @@ impl Psql {
         Self { opts }
     }
 
-    #[allow(clippy::unused_async)]
-    pub(crate) async fn init(&self) -> anyhow::Result<()> {
+    pub(crate) fn init(&self) -> anyhow::Result<()> {
         info!("Initializing instances.");
 
         for _db in [self.opts.database_name(), PG_DB_NAME] {

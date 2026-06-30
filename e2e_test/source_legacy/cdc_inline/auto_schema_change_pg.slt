@@ -13,7 +13,7 @@ psql -c "
         v4 boolean DEFAULT false,
         v5 date DEFAULT '2020-01-01',
         v6 time DEFAULT '12:34:56',
-        v7 timestamp DEFAULT '2020-01-01 12:34:56',
+        v7 timestamp DEFAULT now(),
         v8 timestamptz DEFAULT '2020-01-01 12:34:56+00',
         v9 interval DEFAULT '1 day',
         v10 jsonb DEFAULT '{}',
@@ -60,14 +60,15 @@ primary key id NULL NULL
 distribution key id NULL NULL
 table description rw_test_schema_change NULL NULL
 
-sleep 2s
 
-query TTTTTTTTTTTTT
+# v7 defaults to `now()` upstream, so its value is non-deterministic;
+# use <slt:ignore> to skip matching those two tokens (date + time).
+query TTTTTTTTTTTTT retry 4 backoff 1s
 SELECT * from rw_test_schema_change order by id;
 ----
-1 name1 20 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {}
-2 name2 21 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {}
-3 name3 22 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {}
+1 name1 20 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {}
+2 name2 21 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {}
+3 name3 22 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {}
 
 sleep 3s
 
@@ -80,10 +81,9 @@ psql -c "
     INSERT INTO test_schema_change (id,name,age) values (11,'aaa', 11);
 "
 
-sleep 3s
 
 # Name, Type, Is Hidden, Description
-query TTTT
+query TTTT retry 4 backoff 1s
 describe rw_test_schema_change;
 ----
 id integer false NULL
@@ -107,13 +107,13 @@ distribution key id NULL NULL
 table description rw_test_schema_change NULL NULL
 
 
-query TTTTTTTTTTTTTTT
+query TTTTTTTTTTTTTTT retry 4 backoff 1s
 SELECT * from rw_test_schema_change order by id;
 ----
-1 name1 20 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-2 name2 21 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-3 name3 22 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-11 aaa 11 1.1 2.2 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+1 name1 20 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+2 name2 21 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+3 name3 22 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+11 aaa 11 1.1 2.2 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
 
 
 system ok
@@ -127,11 +127,10 @@ psql -c "
     INSERT INTO test_schema_change (id,name,age) values (12,'bbb', 12);
 "
 
-sleep 3s
 
 
 # Name, Type, Is Hidden, Description
-query TTTT
+query TTTT retry 4 backoff 1s
 describe rw_test_schema_change;
 ----
 id integer false NULL
@@ -153,18 +152,82 @@ distribution key id NULL NULL
 table description rw_test_schema_change NULL NULL
 
 
-query TTTTTTTTTTTTTTT
+query TTTTTTTTTTTTTTT retry 4 backoff 1s
 SELECT * from rw_test_schema_change order by id;
 ----
-1 name1 20 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-2 name2 21 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-3 name3 22 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-11 aaa 11 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
-12 bbb 12 3.3 f 2020-01-01 12:34:56 2020-01-01 12:34:56 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+1 name1 20 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+2 name2 21 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+3 name3 22 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+11 aaa 11 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
+12 bbb 12 3.3 f 2020-01-01 12:34:56 <slt:ignore> <slt:ignore> 2020-01-01 12:34:56+00:00 1 day {} hello 1.2345
 
 
 statement ok
 drop source pg_source cascade;
+
+# Test auto schema change with composite type column
+system ok
+psql -c "
+    DROP TABLE IF EXISTS test_composite_schema_change;
+    CREATE TABLE IF NOT EXISTS test_composite_schema_change(
+        id int PRIMARY KEY,
+        name varchar(255)
+    );
+    INSERT INTO test_composite_schema_change(id, name) VALUES (1, 'alice'), (2, 'bob');
+    "
+
+statement ok
+create source pg_source_composite with (
+ connector = 'postgres-cdc',
+ hostname = '${PGHOST:localhost}',
+ port = '${PGPORT:5432}',
+ username = '${PGUSER:$USER}',
+ password = '${PGPASSWORD:}',
+ database.name = '${PGDATABASE:postgres}',
+ slot.name = 'pg_slot_composite',
+ auto.schema.change = 'true',
+ debezium.include.unknown.datatypes = 'true'
+);
+
+statement ok
+create table rw_test_composite_schema_change (*) from pg_source_composite table 'public.test_composite_schema_change';
+
+query IT retry 4 backoff 1s
+SELECT * from rw_test_composite_schema_change order by id;
+----
+1 alice
+2 bob
+
+sleep 3s
+
+# Add a composite type column via ALTER TABLE
+system ok
+psql -c "
+    ALTER TABLE test_composite_schema_change ADD COLUMN price money_type;
+    INSERT INTO test_composite_schema_change (id, name, price) VALUES (3, 'charlie', ROW('USD', 9.99)::money_type);
+"
+
+# Verify the composite column is added as varchar
+query TTTT retry 4 backoff 1s
+describe rw_test_composite_schema_change;
+----
+id integer false NULL
+name character varying false NULL
+price character varying false NULL
+_rw_timestamp timestamp with time zone true NULL
+primary key id NULL NULL
+distribution key id NULL NULL
+table description rw_test_composite_schema_change NULL NULL
+
+query ITT retry 4 backoff 1s
+SELECT * from rw_test_composite_schema_change order by id;
+----
+1 alice NULL
+2 bob NULL
+3 charlie (USD,9.99)
+
+statement ok
+drop source pg_source_composite cascade;
 
 # Test INCLUDE timestamp with auto schema change
 system ok
@@ -172,9 +235,10 @@ psql -c "
     DROP TABLE IF EXISTS test_include_ts;
     CREATE TABLE IF NOT EXISTS test_include_ts(
         id int PRIMARY KEY,
-        name varchar(255)
+        name varchar(255),
+        description text
     );
-    INSERT INTO test_include_ts(id, name) VALUES (1, 'name1');
+    INSERT INTO test_include_ts(id, name, description) VALUES (1, 'name1', 'name1');
     "
 
 statement ok
@@ -185,7 +249,7 @@ create source pg_source_ts WITH (
  username = '${PGUSER:$USER}',
  password = '${PGPASSWORD:}',
  database.name = '${PGDATABASE:postgres}',
- slot.name = 'pg_slot',
+ slot.name = 'pg_slot_ts',
  auto.schema.change = 'true'
 );
 
@@ -194,10 +258,9 @@ create table rw_test_include_ts (*)
 INCLUDE TIMESTAMP as cdc_timestamp
 from pg_source_ts table 'public.test_include_ts';
 
-sleep 2s
 
 # Verify initial data has timestamp
-query I
+query I retry 4 backoff 1s
 SELECT count(*) from rw_test_include_ts WHERE cdc_timestamp IS NOT NULL;
 ----
 1
@@ -206,18 +269,17 @@ SELECT count(*) from rw_test_include_ts WHERE cdc_timestamp IS NOT NULL;
 system ok
 psql -c "
     ALTER TABLE test_include_ts ADD COLUMN new_col varchar DEFAULT 'new_column_default_value';
-    INSERT INTO test_include_ts (id, name, new_col) values (2, 'name2', 'after_change');
+    INSERT INTO test_include_ts (id, name, description, new_col) values (2, 'name2', 'name2', 'after_change');
     SELECT pg_switch_wal();
     CHECKPOINT;
 "
-sleep 10s
 
 # Verify both rows exist with correct data including new column
-query ITT
-SELECT id, name, new_col from rw_test_include_ts order by id;
+query ITTT retry 11 backoff 1s
+SELECT id, name, description, new_col from rw_test_include_ts order by id;
 ----
-1 name1 new_column_default_value
-2 name2 after_change
+1 name1 name1 new_column_default_value
+2 name2 name2 after_change
 
 
 statement ok

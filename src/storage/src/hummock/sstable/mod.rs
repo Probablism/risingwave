@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,12 +24,11 @@ use std::ops::{BitXor, Bound, Range};
 pub use block::*;
 mod block_iterator;
 pub use block_iterator::*;
-mod bloom;
 mod xor_filter;
-pub use bloom::BloomFilterBuilder;
 use serde::{Deserialize, Serialize};
 pub use xor_filter::{
-    BlockedXor16FilterBuilder, Xor8FilterBuilder, Xor16FilterBuilder, XorFilterReader,
+    BlockedXor8FilterBuilder, BlockedXor16FilterBuilder, Xor8FilterBuilder, Xor16FilterBuilder,
+    XorFilterReader,
 };
 pub mod builder;
 pub use builder::*;
@@ -49,10 +48,13 @@ use risingwave_hummock_sdk::{HummockEpoch, HummockSstableObjectId};
 mod filter;
 mod utils;
 
-pub use filter::FilterBuilder;
+pub use filter::{
+    DEFAULT_FILTER_HASH_PREALLOC_KEY_COUNT_CAP, FilterBuilder, FilterBuilderOptions,
+    NoneFilterBuilder,
+};
 pub use utils::{CompressionAlgorithm, xxhash64_checksum, xxhash64_verify};
 use utils::{get_length_prefixed_slice, put_length_prefixed_slice};
-use xxhash_rust::{xxh32, xxh64};
+use xxhash_rust::xxh64;
 
 use super::{HummockError, HummockResult};
 use crate::hummock::CachePolicy;
@@ -123,18 +125,41 @@ struct SerdeSstable {
 
 impl From<SerdeSstable> for Sstable {
     fn from(SerdeSstable { id, meta }: SerdeSstable) -> Self {
-        Sstable::new(id, meta)
+        // Set skip_bloom_filter_in_serde to false because the behavior
+        // is determined by the serializer
+        Sstable::new(id, meta, false)
     }
 }
 
 /// [`Sstable`] is a handle for accessing SST.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(from = "SerdeSstable")]
 pub struct Sstable {
     pub id: HummockSstableObjectId,
     pub meta: SstableMeta,
     #[serde(skip)]
     pub filter_reader: XorFilterReader,
+    /// SST serde happens when an SST meta is written to meta disk cache.
+    /// Excluding the SST filter from serde can reduce the meta disk cache entry size
+    /// and reduce disk IO throughput at the cost of making the SST filter useless.
+    #[serde(skip)]
+    skip_bloom_filter_in_serde: bool,
+}
+
+impl Serialize for Sstable {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut serde_sstable = SerdeSstable {
+            id: self.id,
+            meta: self.meta.clone(),
+        };
+        if !self.skip_bloom_filter_in_serde {
+            serde_sstable.meta.bloom_filter = self.filter_reader.encode_to_bytes();
+        }
+        serde_sstable.serialize(serializer)
+    }
 }
 
 impl Debug for Sstable {
@@ -147,18 +172,23 @@ impl Debug for Sstable {
 }
 
 impl Sstable {
-    pub fn new(id: HummockSstableObjectId, mut meta: SstableMeta) -> Self {
+    pub fn new(
+        id: HummockSstableObjectId,
+        mut meta: SstableMeta,
+        skip_bloom_filter_in_serde: bool,
+    ) -> Self {
         let filter_data = std::mem::take(&mut meta.bloom_filter);
         let filter_reader = XorFilterReader::new(&filter_data, &meta.block_metas);
         Self {
             id,
             meta,
             filter_reader,
+            skip_bloom_filter_in_serde,
         }
     }
 
     #[inline(always)]
-    pub fn has_bloom_filter(&self) -> bool {
+    pub fn has_filter(&self) -> bool {
         !self.filter_reader.is_empty()
     }
 
@@ -171,14 +201,7 @@ impl Sstable {
     }
 
     #[inline(always)]
-    pub fn hash_for_bloom_filter_u32(dist_key: &[u8], table_id: u32) -> u32 {
-        let dist_key_hash = xxh32::xxh32(dist_key, 0);
-        // congyi adds this because he aims to dedup keys in different tables
-        table_id.bitxor(dist_key_hash)
-    }
-
-    #[inline(always)]
-    pub fn hash_for_bloom_filter(dist_key: &[u8], table_id: u32) -> u64 {
+    pub fn hash_for_filter(dist_key: &[u8], table_id: u32) -> u64 {
         let dist_key_hash = xxh64::xxh64(dist_key, 0);
         // congyi adds this because he aims to dedup keys in different tables
         (table_id as u64).bitxor(dist_key_hash)
@@ -186,7 +209,8 @@ impl Sstable {
 
     #[inline(always)]
     pub fn may_match_hash(&self, user_key_range: &UserKeyRangeRef<'_>, hash: u64) -> bool {
-        self.filter_reader.may_match(user_key_range, hash)
+        self.filter_reader
+            .may_match(&self.meta.block_metas, user_key_range, hash)
     }
 
     #[inline(always)]
@@ -195,8 +219,12 @@ impl Sstable {
     }
 
     #[inline(always)]
-    pub fn estimate_size(&self) -> usize {
-        8 /* id */ + self.filter_reader.estimate_size() + self.meta.encoded_size()
+    pub fn estimated_meta_cache_memory_weight(&self) -> usize {
+        // This is for foyer's in-memory cache weighter. The disk tier uses foyer `Code`
+        // serialization and `estimated_size` instead.
+        std::mem::size_of::<Self>()
+            + self.meta.estimated_heap_size()
+            + self.filter_reader.estimated_heap_size()
     }
 }
 
@@ -268,6 +296,10 @@ impl BlockMeta {
     pub fn table_id(&self) -> TableId {
         FullKey::decode(&self.smallest_key).user_key.table_id
     }
+
+    fn estimated_heap_size(&self) -> usize {
+        self.smallest_key.capacity()
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -304,7 +336,7 @@ impl SstableMeta {
     /// ```plain
     /// | N (4B) |
     /// | block meta 0 | ... | block meta N-1 |
-    /// | bloom filter len (4B) | bloom filter |
+    /// | SST filter len (4B) | SST filter |
     /// | estimated size (4B) | key count (4B) |
     /// | smallest key len (4B) | smallest key |
     /// | largest key len (4B) | largest key |
@@ -444,7 +476,7 @@ impl SstableMeta {
             .map(|block_meta| block_meta.encoded_size())
             .sum::<usize>()
             + 4 // monotonic tombstone events len
-            + 4 // bloom filter len
+            + 4 // SST filter len
             + self.bloom_filter.len()
             + 4 // estimated size
             + 4 // key count
@@ -456,6 +488,24 @@ impl SstableMeta {
             + 8 // checksum
             + 4 // version
             + 4 // magic
+    }
+
+    #[expect(
+        deprecated,
+        reason = "monotonic_tombstone_events is deprecated but still contributes to decoded meta heap size"
+    )]
+    fn estimated_heap_size(&self) -> usize {
+        self.block_metas.capacity() * std::mem::size_of::<BlockMeta>()
+            + self
+                .block_metas
+                .iter()
+                .map(BlockMeta::estimated_heap_size)
+                .sum::<usize>()
+            + self.bloom_filter.capacity()
+            + self.smallest_key.capacity()
+            + self.largest_key.capacity()
+            + self.monotonic_tombstone_events.capacity()
+                * std::mem::size_of::<MonotonicDeleteEvent>()
     }
 }
 
@@ -535,12 +585,31 @@ mod tests {
         )
         .await;
 
-        let buffer = bincode::serialize(&meta).unwrap();
+        // skip sst serde
+        let sstable = Sstable::new(42.into(), meta.clone(), true);
 
-        let m: SstableMeta = bincode::deserialize(&buffer).unwrap();
+        let buffer = bincode::serialize(&sstable).unwrap();
 
-        assert_eq!(meta, m);
+        let s: Sstable = bincode::deserialize(&buffer).unwrap();
 
-        println!("{} vs {}", buffer.len(), meta.encoded_size());
+        assert_eq!(s.id, sstable.id);
+        assert_eq!(s.meta, sstable.meta);
+        assert!(!sstable.filter_reader.is_empty());
+        // The table filter reader is empty because the SST filter is skipped in serde.
+        assert!(s.filter_reader.is_empty());
+
+        // enable sst serde
+        let sstable = Sstable::new(42.into(), meta, false);
+
+        let buffer = bincode::serialize(&sstable).unwrap();
+
+        let s: Sstable = bincode::deserialize(&buffer).unwrap();
+
+        assert_eq!(s.id, sstable.id);
+        assert_eq!(s.meta, sstable.meta);
+        assert_eq!(
+            s.filter_reader.encode_to_bytes(),
+            sstable.filter_reader.encode_to_bytes()
+        );
     }
 }

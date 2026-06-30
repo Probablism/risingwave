@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,20 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use risingwave_common::catalog::FragmentTypeMask;
+
 use super::*;
+use crate::controller::fragment::FragmentTypeMaskExt;
+use crate::controller::utils::load_streaming_jobs_by_ids;
 
 pub(crate) async fn update_internal_tables(
     txn: &DatabaseTransaction,
-    object_id: i32,
+    object_id: ObjectId,
     column: object::Column,
-    new_value: Value,
+    new_value: impl Into<Value>,
     objects_to_notify: &mut Vec<PbObjectInfo>,
 ) -> MetaResult<()> {
-    let internal_tables = get_internal_tables_by_id(object_id, txn).await?;
+    let internal_tables = get_internal_tables_by_id(object_id.as_job_id(), txn).await?;
 
     if !internal_tables.is_empty() {
         Object::update_many()
-            .col_expr(column, SimpleExpr::Value(new_value))
+            .col_expr(column, SimpleExpr::Value(new_value.into()))
             .filter(object::Column::Oid.is_in(internal_tables.clone()))
             .exec(txn)
             .await?;
@@ -35,9 +39,14 @@ pub(crate) async fn update_internal_tables(
             .filter(table::Column::TableId.is_in(internal_tables))
             .all(txn)
             .await?;
+        let streaming_jobs =
+            load_streaming_jobs_by_ids(txn, table_objs.iter().map(|(table, _)| table.job_id()))
+                .await?;
         for (table, table_obj) in table_objs {
+            let job_id = table.job_id();
+            let streaming_job = streaming_jobs.get(&job_id).cloned();
             objects_to_notify.push(PbObjectInfo::Table(
-                ObjectModel(table, table_obj.unwrap()).into(),
+                ObjectModel(table, table_obj.unwrap(), streaming_job).into(),
             ));
         }
     }
@@ -89,144 +98,31 @@ impl CatalogController {
             match extract_external_table_name_from_definition(&definition) {
                 None => {
                     tracing::warn!(
-                        table_id = table_id,
-                        definition = definition,
+                        %table_id,
+                        definition,
                         "failed to extract cdc table name from table definition.",
                     )
                 }
                 Some(external_table_name) => {
                     cdc_table_ids.insert(
                         table_id,
-                        build_cdc_table_id(source_id as u32, &external_table_name),
+                        build_cdc_table_id(source_id, &external_table_name),
                     );
                 }
             }
         }
 
         for (table_id, cdc_table_id) in cdc_table_ids {
-            table::ActiveModel {
+            Table::update(table::ActiveModel {
                 table_id: Set(table_id as _),
                 cdc_table_id: Set(Some(cdc_table_id)),
                 ..Default::default()
-            }
-            .update(&txn)
+            })
+            .exec(&txn)
             .await?;
         }
         txn.commit().await?;
         Ok(())
-    }
-
-    pub(crate) async fn list_object_dependencies(
-        &self,
-        include_creating: bool,
-    ) -> MetaResult<Vec<PbObjectDependencies>> {
-        let inner = self.inner.read().await;
-
-        let dependencies: Vec<(ObjectId, ObjectId)> = {
-            let filter = if include_creating {
-                Expr::value(true)
-            } else {
-                streaming_job::Column::JobStatus.eq(JobStatus::Created)
-            };
-            ObjectDependency::find()
-                .select_only()
-                .columns([
-                    object_dependency::Column::Oid,
-                    object_dependency::Column::UsedBy,
-                ])
-                .join(
-                    JoinType::InnerJoin,
-                    object_dependency::Relation::Object1.def(),
-                )
-                .join(JoinType::InnerJoin, object::Relation::StreamingJob.def())
-                .filter(filter)
-                .into_tuple()
-                .all(&inner.db)
-                .await?
-        };
-        let mut obj_dependencies = dependencies
-            .into_iter()
-            .map(|(oid, used_by)| PbObjectDependencies {
-                object_id: used_by as _,
-                referenced_object_id: oid as _,
-            })
-            .collect_vec();
-
-        let view_dependencies: Vec<(ObjectId, ObjectId)> = ObjectDependency::find()
-            .select_only()
-            .columns([
-                object_dependency::Column::Oid,
-                object_dependency::Column::UsedBy,
-            ])
-            .join(
-                JoinType::InnerJoin,
-                object_dependency::Relation::Object1.def(),
-            )
-            .join(JoinType::InnerJoin, object::Relation::View.def())
-            .into_tuple()
-            .all(&inner.db)
-            .await?;
-
-        obj_dependencies.extend(view_dependencies.into_iter().map(|(view_id, table_id)| {
-            PbObjectDependencies {
-                object_id: table_id as _,
-                referenced_object_id: view_id as _,
-            }
-        }));
-
-        let sink_dependencies: Vec<(SinkId, TableId)> = {
-            let filter = if include_creating {
-                sink::Column::TargetTable.is_not_null()
-            } else {
-                streaming_job::Column::JobStatus
-                    .eq(JobStatus::Created)
-                    .and(sink::Column::TargetTable.is_not_null())
-            };
-            Sink::find()
-                .select_only()
-                .columns([sink::Column::SinkId, sink::Column::TargetTable])
-                .join(JoinType::InnerJoin, sink::Relation::Object.def())
-                .join(JoinType::InnerJoin, object::Relation::StreamingJob.def())
-                .filter(filter)
-                .into_tuple()
-                .all(&inner.db)
-                .await?
-        };
-        obj_dependencies.extend(sink_dependencies.into_iter().map(|(sink_id, table_id)| {
-            PbObjectDependencies {
-                object_id: table_id as _,
-                referenced_object_id: sink_id as _,
-            }
-        }));
-
-        let subscription_dependencies: Vec<(SubscriptionId, TableId)> = {
-            let filter = if include_creating {
-                subscription::Column::DependentTableId.is_not_null()
-            } else {
-                subscription::Column::SubscriptionState
-                    .eq(Into::<i32>::into(SubscriptionState::Created))
-                    .and(subscription::Column::DependentTableId.is_not_null())
-            };
-            Subscription::find()
-                .select_only()
-                .columns([
-                    subscription::Column::SubscriptionId,
-                    subscription::Column::DependentTableId,
-                ])
-                .join(JoinType::InnerJoin, subscription::Relation::Object.def())
-                .filter(filter)
-                .into_tuple()
-                .all(&inner.db)
-                .await?
-        };
-        obj_dependencies.extend(subscription_dependencies.into_iter().map(
-            |(subscription_id, table_id)| PbObjectDependencies {
-                object_id: subscription_id as _,
-                referenced_object_id: table_id as _,
-            },
-        ));
-
-        Ok(obj_dependencies)
     }
 
     pub(crate) async fn log_cleaned_dirty_jobs(
@@ -264,7 +160,7 @@ impl CatalogController {
                 .await?;
             for (table_id, name, definition) in table_info {
                 let event = risingwave_pb::meta::event_log::EventDirtyStreamJobClear {
-                    id: table_id as _,
+                    id: table_id.as_job_id(),
                     name,
                     definition,
                     error: "clear during recovery".to_owned(),
@@ -288,7 +184,7 @@ impl CatalogController {
                 .await?;
             for (source_id, name, definition) in source_info {
                 let event = risingwave_pb::meta::event_log::EventDirtyStreamJobClear {
-                    id: source_id as _,
+                    id: source_id.as_share_source_job_id(),
                     name,
                     definition,
                     error: "clear during recovery".to_owned(),
@@ -312,7 +208,7 @@ impl CatalogController {
                 .await?;
             for (sink_id, name, definition) in sink_info {
                 let event = risingwave_pb::meta::event_log::EventDirtyStreamJobClear {
-                    id: sink_id as _,
+                    id: sink_id.as_job_id(),
                     name,
                     definition,
                     error: "clear during recovery".to_owned(),
@@ -326,14 +222,16 @@ impl CatalogController {
         Ok(())
     }
 
-    /// Returns the IDs of tables whose catalogs have been updated.
-    pub(crate) async fn clean_dirty_sink_downstreams(
-        txn: &DatabaseTransaction,
-    ) -> MetaResult<Vec<TableId>> {
+    pub(crate) async fn clean_dirty_sink_downstreams(txn: &DatabaseTransaction) -> MetaResult<()> {
         // clean incoming sink from (table)
         // clean upstream fragment ids from (fragment)
         // clean stream node from (fragment)
         // clean upstream actor ids from (actor)
+
+        // The cleanup of fragment and StreamNode is to maintain compatibility with old versions of data. For the
+        // current sink-into-table implementation, there is no need to restore the contents of StreamNode, because the
+        // `UpstreamSinkUnion` operator does not persist any data, but relies on refill during recovery.
+
         let all_fragment_ids: Vec<FragmentId> = Fragment::find()
             .select_only()
             .column(fragment::Column::FragmentId)
@@ -343,79 +241,43 @@ impl CatalogController {
 
         let all_fragment_ids: HashSet<_> = all_fragment_ids.into_iter().collect();
 
-        let table_sink_ids: Vec<ObjectId> = Sink::find()
+        let all_sink_into_tables: Vec<Option<TableId>> = Sink::find()
             .select_only()
-            .column(sink::Column::SinkId)
+            .column(sink::Column::TargetTable)
             .filter(sink::Column::TargetTable.is_not_null())
             .into_tuple()
             .all(txn)
             .await?;
 
-        let all_table_with_incoming_sinks: Vec<(ObjectId, I32Array)> = Table::find()
-            .select_only()
-            .columns(vec![table::Column::TableId, table::Column::IncomingSinks])
-            .into_tuple()
-            .all(txn)
-            .await?;
-
-        let table_incoming_sinks_to_update = all_table_with_incoming_sinks
-            .into_iter()
-            .filter(|(_, incoming_sinks)| {
-                let inner_ref = incoming_sinks.inner_ref();
-                !inner_ref.is_empty()
-                    && inner_ref
-                        .iter()
-                        .any(|sink_id| !table_sink_ids.contains(sink_id))
-            })
-            .collect_vec();
-
-        let new_table_incoming_sinks = table_incoming_sinks_to_update
-            .into_iter()
-            .map(|(table_id, incoming_sinks)| {
-                let new_incoming_sinks = incoming_sinks
-                    .into_inner()
-                    .extract_if(.., |id| table_sink_ids.contains(id))
-                    .collect_vec();
-                (table_id, I32Array::from(new_incoming_sinks))
-            })
-            .collect_vec();
-
-        // no need to update, returning
-        if new_table_incoming_sinks.is_empty() {
-            return Ok(vec![]);
+        let mut table_with_incoming_sinks: HashSet<TableId> = HashSet::new();
+        for target_table_id in all_sink_into_tables {
+            table_with_incoming_sinks.insert(target_table_id.expect("filter by non null"));
         }
 
-        let mut updated_table_ids = vec![];
-        for (table_id, new_incoming_sinks) in new_table_incoming_sinks {
-            tracing::info!("cleaning dirty table sink downstream table {}", table_id);
-            Table::update(table::ActiveModel {
-                table_id: Set(table_id as _),
-                incoming_sinks: Set(new_incoming_sinks),
-                ..Default::default()
-            })
-            .exec(txn)
-            .await?;
-            updated_table_ids.push(table_id);
+        // no need to update, returning
+        if table_with_incoming_sinks.is_empty() {
+            return Ok(());
+        }
 
-            let fragments: Vec<(FragmentId, StreamNode, i32)> = Fragment::find()
+        for table_id in table_with_incoming_sinks {
+            tracing::info!("cleaning dirty table sink downstream table {}", table_id);
+
+            let fragments: Vec<(FragmentId, StreamNode)> = Fragment::find()
                 .select_only()
                 .columns(vec![
                     fragment::Column::FragmentId,
                     fragment::Column::StreamNode,
-                    fragment::Column::FragmentTypeMask,
                 ])
-                .filter(fragment::Column::JobId.eq(table_id))
+                .filter(fragment::Column::JobId.eq(table_id).and(
+                    // dirty downstream should be materialize fragment of table
+                    FragmentTypeMask::intersects(FragmentTypeFlag::Mview),
+                ))
                 .into_tuple()
                 .all(txn)
                 .await?;
 
-            for (fragment_id, stream_node, fragment_mask) in fragments {
+            for (fragment_id, stream_node) in fragments {
                 {
-                    // dirty downstream should be materialize fragment of table
-                    if fragment_mask & FragmentTypeFlag::Mview as i32 == 0 {
-                        continue;
-                    }
-
                     let mut dirty_upstream_fragment_ids = HashSet::new();
 
                     let mut pb_stream_node = stream_node.to_protobuf();
@@ -424,12 +286,11 @@ impl CatalogController {
                         if let Some(NodeBody::Union(_)) = node.node_body {
                             node.input.retain_mut(|input| match &mut input.node_body {
                                 Some(NodeBody::Project(_)) => {
-                                    let body = input.input.iter().exactly_one().unwrap();
+                                    let body = Itertools::exactly_one(input.input.iter()).unwrap();
                                     let Some(NodeBody::Merge(merge_node)) = &body.node_body else {
                                         unreachable!("expect merge node");
                                     };
-                                    if all_fragment_ids
-                                        .contains(&(merge_node.upstream_fragment_id as i32))
+                                    if all_fragment_ids.contains(&(merge_node.upstream_fragment_id))
                                     {
                                         true
                                     } else {
@@ -439,8 +300,7 @@ impl CatalogController {
                                     }
                                 }
                                 Some(NodeBody::Merge(merge_node)) => {
-                                    if all_fragment_ids
-                                        .contains(&(merge_node.upstream_fragment_id as i32))
+                                    if all_fragment_ids.contains(&(merge_node.upstream_fragment_id))
                                     {
                                         true
                                     } else {
@@ -479,7 +339,7 @@ impl CatalogController {
             }
         }
 
-        Ok(updated_table_ids)
+        Ok(())
     }
 
     pub async fn has_any_streaming_jobs(&self) -> MetaResult<bool> {
@@ -534,20 +394,14 @@ impl CatalogController {
 
         let mut job_mapping: HashMap<JobKey, ObjectId> = creating_tables
             .into_iter()
-            .chain(creating_sinks.into_iter())
-            .chain(creating_subscriptions.into_iter())
+            .chain(creating_sinks)
+            .chain(creating_subscriptions)
             .map(|(id, name, database_id, schema_id)| ((database_id, schema_id, name), id))
             .collect();
 
         Ok(infos
             .into_iter()
-            .flat_map(|info| {
-                job_mapping.remove(&(
-                    info.database_id as _,
-                    info.schema_id as _,
-                    info.name.clone(),
-                ))
-            })
+            .flat_map(|info| job_mapping.remove(&(info.database_id, info.schema_id, info.name)))
             .collect())
     }
 }

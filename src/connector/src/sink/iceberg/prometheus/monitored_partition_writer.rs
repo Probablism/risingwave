@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use iceberg::Result;
-use iceberg::spec::DataFile;
+use iceberg::spec::{DataFile, PartitionKey};
 use iceberg::writer::function_writer::fanout_partition_writer::{
     FanoutPartitionWriter, FanoutPartitionWriterBuilder,
 };
-use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder, PositionDeleteInput};
 use risingwave_common::array::arrow::arrow_array_iceberg;
 use risingwave_common::metrics::LabelGuardedIntGauge;
 
@@ -44,8 +44,8 @@ impl<B: IcebergWriterBuilder> MonitoredFanoutPartitionedWriterBuilder<B> {
 impl<B: IcebergWriterBuilder> IcebergWriterBuilder for MonitoredFanoutPartitionedWriterBuilder<B> {
     type R = MonitoredFanoutPartitionedWriter<B>;
 
-    async fn build(self) -> Result<Self::R> {
-        let writer = self.inner.build().await?;
+    async fn build(self, partition_key: Option<PartitionKey>) -> Result<Self::R> {
+        let writer = self.inner.build(partition_key).await?;
         Ok(MonitoredFanoutPartitionedWriter {
             inner: writer,
             partition_num_metrics: self.partition_num_metrics,
@@ -75,6 +75,15 @@ impl<B: IcebergWriterBuilder> IcebergWriter for MonitoredFanoutPartitionedWriter
         self.inner.write(batch).await?;
         self.update_metrics();
         Ok(())
+    }
+
+    async fn write_with_position(
+        &mut self,
+        batch: arrow_array_iceberg::RecordBatch,
+    ) -> Result<Vec<PositionDeleteInput>> {
+        let res = self.inner.write_with_position(batch).await?;
+        self.update_metrics();
+        Ok(res)
     }
 
     async fn close(&mut self) -> Result<Vec<DataFile>> {

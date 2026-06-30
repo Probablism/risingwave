@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ use super::{
     BatchOverWindow, ColPrunable, ExprRewritable, Logical, LogicalFilter,
     LogicalPlanRef as PlanRef, LogicalProject, PlanBase, PlanTreeNodeUnary, PredicatePushdown,
     StreamEowcOverWindow, StreamEowcSort, StreamOverWindow, ToBatch, ToStream,
-    gen_filter_and_pushdown,
+    gen_filter_and_pushdown, try_enforce_locality_requirement,
 };
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{
@@ -126,7 +126,7 @@ impl<'a> LogicalOverWindowBuilder<'a> {
                         agg_call.args.clone(),
                         false, // we don't support `IGNORE NULLS` for these functions now
                         partition_by.clone(),
-                        agg_call.order_by.clone(),
+                        agg_call.order_by,
                         frame.clone(),
                     )?,
                 ))
@@ -195,7 +195,7 @@ impl<'a> OverWindowProjectBuilder<'a> {
                 )
             )
         {
-            let input = window_function.args.iter().exactly_one().unwrap();
+            let input = Itertools::exactly_one(window_function.args.iter()).unwrap();
             let squared_input_expr = ExprImpl::from(
                 FunctionCall::new(ExprType::Multiply, vec![input.clone(), input.clone()]).unwrap(),
             );
@@ -631,17 +631,6 @@ impl ToBatch for LogicalOverWindow {
             "must apply OverWindowSplitRule before generating physical plan"
         );
 
-        // TODO(rc): Let's not introduce too many cases at once. Later we may decide to support
-        // empty PARTITION BY by simply removing the following check.
-        let partition_key_indices = self.window_functions()[0]
-            .partition_by
-            .iter()
-            .map(|e| e.index())
-            .collect_vec();
-        if partition_key_indices.is_empty() {
-            empty_partition_by_not_implemented!();
-        }
-
         let input = self.input().to_batch()?;
         let core = self.core.clone_with_input(input);
         Ok(BatchOverWindow::new(core).into())
@@ -660,7 +649,18 @@ impl ToStream for LogicalOverWindow {
             "must apply OverWindowSplitRule before generating physical plan"
         );
 
-        let stream_input = self.core.input.to_stream(ctx)?;
+        let partition_key_indices = self.window_functions()[0]
+            .partition_by
+            .iter()
+            .map(|e| e.index())
+            .collect_vec();
+        // TODO(rc): Let's not introduce too many cases at once. Later we may decide to support
+        // empty PARTITION BY by simply removing the following check.
+        if partition_key_indices.is_empty() {
+            empty_partition_by_not_implemented!();
+        }
+
+        let stream_input = self.input().to_stream(ctx)?;
 
         if ctx.emit_on_window_close() {
             // Emit-On-Window-Close case
@@ -677,25 +677,25 @@ impl ToStream for LogicalOverWindow {
                 .watermark_columns()
                 .contains(order_by[0].column_index)
             {
-                return Err(ErrorCode::InvalidInputSyntax(
-                    "The column ordered by must be a watermark column".to_owned(),
-                )
+                let order_by_col = self.input().schema().fields()[order_by[0].column_index]
+                    .name
+                    .clone();
+                return Err(ErrorCode::InvalidInputSyntax(format!(
+                    "The ORDER BY column `{}` must be a watermark column",
+                    order_by_col
+                ))
                 .into());
             }
             let order_key_index = order_by[0].column_index;
 
-            let partition_key_indices = self.window_functions()[0]
-                .partition_by
-                .iter()
-                .map(|e| e.index())
-                .collect_vec();
-            if partition_key_indices.is_empty() {
-                empty_partition_by_not_implemented!();
-            }
-
             let sort_input =
                 RequiredDist::shard_by_key(stream_input.schema().len(), &partition_key_indices)
                     .streaming_enforce_if_not_satisfies(stream_input)?;
+            // After sharding by partition key, `StreamEowcSort` gives rows in the same partition
+            // and `ORDER BY` value a deterministic tie-break based on the preserved input stream
+            // key. This matches `EowcOverWindow`'s persisted order
+            // (`partition key | order key | input pk`), so numbering functions recover with the
+            // same peer ordering as the live path.
             let sort = StreamEowcSort::new(sort_input, order_key_index);
 
             let core = self.core.clone_with_input(sort.into());
@@ -714,30 +714,48 @@ impl ToStream for LogicalOverWindow {
                 );
             }
 
-            // TODO(rc): Let's not introduce too many cases at once. Later we may decide to support
-            // empty PARTITION BY by simply removing the following check.
-            let partition_key_indices = self.window_functions()[0]
-                .partition_by
-                .iter()
-                .map(|e| e.index())
-                .collect_vec();
-            if partition_key_indices.is_empty() {
-                empty_partition_by_not_implemented!();
-            }
-
             let new_input =
                 RequiredDist::shard_by_key(stream_input.schema().len(), &partition_key_indices)
                     .streaming_enforce_if_not_satisfies(stream_input)?;
             let core = self.core.clone_with_input(new_input);
-            Ok(StreamOverWindow::new(core).into())
+
+            Ok(StreamOverWindow::new(core)?.into())
         }
+    }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        if columns.is_empty() {
+            return None;
+        }
+
+        let partition_key_indices = self.partition_key_indices();
+        if columns.len() > partition_key_indices.len()
+            || columns != &partition_key_indices[..columns.len()]
+        {
+            return None;
+        }
+
+        // Similar to agg/topn, keep the current over-window node so the locality can be provided
+        // by its own state table after `to_stream`, instead of trying to enforce it on input
+        // during logical rewrite.
+        Some(self.clone_with_input(self.input()).into())
     }
 
     fn logical_rewrite_for_stream(
         &self,
         ctx: &mut RewriteStreamContext,
     ) -> Result<(PlanRef, ColIndexMapping)> {
-        let (input, input_col_change) = self.core.input.logical_rewrite_for_stream(ctx)?;
+        let partition_key_indices = self.window_functions()[0]
+            .partition_by
+            .iter()
+            .map(|e| e.index())
+            .collect_vec();
+        let logical_input = if partition_key_indices.is_empty() {
+            self.input()
+        } else {
+            try_enforce_locality_requirement(self.input(), &partition_key_indices)
+        };
+        let (input, input_col_change) = logical_input.logical_rewrite_for_stream(ctx)?;
         let (new_self, output_col_change) = self.rewrite_with_input(input, input_col_change);
         Ok((new_self.into(), output_col_change))
     }

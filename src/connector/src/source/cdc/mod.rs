@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,11 +23,12 @@ use std::marker::PhantomData;
 
 pub use enumerator::*;
 use itertools::Itertools;
+use risingwave_common::id::{ActorId, SourceId};
 use risingwave_pb::catalog::PbSource;
 use risingwave_pb::connector_service::{PbSourceType, PbTableSchema, SourceType, TableSchema};
 use risingwave_pb::plan_common::ExternalTableDesc;
 use risingwave_pb::plan_common::column_desc::GeneratedOrDefaultColumn;
-use risingwave_pb::source::{PbCdcTableSnapshotSplit, PbCdcTableSnapshotSplits};
+use risingwave_pb::source::{PbCdcTableSnapshotSplit, PbCdcTableSnapshotSplitsWithGeneration};
 use risingwave_pb::stream_plan::StreamCdcScanOptions;
 use simd_json::prelude::ArrayTrait;
 pub use source::*;
@@ -64,8 +65,24 @@ pub const MONGODB_CDC_CONNECTOR: &str = Mongodb::CDC_CONNECTOR_NAME;
 pub const SQL_SERVER_CDC_CONNECTOR: &str = SqlServer::CDC_CONNECTOR_NAME;
 
 /// Build a unique CDC table identifier from a source ID and external table name
-pub fn build_cdc_table_id(source_id: u32, external_table_name: &str) -> String {
+pub fn build_cdc_table_id(source_id: SourceId, external_table_name: &str) -> String {
     format!("{}.{}", source_id, external_table_name)
+}
+
+pub fn normalize_simple_postgres_quoted_table_name(table_name: &str) -> Option<String> {
+    let (schema_name, table_name) = table_name.split_once('.')?;
+    let table_name = table_name.strip_prefix('"')?.strip_suffix('"')?;
+    if schema_name.is_empty()
+        || table_name.is_empty()
+        || table_name.contains('.')
+        || table_name.contains('"')
+        || table_name.contains('\\')
+        || schema_name.contains('"')
+    {
+        return None;
+    }
+
+    Some(format!("{schema_name}.{table_name}"))
 }
 
 pub trait CdcSourceTypeTrait: Send + Sync + Clone + std::fmt::Debug + 'static {
@@ -158,7 +175,7 @@ impl<T: CdcSourceTypeTrait> EnforceSecret for CdcProperties<T> {} // todo: enfor
 impl<T: CdcSourceTypeTrait> SourceProperties for CdcProperties<T>
 where
     DebeziumCdcSplit<T>: TryFrom<SplitImpl, Error = crate::error::ConnectorError> + Into<SplitImpl>,
-    DebeziumSplitEnumerator<T>: ListCdcSplits<CdcSourceType = T>,
+    DebeziumSplitEnumerator<T>: ListCdcSplits<CdcSourceType = T> + enumerator::CdcMonitor,
 {
     type Split = DebeziumCdcSplit<T>;
     type SplitEnumerator = DebeziumSplitEnumerator<T>;
@@ -235,35 +252,42 @@ impl<T: CdcSourceTypeTrait> CdcProperties<T> {
     }
 }
 
-pub type CdcTableSnapshotSplitAssignment = HashMap<u32, Vec<CdcTableSnapshotSplitRaw>>;
+pub const INVALID_CDC_SPLIT_ASSIGNMENT_GENERATION_ID: u64 = 0;
+pub const INITIAL_CDC_SPLIT_ASSIGNMENT_GENERATION_ID: u64 = 1;
 
-pub fn build_pb_actor_cdc_table_snapshot_splits(
-    cdc_table_snapshot_split_assignment: CdcTableSnapshotSplitAssignment,
-) -> HashMap<u32, PbCdcTableSnapshotSplits> {
-    cdc_table_snapshot_split_assignment
-        .into_iter()
-        .map(|(actor_id, splits)| {
-            let splits = PbCdcTableSnapshotSplits {
-                splits: splits
-                    .into_iter()
-                    .map(|s| PbCdcTableSnapshotSplit {
-                        split_id: s.split_id,
-                        left_bound_inclusive: s.left_bound_inclusive,
-                        right_bound_exclusive: s.right_bound_exclusive,
-                    })
-                    .collect(),
-            };
-            (actor_id, splits)
-        })
-        .collect()
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CdcTableSnapshotSplitAssignmentWithGeneration {
+    pub splits: HashMap<ActorId, (Vec<CdcTableSnapshotSplitRaw>, u64)>,
 }
 
-pub fn build_actor_cdc_table_snapshot_splits(
-    pb_cdc_table_snapshot_split_assignment: HashMap<u32, PbCdcTableSnapshotSplits>,
-) -> CdcTableSnapshotSplitAssignment {
-    pb_cdc_table_snapshot_split_assignment
+impl CdcTableSnapshotSplitAssignmentWithGeneration {
+    pub fn new(splits: HashMap<ActorId, (Vec<CdcTableSnapshotSplitRaw>, u64)>) -> Self {
+        Self { splits }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            splits: HashMap::default(),
+        }
+    }
+}
+
+pub fn build_cdc_table_snapshot_split(s: &CdcTableSnapshotSplitRaw) -> PbCdcTableSnapshotSplit {
+    PbCdcTableSnapshotSplit {
+        split_id: s.split_id,
+        left_bound_inclusive: s.left_bound_inclusive.clone(),
+        right_bound_exclusive: s.right_bound_exclusive.clone(),
+    }
+}
+
+pub fn build_actor_cdc_table_snapshot_splits_with_generation(
+    pb_cdc_table_snapshot_split_assignment: PbCdcTableSnapshotSplitsWithGeneration,
+) -> CdcTableSnapshotSplitAssignmentWithGeneration {
+    let splits = pb_cdc_table_snapshot_split_assignment
+        .splits
         .into_iter()
         .map(|(actor_id, splits)| {
+            let generation = splits.generation;
             let splits = splits
                 .splits
                 .into_iter()
@@ -273,9 +297,10 @@ pub fn build_actor_cdc_table_snapshot_splits(
                     right_bound_exclusive: s.right_bound_exclusive,
                 })
                 .collect();
-            (actor_id, splits)
+            (actor_id, (splits, generation))
         })
-        .collect()
+        .collect();
+    CdcTableSnapshotSplitAssignmentWithGeneration { splits }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq)]
@@ -300,11 +325,11 @@ impl Default for CdcScanOptions {
     fn default() -> Self {
         Self {
             disable_backfill: false,
-            snapshot_barrier_interval: 1,
+            snapshot_barrier_interval: 10,
             snapshot_batch_size: 1000,
-            backfill_parallelism: 1,
             // 0 means disable backfill v2.
-            backfill_num_rows_per_split: 0,
+            backfill_parallelism: 0,
+            backfill_num_rows_per_split: 100_000,
             backfill_as_even_splits: true,
             backfill_split_pk_column_index: 0,
         }
@@ -340,5 +365,38 @@ impl CdcScanOptions {
         !self.disable_backfill
             && self.backfill_num_rows_per_split > 0
             && self.backfill_parallelism > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_simple_postgres_quoted_table_name() {
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name(r#"public."TableName""#).as_deref(),
+            Some("public.TableName")
+        );
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name(r#"public."pg_my_table""#).as_deref(),
+            Some("public.pg_my_table")
+        );
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name("public.table"),
+            None
+        );
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name(r#""Mixed.Schema"."TableName""#),
+            None
+        );
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name(r#"public."table.name""#),
+            None
+        );
+        assert_eq!(
+            normalize_simple_postgres_quoted_table_name(r#"public."table\name""#),
+            None
+        );
     }
 }

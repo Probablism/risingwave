@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,8 +91,8 @@ pub(crate) fn to_fragment_worker_slot_mapping(
 ) -> Vec<FragmentWorkerSlotMapping> {
     mappings
         .iter()
-        .map(|(fragment_id, mapping)| FragmentWorkerSlotMapping {
-            fragment_id: *fragment_id,
+        .map(|(&fragment_id, mapping)| FragmentWorkerSlotMapping {
+            fragment_id,
             mapping: Some(mapping.to_protobuf()),
         })
         .collect()
@@ -103,8 +103,8 @@ pub(crate) fn to_deleted_fragment_worker_slot_mapping(
 ) -> Vec<FragmentWorkerSlotMapping> {
     fragment_ids
         .iter()
-        .map(|fragment_id| FragmentWorkerSlotMapping {
-            fragment_id: *fragment_id,
+        .map(|&fragment_id| FragmentWorkerSlotMapping {
+            fragment_id,
             mapping: None,
         })
         .collect()
@@ -147,10 +147,9 @@ async fn fetch_serving_infos(
     Vec<WorkerNode>,
     HashMap<FragmentId, FragmentParallelismInfo>,
 ) {
-    // TODO: need another mechanism to refresh serving info instead of panic.
     let parallelisms = metadata_manager
         .catalog_controller
-        .running_fragment_parallelisms(None)
+        .fragment_parallelisms()
         .await
         .expect("fail to fetch running parallelisms");
     let serving_compute_nodes = metadata_manager
@@ -221,7 +220,7 @@ pub fn start_serving_vnode_mapping_worker(
                                 LocalNotification::BatchParallelismChange => {
                                     reset().await;
                                 }
-                                LocalNotification::FragmentMappingsUpsert(fragment_ids) => {
+                                LocalNotification::ServingFragmentMappingsUpsert(fragment_ids) => {
                                     if fragment_ids.is_empty() {
                                         continue;
                                     }
@@ -230,7 +229,7 @@ pub fn start_serving_vnode_mapping_worker(
                                         match streaming_parallelisms.get(frag_id) {
                                             Some(info) => Some((*frag_id, info.clone())),
                                             None => {
-                                                tracing::warn!(fragment_id = *frag_id, "streaming parallelism not found");
+                                                tracing::warn!(fragment_id = %frag_id, "streaming parallelism not found");
                                                 None
                                             }
                                         }
@@ -250,7 +249,7 @@ pub fn start_serving_vnode_mapping_worker(
                                         notification_manager.notify_frontend_without_version(Operation::Delete, Info::ServingWorkerSlotMappings(FragmentWorkerSlotMappings{ mappings: to_deleted_fragment_worker_slot_mapping(&failed)}));
                                     }
                                 }
-                                LocalNotification::FragmentMappingsDelete(fragment_ids) => {
+                                LocalNotification::ServingFragmentMappingsDelete(fragment_ids) => {
                                     if fragment_ids.is_empty() {
                                         continue;
                                     }

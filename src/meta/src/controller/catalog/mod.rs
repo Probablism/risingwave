@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,9 +28,10 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use itertools::Itertools;
 use risingwave_common::catalog::{
-    DEFAULT_SCHEMA_NAME, FragmentTypeFlag, SYSTEM_SCHEMAS, TableOption,
+    DEFAULT_SCHEMA_NAME, FragmentTypeFlag, FragmentTypeMask, SYSTEM_SCHEMAS, TableOption,
 };
 use risingwave_common::current_cluster_version;
+use risingwave_common::id::JobId;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::util::stream_graph_visitor::visit_stream_node_cont_mut;
 use risingwave_connector::source::UPSTREAM_SOURCE_KEY;
@@ -39,21 +40,21 @@ use risingwave_meta_model::object::ObjectType;
 use risingwave_meta_model::prelude::*;
 use risingwave_meta_model::table::TableType;
 use risingwave_meta_model::{
-    ActorId, ColumnCatalogArray, ConnectionId, CreateType, DatabaseId, FragmentId, I32Array,
-    IndexId, JobStatus, ObjectId, Property, SchemaId, SecretId, SinkFormatDesc, SinkId, SourceId,
-    StreamNode, StreamSourceInfo, StreamingParallelism, SubscriptionId, TableId, UserId, ViewId,
-    connection, database, fragment, function, index, object, object_dependency, schema, secret,
-    sink, source, streaming_job, subscription, table, user_privilege, view,
+    ColumnCatalogArray, ConnectionId, CreateType, DatabaseId, FragmentId, I32Array, IndexId,
+    JobStatus, ObjectId, Property, SchemaId, SecretId, SinkFormatDesc, SinkId, SourceId,
+    StreamNode, StreamSourceInfo, StreamingParallelism, SubscriptionId, TableId, TableIdArray,
+    UserId, ViewId, connection, database, fragment, function, index, object, object_dependency,
+    pending_sink_state, schema, secret, sink, source, streaming_job, subscription, table,
+    user_privilege, view,
 };
 use risingwave_pb::catalog::connection::Info as ConnectionInfo;
 use risingwave_pb::catalog::subscription::SubscriptionState;
 use risingwave_pb::catalog::table::PbTableType;
 use risingwave_pb::catalog::{
     PbComment, PbConnection, PbDatabase, PbFunction, PbIndex, PbSchema, PbSecret, PbSink, PbSource,
-    PbStreamJobStatus, PbSubscription, PbTable, PbView,
+    PbSubscription, PbTable, PbView,
 };
 use risingwave_pb::meta::cancel_creating_jobs_request::PbCreatingJobInfo;
-use risingwave_pb::meta::list_object_dependencies_response::PbObjectDependencies;
 use risingwave_pb::meta::object::PbObjectInfo;
 use risingwave_pb::meta::subscribe_response::{
     Info as NotificationInfo, Info, Operation as NotificationOperation, Operation,
@@ -74,11 +75,12 @@ use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::info;
 
 use super::utils::{
-    check_subscription_name_duplicate, get_internal_tables_by_id, rename_relation,
-    rename_relation_refer,
+    check_subscription_name_duplicate, get_internal_tables_by_id, load_streaming_jobs_by_ids,
+    rename_relation, rename_relation_refer,
 };
 use crate::controller::ObjectModel;
 use crate::controller::catalog::util::update_internal_tables;
+use crate::controller::fragment::FragmentTypeMaskExt;
 use crate::controller::utils::*;
 use crate::manager::{
     IGNORED_NOTIFICATION_VERSION, MetaSrvEnv, NotificationVersion,
@@ -113,7 +115,7 @@ pub struct CatalogController {
 #[derive(Clone, Default, Debug)]
 pub struct DropTableConnectorContext {
     // we only apply one drop connector action for one table each time, so no need to vector here
-    pub(crate) to_change_streaming_job_id: ObjectId,
+    pub(crate) to_change_streaming_job_id: JobId,
     pub(crate) to_remove_state_table_id: TableId,
     pub(crate) to_remove_source_id: SourceId,
 }
@@ -121,7 +123,7 @@ pub struct DropTableConnectorContext {
 #[derive(Clone, Default, Debug)]
 pub struct ReleaseContext {
     pub(crate) database_id: DatabaseId,
-    pub(crate) removed_streaming_job_ids: Vec<ObjectId>,
+    pub(crate) removed_streaming_job_ids: Vec<JobId>,
     /// Dropped state table list, need to unregister from hummock.
     pub(crate) removed_state_table_ids: Vec<TableId>,
 
@@ -133,8 +135,26 @@ pub struct ReleaseContext {
     /// need to unregister from source manager.
     pub(crate) removed_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
 
-    pub(crate) removed_actors: HashSet<ActorId>,
     pub(crate) removed_fragments: HashSet<FragmentId>,
+
+    /// Removed sink fragment by target fragment.
+    pub(crate) removed_sink_fragment_by_targets: HashMap<FragmentId, Vec<FragmentId>>,
+
+    /// Dropped iceberg table sinks
+    pub(crate) removed_iceberg_table_sinks: Vec<PbSink>,
+
+    /// Dropped Iceberg V3 sink ids. Used to unregister per-sink commit workers
+    /// owned by `IcebergV3SinkManager`. Filtered via `is_iceberg_v3_sink` on
+    /// the sink properties so user-created V3 sinks (any name) are included.
+    pub(crate) removed_iceberg_v3_sink_ids: Vec<SinkId>,
+}
+
+#[derive(Default)]
+pub(crate) struct CleanedDirtyStreamingJobs {
+    pub(crate) streaming_job_ids: Vec<JobId>,
+    /// Only populated for per-database recovery.
+    pub(crate) dropped_table_ids: Vec<TableId>,
+    pub(crate) source_ids: Vec<SourceId>,
 }
 
 impl CatalogController {
@@ -172,7 +192,7 @@ pub struct CatalogControllerInner {
     /// On notifying, we can remove the entry from this map.
     #[expect(clippy::type_complexity)]
     pub creating_table_finish_notifier:
-        HashMap<DatabaseId, HashMap<ObjectId, Vec<Sender<Result<NotificationVersion, String>>>>>,
+        HashMap<DatabaseId, HashMap<JobId, Vec<Sender<Result<NotificationVersion, String>>>>>,
     /// Tables have been dropped from the meta store, but the corresponding barrier remains unfinished.
     pub dropped_tables: HashMap<TableId, PbTable>,
 }
@@ -200,16 +220,33 @@ impl CatalogController {
             .await
     }
 
-    pub(crate) async fn current_notification_version(&self) -> NotificationVersion {
-        self.env.notification_manager().current_version().await
+    /// Trivially advance the notification version and notify to frontend,
+    /// return the notification version for frontend to wait for.
+    ///
+    /// Cannot simply return the current version, because the current version may not be sent
+    /// to frontend, and the frontend may endlessly wait for this version, until a frontend
+    /// related notification is sent.
+    pub(crate) async fn notify_frontend_trivial(&self) -> NotificationVersion {
+        self.env
+            .notification_manager()
+            .notify_frontend(
+                NotificationOperation::Update,
+                NotificationInfo::ObjectGroup(PbObjectGroup {
+                    objects: vec![],
+                    dependencies: vec![],
+                }),
+            )
+            .await
     }
 }
 
 impl CatalogController {
-    pub async fn finish_create_subscription_catalog(&self, subscription_id: u32) -> MetaResult<()> {
+    pub async fn finish_create_subscription_catalog(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        let job_id = subscription_id as i32;
 
         // update `created_at` as now() and `created_at_cluster_version` as current cluster version.
         let res = Object::update_many()
@@ -218,22 +255,25 @@ impl CatalogController {
                 object::Column::CreatedAtClusterVersion,
                 current_cluster_version().into(),
             )
-            .filter(object::Column::Oid.eq(job_id))
+            .filter(object::Column::Oid.eq(subscription_id))
             .exec(&txn)
             .await?;
         if res.rows_affected == 0 {
-            return Err(MetaError::catalog_id_not_found("subscription", job_id));
+            return Err(MetaError::catalog_id_not_found(
+                "subscription",
+                subscription_id,
+            ));
         }
 
         // mark the target subscription as `Create`.
         let job = subscription::ActiveModel {
-            subscription_id: Set(job_id),
+            subscription_id: Set(subscription_id),
             subscription_state: Set(SubscriptionState::Created.into()),
             ..Default::default()
         };
-        job.update(&txn).await?;
+        Subscription::update(job).exec(&txn).await?;
 
-        let _ = grant_default_privileges_automatically(&txn, job_id).await?;
+        let _ = grant_default_privileges_automatically(&txn, subscription_id).await?;
 
         txn.commit().await?;
 
@@ -242,16 +282,20 @@ impl CatalogController {
 
     pub async fn notify_create_subscription(
         &self,
-        subscription_id: u32,
+        subscription_id: SubscriptionId,
     ) -> MetaResult<NotificationVersion> {
         let inner = self.inner.read().await;
-        let job_id = subscription_id as i32;
-        let (subscription, obj) = Subscription::find_by_id(job_id)
+        let txn = inner.db.begin().await?;
+        let (subscription, obj) = Subscription::find_by_id(subscription_id)
             .find_also_related(Object)
             .filter(subscription::Column::SubscriptionState.eq(SubscriptionState::Created as i32))
-            .one(&inner.db)
+            .one(&txn)
             .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("subscription", job_id))?;
+            .ok_or_else(|| MetaError::catalog_id_not_found("subscription", subscription_id))?;
+
+        let dependencies =
+            list_object_dependencies_by_object_id(&txn, subscription_id.into()).await?;
+        txn.commit().await?;
 
         let mut version = self
             .notify_frontend(
@@ -259,10 +303,11 @@ impl CatalogController {
                 NotificationInfo::ObjectGroup(PbObjectGroup {
                     objects: vec![PbObject {
                         object_info: PbObjectInfo::Subscription(
-                            ObjectModel(subscription, obj.unwrap()).into(),
+                            ObjectModel(subscription, obj.unwrap(), None).into(),
                         )
                         .into(),
                     }],
+                    dependencies,
                 }),
             )
             .await;
@@ -272,7 +317,7 @@ impl CatalogController {
             .select_only()
             .distinct()
             .column(user_privilege::Column::UserId)
-            .filter(user_privilege::Column::Oid.eq(subscription_id as ObjectId))
+            .filter(user_privilege::Column::Oid.eq(subscription_id.as_object_id()))
             .into_tuple()
             .all(&inner.db)
             .await?;
@@ -415,11 +460,11 @@ impl CatalogController {
     }
 
     /// `clean_dirty_creating_jobs` cleans up creating jobs that are creating in Foreground mode or in Initial status.
-    pub async fn clean_dirty_creating_jobs(
+    pub(crate) async fn clean_dirty_creating_jobs(
         &self,
         database_id: Option<DatabaseId>,
-    ) -> MetaResult<Vec<SourceId>> {
-        let inner = self.inner.write().await;
+    ) -> MetaResult<CleanedDirtyStreamingJobs> {
+        let mut inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
         let filter_condition = streaming_job::Column::JobStatus.eq(JobStatus::Initial).or(
@@ -434,12 +479,8 @@ impl CatalogController {
             filter_condition
         };
 
-        // Find `Creating` background streaming job of sink into table, they need to be cleaned up.
-        // TODO(August): remove it when background sink into table is unified.
-
-        let dirty_job_objs: Vec<PartialObject> = streaming_job::Entity::find()
+        let mut dirty_job_objs: Vec<PartialObject> = streaming_job::Entity::find()
             .select_only()
-            .column(streaming_job::Column::JobId)
             .columns([
                 object::Column::Oid,
                 object::Column::ObjType,
@@ -452,45 +493,28 @@ impl CatalogController {
             .all(&txn)
             .await?;
 
-        let updated_table_ids = Self::clean_dirty_sink_downstreams(&txn).await?;
-        let updated_table_objs = if !updated_table_ids.is_empty() {
-            Table::find()
-                .find_also_related(Object)
-                .filter(table::Column::TableId.is_in(updated_table_ids))
-                .all(&txn)
-                .await?
-        } else {
-            vec![]
-        };
+        // Check if there are any pending iceberg table jobs.
+        let dirty_iceberg_jobs = find_dirty_iceberg_table_jobs(&txn, database_id).await?;
+        if !dirty_iceberg_jobs.is_empty() {
+            dirty_job_objs.extend(dirty_iceberg_jobs);
+        }
+
+        Self::clean_dirty_sink_downstreams(&txn).await?;
 
         if dirty_job_objs.is_empty() {
-            if !updated_table_objs.is_empty() {
-                txn.commit().await?;
-
-                // Notify the frontend to update the table info.
-                self.notify_frontend(
-                    NotificationOperation::Update,
-                    NotificationInfo::ObjectGroup(PbObjectGroup {
-                        objects: updated_table_objs
-                            .into_iter()
-                            .map(|(t, obj)| PbObject {
-                                object_info: PbObjectInfo::Table(
-                                    ObjectModel(t, obj.unwrap()).into(),
-                                )
-                                .into(),
-                            })
-                            .collect(),
-                    }),
-                )
-                .await;
-            }
-
-            return Ok(vec![]);
+            return Ok(CleanedDirtyStreamingJobs::default());
         }
 
         self.log_cleaned_dirty_jobs(&dirty_job_objs, &txn).await?;
 
-        let dirty_job_ids = dirty_job_objs.iter().map(|obj| obj.oid).collect::<Vec<_>>();
+        let dirty_job_ids = dirty_job_objs
+            .iter()
+            .map(|obj| obj.oid.as_job_id())
+            .collect_vec();
+        let dirty_job_table_ids = dirty_job_ids
+            .iter()
+            .map(|job_id| job_id.as_mv_table_id())
+            .collect_vec();
 
         // Filter out dummy objs for replacement.
         // todo: we'd better introduce a new dummy object type for replacement.
@@ -510,12 +534,12 @@ impl CatalogController {
             .into_iter()
             .collect();
 
-        let dirty_background_jobs: HashSet<ObjectId> = streaming_job::Entity::find()
+        let dirty_background_jobs: HashSet<JobId> = streaming_job::Entity::find()
             .select_only()
             .column(streaming_job::Column::JobId)
             .filter(
                 streaming_job::Column::JobId
-                    .is_in(dirty_job_ids.clone())
+                    .is_in(dirty_job_ids.iter().copied())
                     .and(streaming_job::Column::CreateType.eq(CreateType::Background)),
             )
             .into_tuple()
@@ -526,13 +550,14 @@ impl CatalogController {
 
         // notify delete for failed materialized views and background jobs.
         let to_notify_objs = dirty_job_objs
-            .into_iter()
+            .iter()
             .filter(|obj| {
                 matches!(
                     dirty_table_type_map.get(&obj.oid),
                     Some(TableType::MaterializedView)
-                ) || dirty_background_jobs.contains(&obj.oid)
+                ) || dirty_background_jobs.contains(&obj.oid.as_job_id())
             })
+            .cloned()
             .collect_vec();
 
         // The source ids for dirty tables with connector.
@@ -542,20 +567,25 @@ impl CatalogController {
             .column(table::Column::OptionalAssociatedSourceId)
             .filter(
                 table::Column::TableId
-                    .is_in(dirty_job_ids.clone())
+                    .is_in(dirty_job_table_ids)
                     .and(table::Column::OptionalAssociatedSourceId.is_not_null()),
             )
             .into_tuple()
             .all(&txn)
             .await?;
 
-        let dirty_state_table_ids: Vec<TableId> = Table::find()
+        let dirty_internal_state_table_ids: Vec<TableId> = Table::find()
             .select_only()
             .column(table::Column::TableId)
-            .filter(table::Column::BelongsToJobId.is_in(dirty_job_ids.clone()))
+            .filter(table::Column::BelongsToJobId.is_in(dirty_job_ids.iter().copied()))
             .into_tuple()
             .all(&txn)
             .await?;
+        let dirty_state_table_ids = dirty_job_ids
+            .iter()
+            .map(|job_id| job_id.as_mv_table_id())
+            .chain(dirty_internal_state_table_ids.iter().copied())
+            .collect_vec();
 
         let dirty_internal_table_objs = Object::find()
             .select_only()
@@ -572,11 +602,36 @@ impl CatalogController {
             .await?;
 
         let to_delete_objs: HashSet<ObjectId> = dirty_job_ids
-            .clone()
-            .into_iter()
-            .chain(dirty_state_table_ids.into_iter())
-            .chain(dirty_associated_source_ids.clone().into_iter())
+            .iter()
+            .map(|job_id| job_id.as_object_id())
+            .chain(
+                dirty_state_table_ids
+                    .iter()
+                    .copied()
+                    .map(|table_id| table_id.as_object_id()),
+            )
+            .chain(
+                dirty_associated_source_ids
+                    .iter()
+                    .map(|source_id| source_id.as_object_id()),
+            )
             .collect();
+
+        // Per-database recovery does not run the global Hummock purge. Keep table catalogs so the
+        // caller can reuse the normal dropped-table cleanup path after the catalog rows are deleted.
+        let dropped_tables = if database_id.is_some() {
+            Table::find()
+                .find_also_related(Object)
+                .filter(table::Column::TableId.is_in(dirty_state_table_ids.iter().copied()))
+                .all(&txn)
+                .await?
+                .into_iter()
+                .map(|(table, obj)| PbTable::from(ObjectModel(table, obj.unwrap(), None)))
+                .collect_vec()
+        } else {
+            vec![]
+        };
+        let dropped_table_ids = dropped_tables.iter().map(|table| table.id).collect_vec();
 
         let res = Object::delete_many()
             .filter(object::Column::Oid.is_in(to_delete_objs))
@@ -585,11 +640,14 @@ impl CatalogController {
         assert!(res.rows_affected > 0);
 
         txn.commit().await?;
+        inner
+            .dropped_tables
+            .extend(dropped_tables.into_iter().map(|t| (t.id, t)));
 
         let object_group = build_object_group_for_delete(
             to_notify_objs
                 .into_iter()
-                .chain(dirty_internal_table_objs.into_iter())
+                .chain(dirty_internal_table_objs)
                 .collect_vec(),
         );
 
@@ -597,38 +655,26 @@ impl CatalogController {
             .notify_frontend(NotificationOperation::Delete, object_group)
             .await;
 
-        // Notify the frontend to update the table info.
-        if !updated_table_objs.is_empty() {
-            self.notify_frontend(
-                NotificationOperation::Update,
-                NotificationInfo::ObjectGroup(PbObjectGroup {
-                    objects: updated_table_objs
-                        .into_iter()
-                        .map(|(t, obj)| PbObject {
-                            object_info: PbObjectInfo::Table(ObjectModel(t, obj.unwrap()).into())
-                                .into(),
-                        })
-                        .collect(),
-                }),
-            )
-            .await;
-        }
-
-        Ok(dirty_associated_source_ids)
+        Ok(CleanedDirtyStreamingJobs {
+            streaming_job_ids: dirty_job_ids,
+            dropped_table_ids,
+            source_ids: dirty_associated_source_ids,
+        })
     }
 
     pub async fn comment_on(&self, comment: PbComment) -> MetaResult<NotificationVersion> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
-        ensure_object_id(ObjectType::Database, comment.database_id as _, &txn).await?;
-        ensure_object_id(ObjectType::Schema, comment.schema_id as _, &txn).await?;
-        let table_obj = Object::find_by_id(comment.table_id as ObjectId)
+        ensure_object_id(ObjectType::Database, comment.database_id, &txn).await?;
+        ensure_object_id(ObjectType::Schema, comment.schema_id, &txn).await?;
+        let (table_obj, streaming_job) = Object::find_by_id(comment.table_id)
+            .find_also_related(StreamingJob)
             .one(&txn)
             .await?
-            .ok_or_else(|| MetaError::catalog_id_not_found("table", comment.table_id))?;
+            .ok_or_else(|| MetaError::catalog_id_not_found("object", comment.table_id))?;
 
         let table = if let Some(col_idx) = comment.column_index {
-            let columns: ColumnCatalogArray = Table::find_by_id(comment.table_id as TableId)
+            let columns: ColumnCatalogArray = Table::find_by_id(comment.table_id)
                 .select_only()
                 .column(table::Column::Columns)
                 .into_tuple()
@@ -649,7 +695,7 @@ impl CatalogController {
             })?;
             column_desc.description = comment.description;
             table::ActiveModel {
-                table_id: Set(comment.table_id as _),
+                table_id: Set(comment.table_id),
                 columns: Set(pb_columns.into()),
                 ..Default::default()
             }
@@ -657,7 +703,7 @@ impl CatalogController {
             .await?
         } else {
             table::ActiveModel {
-                table_id: Set(comment.table_id as _),
+                table_id: Set(comment.table_id),
                 description: Set(comment.description),
                 ..Default::default()
             }
@@ -669,19 +715,173 @@ impl CatalogController {
         let version = self
             .notify_frontend_relation_info(
                 NotificationOperation::Update,
-                PbObjectInfo::Table(ObjectModel(table, table_obj).into()),
+                PbObjectInfo::Table(ObjectModel(table, table_obj, streaming_job).into()),
             )
             .await;
 
         Ok(version)
     }
 
-    pub async fn complete_dropped_tables(
-        &self,
-        table_ids: impl Iterator<Item = TableId>,
-    ) -> Vec<PbTable> {
+    async fn notify_hummock_dropped_tables(&self, tables: Vec<PbTable>) {
+        if tables.is_empty() {
+            return;
+        }
+        let objects = tables
+            .into_iter()
+            .map(|t| PbObject {
+                object_info: Some(PbObjectInfo::Table(t)),
+            })
+            .collect();
+        let group = NotificationInfo::ObjectGroup(PbObjectGroup {
+            objects,
+            dependencies: vec![],
+        });
+        self.env
+            .notification_manager()
+            .notify_hummock(NotificationOperation::Delete, group.clone())
+            .await;
+        self.env
+            .notification_manager()
+            .notify_compactor(NotificationOperation::Delete, group)
+            .await;
+    }
+
+    pub async fn complete_dropped_tables(&self, table_ids: impl IntoIterator<Item = TableId>) {
         let mut inner = self.inner.write().await;
-        inner.complete_dropped_tables(table_ids)
+        let tables = inner.complete_dropped_tables(table_ids);
+        self.notify_hummock_dropped_tables(tables).await;
+    }
+
+    pub async fn cleanup_dropped_tables(&self) {
+        let mut inner = self.inner.write().await;
+        let tables = inner.dropped_tables.drain().map(|(_, t)| t).collect();
+        self.notify_hummock_dropped_tables(tables).await;
+    }
+
+    pub async fn stats(&self) -> MetaResult<CatalogStats> {
+        let inner = self.inner.read().await;
+
+        let mut table_num_map: HashMap<_, _> = Table::find()
+            .select_only()
+            .column(table::Column::TableType)
+            .column_as(table::Column::TableId.count(), "num")
+            .group_by(table::Column::TableType)
+            .having(table::Column::TableType.ne(TableType::Internal))
+            .into_tuple::<(TableType, i64)>()
+            .all(&inner.db)
+            .await?
+            .into_iter()
+            .map(|(table_type, num)| (table_type, num as u64))
+            .collect();
+
+        let source_num = Source::find().count(&inner.db).await?;
+        let sink_num = Sink::find().count(&inner.db).await?;
+        let function_num = Function::find().count(&inner.db).await?;
+        let streaming_job_num = StreamingJob::find().count(&inner.db).await?;
+
+        let actor_num = {
+            let guard = self.env.shared_actor_info.read_guard();
+            guard
+                .iter_over_fragments()
+                .map(|(_, fragment)| fragment.actors.len() as u64)
+                .sum::<u64>()
+        };
+        let database_num = Database::find().count(&inner.db).await?;
+
+        Ok(CatalogStats {
+            table_num: table_num_map.remove(&TableType::Table).unwrap_or(0),
+            mview_num: table_num_map
+                .remove(&TableType::MaterializedView)
+                .unwrap_or(0),
+            index_num: table_num_map.remove(&TableType::Index).unwrap_or(0),
+            source_num,
+            sink_num,
+            function_num,
+            streaming_job_num,
+            actor_num,
+            database_num,
+        })
+    }
+
+    pub async fn fetch_sink_with_state_table_ids(
+        &self,
+        sink_ids: HashSet<SinkId>,
+    ) -> MetaResult<HashMap<SinkId, Vec<TableId>>> {
+        let inner = self.inner.read().await;
+
+        let query = Fragment::find()
+            .select_only()
+            .columns([fragment::Column::JobId, fragment::Column::StateTableIds])
+            .filter(
+                fragment::Column::JobId
+                    .is_in(sink_ids)
+                    .and(FragmentTypeMask::intersects(FragmentTypeFlag::Sink)),
+            );
+
+        let rows: Vec<(JobId, TableIdArray)> = query.into_tuple().all(&inner.db).await?;
+
+        debug_assert!(rows.iter().map(|(job_id, _)| job_id).all_unique());
+
+        let result = rows
+            .into_iter()
+            .map(|(job_id, table_id_array)| (job_id.as_sink_id(), table_id_array.0))
+            .collect::<HashMap<_, _>>();
+
+        Ok(result)
+    }
+
+    pub async fn list_all_pending_sinks(
+        &self,
+        database_id: Option<DatabaseId>,
+    ) -> MetaResult<HashSet<SinkId>> {
+        let inner = self.inner.read().await;
+
+        let mut query = pending_sink_state::Entity::find()
+            .select_only()
+            .columns([pending_sink_state::Column::SinkId])
+            .filter(
+                pending_sink_state::Column::SinkState.eq(pending_sink_state::SinkState::Pending),
+            )
+            .distinct();
+
+        if let Some(db_id) = database_id {
+            query = query
+                .join(
+                    JoinType::InnerJoin,
+                    pending_sink_state::Relation::Object.def(),
+                )
+                .filter(object::Column::DatabaseId.eq(db_id));
+        }
+
+        let result: Vec<SinkId> = query.into_tuple().all(&inner.db).await?;
+
+        Ok(result.into_iter().collect())
+    }
+
+    pub async fn abort_pending_sink_epochs(
+        &self,
+        sink_committed_epoch: HashMap<SinkId, u64>,
+    ) -> MetaResult<()> {
+        let inner = self.inner.write().await;
+        let txn = inner.db.begin().await?;
+
+        for (sink_id, committed_epoch) in sink_committed_epoch {
+            pending_sink_state::Entity::update_many()
+                .col_expr(
+                    pending_sink_state::Column::SinkState,
+                    Expr::value(pending_sink_state::SinkState::Aborted),
+                )
+                .filter(
+                    pending_sink_state::Column::SinkId
+                        .eq(sink_id)
+                        .and(pending_sink_state::Column::Epoch.gt(committed_epoch as i64)),
+                )
+                .exec(&txn)
+                .await?;
+        }
+
+        txn.commit().await?;
+        Ok(())
     }
 }
 
@@ -695,6 +895,7 @@ pub struct CatalogStats {
     pub function_num: u64,
     pub streaming_job_num: u64,
     pub actor_num: u64,
+    pub database_num: u64,
 }
 
 impl CatalogControllerInner {
@@ -731,40 +932,6 @@ impl CatalogControllerInner {
         ))
     }
 
-    pub async fn stats(&self) -> MetaResult<CatalogStats> {
-        let mut table_num_map: HashMap<_, _> = Table::find()
-            .select_only()
-            .column(table::Column::TableType)
-            .column_as(table::Column::TableId.count(), "num")
-            .group_by(table::Column::TableType)
-            .having(table::Column::TableType.ne(TableType::Internal))
-            .into_tuple::<(TableType, i64)>()
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .map(|(table_type, num)| (table_type, num as u64))
-            .collect();
-
-        let source_num = Source::find().count(&self.db).await?;
-        let sink_num = Sink::find().count(&self.db).await?;
-        let function_num = Function::find().count(&self.db).await?;
-        let streaming_job_num = StreamingJob::find().count(&self.db).await?;
-        let actor_num = Actor::find().count(&self.db).await?;
-
-        Ok(CatalogStats {
-            table_num: table_num_map.remove(&TableType::Table).unwrap_or(0),
-            mview_num: table_num_map
-                .remove(&TableType::MaterializedView)
-                .unwrap_or(0),
-            index_num: table_num_map.remove(&TableType::Index).unwrap_or(0),
-            source_num,
-            sink_num,
-            function_num,
-            streaming_job_num,
-            actor_num,
-        })
-    }
-
     async fn list_databases(&self) -> MetaResult<Vec<PbDatabase>> {
         let db_objs = Database::find()
             .find_also_related(Object)
@@ -772,7 +939,7 @@ impl CatalogControllerInner {
             .await?;
         Ok(db_objs
             .into_iter()
-            .map(|(db, obj)| ObjectModel(db, obj.unwrap()).into())
+            .map(|(db, obj)| ObjectModel(db, obj.unwrap(), None).into())
             .collect())
     }
 
@@ -784,7 +951,7 @@ impl CatalogControllerInner {
 
         Ok(schema_objs
             .into_iter()
-            .map(|(schema, obj)| ObjectModel(schema, obj.unwrap()).into())
+            .map(|(schema, obj)| ObjectModel(schema, obj.unwrap(), None).into())
             .collect())
     }
 
@@ -808,81 +975,77 @@ impl CatalogControllerInner {
             .find_also_related(Object)
             .all(&self.db)
             .await?;
+        let streaming_jobs = load_streaming_jobs_by_ids(
+            &self.db,
+            table_objs.iter().map(|(table, _)| table.job_id()),
+        )
+        .await?;
 
         Ok(table_objs
             .into_iter()
-            .map(|(table, obj)| ObjectModel(table, obj.unwrap()).into())
+            .map(|(table, obj)| {
+                let job_id = table.job_id();
+                let streaming_job = streaming_jobs.get(&job_id).cloned();
+                ObjectModel(table, obj.unwrap(), streaming_job).into()
+            })
             .collect())
     }
 
-    /// `list_tables` return all `CREATED` tables, `CREATING` materialized views/ `BACKGROUND` jobs and internal tables that belong to them.
+    /// `list_tables` return all `CREATED` tables, `CREATING` materialized views/ `BACKGROUND` jobs and internal tables that belong to them and sinks.
     async fn list_tables(&self) -> MetaResult<Vec<PbTable>> {
-        let table_objs = Table::find()
+        let mut table_objs = Table::find()
             .find_also_related(Object)
-            .join(JoinType::LeftJoin, object::Relation::StreamingJob.def())
-            .filter(
-                streaming_job::Column::JobStatus.eq(JobStatus::Created).or(
-                    table::Column::TableType
-                        .eq(TableType::MaterializedView)
-                        .or(streaming_job::Column::CreateType.eq(CreateType::Background)),
-                ),
-            )
             .all(&self.db)
             .await?;
 
-        let job_statuses: HashMap<ObjectId, JobStatus> = StreamingJob::find()
+        let all_streaming_jobs: HashMap<JobId, streaming_job::Model> = StreamingJob::find()
+            .all(&self.db)
+            .await?
+            .into_iter()
+            .map(|job| (job.job_id, job))
+            .collect();
+
+        let sink_ids: HashSet<SinkId> = Sink::find()
             .select_only()
-            .column(streaming_job::Column::JobId)
-            .column(streaming_job::Column::JobStatus)
-            .filter(
-                streaming_job::Column::JobStatus
-                    .eq(JobStatus::Created)
-                    .or(streaming_job::Column::CreateType.eq(CreateType::Background)),
-            )
-            .into_tuple::<(ObjectId, JobStatus)>()
+            .column(sink::Column::SinkId)
+            .into_tuple::<SinkId>()
             .all(&self.db)
             .await?
             .into_iter()
             .collect();
 
-        let job_ids: HashSet<ObjectId> = table_objs
+        let mview_job_ids: HashSet<JobId> = table_objs
             .iter()
-            .map(|(t, _)| t.table_id)
-            .chain(job_statuses.keys().cloned())
+            .filter_map(|(table, _)| {
+                if table.table_type == TableType::MaterializedView {
+                    Some(table.table_id.as_job_id())
+                } else {
+                    None
+                }
+            })
             .collect();
 
-        let internal_table_objs = Table::find()
-            .find_also_related(Object)
-            .filter(
-                table::Column::TableType
-                    .eq(TableType::Internal)
-                    .and(table::Column::BelongsToJobId.is_in(job_ids)),
-            )
-            .all(&self.db)
-            .await?;
+        table_objs.retain(|(table, _)| {
+            let job_id = table.job_id();
 
-        Ok(table_objs
-            .into_iter()
-            .chain(internal_table_objs.into_iter())
-            .map(|(table, obj)| {
-                // Correctly set the stream job status for creating materialized views and internal tables.
-                // If the table is not contained in `job_statuses`, it means the job is a creating mv.
-                let status: PbStreamJobStatus = if table.table_type == TableType::Internal {
-                    (*job_statuses
-                        .get(&table.belongs_to_job_id.unwrap())
-                        .unwrap_or(&JobStatus::Creating))
-                    .into()
-                } else {
-                    (*job_statuses
-                        .get(&table.table_id)
-                        .unwrap_or(&JobStatus::Creating))
-                    .into()
-                };
-                let mut pb_table: PbTable = ObjectModel(table, obj.unwrap()).into();
-                pb_table.stream_job_status = status.into();
-                pb_table
-            })
-            .collect())
+            if sink_ids.contains(&job_id.as_sink_id()) || mview_job_ids.contains(&job_id) {
+                return true;
+            }
+            if let Some(streaming_job) = all_streaming_jobs.get(&job_id) {
+                return streaming_job.job_status == JobStatus::Created
+                    || (streaming_job.create_type == CreateType::Background);
+            }
+            false
+        });
+
+        let mut tables = Vec::with_capacity(table_objs.len());
+        for (table, obj) in table_objs {
+            let job_id = table.job_id();
+            let streaming_job = all_streaming_jobs.get(&job_id).cloned();
+            let pb_table: PbTable = ObjectModel(table, obj.unwrap(), streaming_job).into();
+            tables.push(pb_table);
+        }
+        Ok(tables)
     }
 
     /// `list_sources` return all sources and `CREATED` ones if contains any streaming jobs.
@@ -921,51 +1084,28 @@ impl CatalogControllerInner {
 
         Ok(source_objs
             .into_iter()
-            .map(|(source, obj)| ObjectModel(source, obj.unwrap()).into())
+            .map(|(source, obj)| ObjectModel(source, obj.unwrap(), None).into())
             .collect())
     }
 
-    /// `list_sinks` return all `CREATED` and `BACKGROUND` sinks.
+    /// `list_sinks` return all sinks.
     async fn list_sinks(&self) -> MetaResult<Vec<PbSink>> {
         let sink_objs = Sink::find()
             .find_also_related(Object)
             .join(JoinType::LeftJoin, object::Relation::StreamingJob.def())
-            .filter(
-                streaming_job::Column::JobStatus
-                    .eq(JobStatus::Created)
-                    .or(streaming_job::Column::CreateType.eq(CreateType::Background)),
-            )
             .all(&self.db)
             .await?;
-
-        let creating_sinks: HashSet<_> = StreamingJob::find()
-            .select_only()
-            .column(streaming_job::Column::JobId)
-            .filter(
-                streaming_job::Column::JobStatus
-                    .eq(JobStatus::Creating)
-                    .and(
-                        streaming_job::Column::JobId
-                            .is_in(sink_objs.iter().map(|(sink, _)| sink.sink_id)),
-                    ),
-            )
-            .into_tuple::<SinkId>()
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .collect();
+        let streaming_jobs = load_streaming_jobs_by_ids(
+            &self.db,
+            sink_objs.iter().map(|(sink, _)| sink.sink_id.as_job_id()),
+        )
+        .await?;
 
         Ok(sink_objs
             .into_iter()
             .map(|(sink, obj)| {
-                let is_creating = creating_sinks.contains(&sink.sink_id);
-                let mut pb_sink: PbSink = ObjectModel(sink, obj.unwrap()).into();
-                pb_sink.stream_job_status = if is_creating {
-                    PbStreamJobStatus::Creating.into()
-                } else {
-                    PbStreamJobStatus::Created.into()
-                };
-                pb_sink
+                let streaming_job = streaming_jobs.get(&sink.sink_id.as_job_id()).cloned();
+                ObjectModel(sink, obj.unwrap(), streaming_job).into()
             })
             .collect())
     }
@@ -980,7 +1120,7 @@ impl CatalogControllerInner {
 
         Ok(subscription_objs
             .into_iter()
-            .map(|(subscription, obj)| ObjectModel(subscription, obj.unwrap()).into())
+            .map(|(subscription, obj)| ObjectModel(subscription, obj.unwrap(), None).into())
             .collect())
     }
 
@@ -989,22 +1129,36 @@ impl CatalogControllerInner {
 
         Ok(view_objs
             .into_iter()
-            .map(|(view, obj)| ObjectModel(view, obj.unwrap()).into())
+            .map(|(view, obj)| ObjectModel(view, obj.unwrap(), None).into())
             .collect())
     }
 
-    /// `list_indexes` return all `CREATED` indexes.
+    /// `list_indexes` return all `CREATED` and `BACKGROUND` indexes.
     async fn list_indexes(&self) -> MetaResult<Vec<PbIndex>> {
         let index_objs = Index::find()
             .find_also_related(Object)
             .join(JoinType::LeftJoin, object::Relation::StreamingJob.def())
-            .filter(streaming_job::Column::JobStatus.eq(JobStatus::Created))
+            .filter(
+                streaming_job::Column::JobStatus
+                    .eq(JobStatus::Created)
+                    .or(streaming_job::Column::CreateType.eq(CreateType::Background)),
+            )
             .all(&self.db)
             .await?;
+        let streaming_jobs = load_streaming_jobs_by_ids(
+            &self.db,
+            index_objs
+                .iter()
+                .map(|(index, _)| index.index_id.as_job_id()),
+        )
+        .await?;
 
         Ok(index_objs
             .into_iter()
-            .map(|(index, obj)| ObjectModel(index, obj.unwrap()).into())
+            .map(|(index, obj)| {
+                let streaming_job = streaming_jobs.get(&index.index_id.as_job_id()).cloned();
+                ObjectModel(index, obj.unwrap(), streaming_job).into()
+            })
             .collect())
     }
 
@@ -1016,7 +1170,7 @@ impl CatalogControllerInner {
 
         Ok(conn_objs
             .into_iter()
-            .map(|(conn, obj)| ObjectModel(conn, obj.unwrap()).into())
+            .map(|(conn, obj)| ObjectModel(conn, obj.unwrap(), None).into())
             .collect())
     }
 
@@ -1027,7 +1181,7 @@ impl CatalogControllerInner {
             .await?;
         Ok(secret_objs
             .into_iter()
-            .map(|(secret, obj)| ObjectModel(secret, obj.unwrap()).into())
+            .map(|(secret, obj)| ObjectModel(secret, obj.unwrap(), None).into())
             .collect())
     }
 
@@ -1039,14 +1193,14 @@ impl CatalogControllerInner {
 
         Ok(func_objs
             .into_iter()
-            .map(|(func, obj)| ObjectModel(func, obj.unwrap()).into())
+            .map(|(func, obj)| ObjectModel(func, obj.unwrap(), None).into())
             .collect())
     }
 
     pub(crate) fn register_finish_notifier(
         &mut self,
         database_id: DatabaseId,
-        id: ObjectId,
+        id: JobId,
         sender: Sender<Result<NotificationVersion, String>>,
     ) {
         self.creating_table_finish_notifier
@@ -1057,7 +1211,7 @@ impl CatalogControllerInner {
             .push(sender);
     }
 
-    pub(crate) async fn streaming_job_is_finished(&mut self, id: i32) -> MetaResult<bool> {
+    pub(crate) async fn streaming_job_is_finished(&mut self, id: JobId) -> MetaResult<bool> {
         let status = StreamingJob::find()
             .select_only()
             .column(streaming_job::Column::JobStatus)
@@ -1111,13 +1265,14 @@ impl CatalogControllerInner {
     /// Returns the removed table copies.
     pub(crate) fn complete_dropped_tables(
         &mut self,
-        table_ids: impl Iterator<Item = TableId>,
+        table_ids: impl IntoIterator<Item = TableId>,
     ) -> Vec<PbTable> {
         table_ids
+            .into_iter()
             .filter_map(|table_id| {
                 self.dropped_tables.remove(&table_id).map_or_else(
                     || {
-                        tracing::warn!(table_id, "table not found");
+                        tracing::warn!(%table_id, "table not found");
                         None
                     },
                     Some,

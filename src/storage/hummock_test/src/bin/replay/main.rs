@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #![feature(coroutines)]
-#![feature(stmt_expr_attributes)]
 #![feature(proc_macro_hygiene)]
 #![feature(register_tool)]
 #![register_tool(rw)]
@@ -28,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use clap::Parser;
-use foyer::{CacheBuilder, Engine, HybridCacheBuilder, LargeEngineOptions};
+use foyer::{CacheBuilder, HybridCacheBuilder};
 use replay_impl::{GlobalReplayImpl, get_replay_notification_client};
 use risingwave_common::config::{
     NoOverride, ObjectStoreConfig, extract_storage_memory_config, load_config,
@@ -43,6 +42,7 @@ use risingwave_object_store::object::build_remote_object_store;
 use risingwave_storage::compaction_catalog_manager::{
     CompactionCatalogManager, FakeRemoteTableAccessor,
 };
+use risingwave_storage::hummock::none::NoneRecentFilter;
 use risingwave_storage::hummock::{HummockStorage, SstableStore, SstableStoreConfig};
 use risingwave_storage::monitor::{CompactorMetrics, HummockStateStoreMetrics, ObjectStoreMetrics};
 use risingwave_storage::opts::StorageOpts;
@@ -71,7 +71,7 @@ async fn main() {
     let args = Args::parse();
     // disable runtime tracing when replaying
     unsafe { std::env::set_var(USE_TRACE, "false") };
-    run_replay(args).await.unwrap();
+    Box::pin(run_replay(args)).await.unwrap();
 }
 
 async fn run_replay(args: Args) -> Result<()> {
@@ -80,7 +80,7 @@ async fn run_replay(args: Args) -> Result<()> {
     let mut reader = TraceReaderImpl::new_bincode(f)?;
     // first record is the snapshot
     let r: Record = reader.read().unwrap();
-    let replay_interface = create_replay_hummock(r, &args).await.unwrap();
+    let replay_interface = Box::pin(create_replay_hummock(r, &args)).await.unwrap();
     let mut replayer = HummockReplay::new(reader, replay_interface);
     replayer.run().await.unwrap();
 
@@ -115,14 +115,14 @@ async fn create_replay_hummock(r: Record, args: &Args) -> Result<impl GlobalRepl
     let meta_cache = HybridCacheBuilder::new()
         .memory(storage_opts.meta_cache_capacity_mb * (1 << 20))
         .with_shards(storage_opts.meta_cache_shard_num)
-        .storage(Engine::Large(LargeEngineOptions::new()))
+        .storage()
         .build()
         .await
         .unwrap();
     let block_cache = HybridCacheBuilder::new()
         .memory(storage_opts.block_cache_capacity_mb * (1 << 20))
         .with_shards(storage_opts.block_cache_shard_num)
-        .storage(Engine::Large(LargeEngineOptions::new()))
+        .storage()
         .build()
         .await
         .unwrap();
@@ -132,9 +132,10 @@ async fn create_replay_hummock(r: Record, args: &Args) -> Result<impl GlobalRepl
         path: storage_opts.data_directory.clone(),
         prefetch_buffer_capacity: storage_opts.prefetch_buffer_capacity_mb * (1 << 20),
         max_prefetch_block_number: storage_opts.max_prefetch_block_number,
-        recent_filter: None,
+        recent_filter: Arc::new(NoneRecentFilter::default().into()),
         state_store_metrics: state_store_metrics.clone(),
         use_new_object_prefix_strategy: args.use_new_object_prefix_strategy,
+        skip_bloom_filter_in_serde: storage_opts.sst_skip_bloom_filter_in_serde,
         meta_cache,
         block_cache,
         vector_meta_cache: CacheBuilder::new(1 << 10).build(),

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,8 +33,7 @@ pub mod tonic;
 pub mod wrappers;
 
 // Re-export the `thiserror-ext` crate.
-pub use thiserror_ext;
-pub use thiserror_ext::*;
+pub use thiserror_ext::{self, *};
 
 /// An error type that is [`Send`], [`Sync`], and `'static`.
 pub trait Error = std::error::Error + Send + Sync + 'static;

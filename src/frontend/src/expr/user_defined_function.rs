@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,7 +49,7 @@ impl UserDefinedFunction {
             id: FunctionId::placeholder(),
             name: udf.name.clone(),
             // FIXME(yuhao): owner is not in udf proto.
-            owner: u32::MAX - 1,
+            owner: (u32::MAX - 1).into(),
             kind: FunctionKind::Scalar,
             arg_names: udf.arg_names.clone(),
             arg_types,
@@ -63,6 +63,8 @@ impl UserDefinedFunction {
             always_retry_on_network_error: udf.always_retry_on_network_error,
             is_batched: udf.is_batched,
             is_async: udf.is_async,
+            created_at_epoch: None,
+            created_at_cluster_version: None,
         };
 
         Ok(Self {
@@ -77,14 +79,21 @@ impl Expr for UserDefinedFunction {
         self.catalog.return_type.clone()
     }
 
-    fn to_expr_proto(&self) -> risingwave_pb::expr::ExprNode {
+    fn try_to_expr_proto(&self) -> Result<risingwave_pb::expr::ExprNode, String> {
         use risingwave_pb::expr::expr_node::*;
         use risingwave_pb::expr::*;
-        ExprNode {
+
+        let children = self
+            .args
+            .iter()
+            .map(|arg| arg.try_to_expr_proto())
+            .try_collect()?;
+
+        Ok(ExprNode {
             function_type: Type::Unspecified.into(),
             return_type: Some(self.return_type().to_protobuf()),
             rex_node: Some(RexNode::Udf(Box::new(UserDefinedFunction {
-                children: self.args.iter().map(Expr::to_expr_proto).collect(),
+                children,
                 name: self.catalog.name.clone(),
                 arg_names: self.catalog.arg_names.clone(),
                 arg_types: self
@@ -104,7 +113,7 @@ impl Expr for UserDefinedFunction {
                 is_batched: self.catalog.is_batched,
                 version: PbUdfExprVersion::LATEST as _,
             }))),
-        }
+        })
     }
 }
 
@@ -117,12 +126,12 @@ impl std::fmt::Debug for UserDefinedFunctionDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let that = self.func_call;
         let mut builder = f.debug_tuple(&that.catalog.name);
-        that.args.iter().for_each(|arg| {
+        for arg in &that.args {
             builder.field(&ExprDisplay {
                 expr: arg,
                 input_schema: self.input_schema,
             });
-        });
+        }
         builder.finish()
     }
 }

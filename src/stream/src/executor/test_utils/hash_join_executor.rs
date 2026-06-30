@@ -134,7 +134,7 @@ pub async fn setup_bench_stream_hash_join(
         .into_iter()
         .collect();
     let schema_len = schema.len();
-    let info = ExecutorInfo::new(
+    let info = ExecutorInfo::for_test(
         Schema { fields: schema },
         vec![0, 1, 3, 4],
         "HashJoinExecutor".to_owned(),
@@ -178,6 +178,7 @@ pub async fn setup_bench_stream_hash_join(
                 1024, // chunk_size
                 2048, // high_join_amplification_threshold
                 cache_size,
+                vec![], // watermark_indices_in_jk
             );
             (tx_l, tx_r, executor.boxed().execute())
         }
@@ -208,6 +209,7 @@ pub async fn setup_bench_stream_hash_join(
                 1024, // chunk_size
                 2048, // high_join_amplification_threshold
                 cache_size,
+                vec![], // watermark_indices_in_jk
             );
             (tx_l, tx_r, executor.boxed().execute())
         }

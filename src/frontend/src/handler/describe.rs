@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ use super::explain::ExplainRow;
 use super::show::ShowColumnRow;
 use super::{RwPgResponse, fields_to_descriptors};
 use crate::binder::{Binder, Relation};
-use crate::catalog::CatalogError;
+use crate::catalog::{CatalogError, FragmentId};
 use crate::error::{ErrorCode, Result};
 use crate::handler::show::ShowColumnName;
 use crate::handler::{HandlerArgs, RwPgResponseBuilderExt};
@@ -40,13 +40,14 @@ use crate::handler::{HandlerArgs, RwPgResponseBuilderExt};
 pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Result<RwPgResponse> {
     let session = handler_args.session;
     let mut binder = Binder::new_for_system(&session);
+    let catalog_reader = session.env().catalog_reader().read_guard();
 
     Binder::validate_cross_db_reference(&session.database(), &object_name)?;
     let not_found_err =
-        CatalogError::NotFound("table, source, sink or view", object_name.to_string());
+        CatalogError::not_found("table, source, sink or view", object_name.to_string());
 
     // Vec<ColumnCatalog>, Vec<ColumnDesc>, Vec<ColumnDesc>, Vec<Arc<IndexCatalog>>, String, Option<String>
-    let (columns, pk_columns, dist_columns, indices, relname, description) =
+    let (columns, pk_columns, dist_columns, indices, relname, description, target_table_name) =
         if let Ok(relation) = binder.bind_relation_by_name(&object_name, None, None, false) {
             match relation {
                 Relation::Source(s) => {
@@ -55,13 +56,14 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                         .pk_col_ids
                         .iter()
                         .map(|&column_id| {
-                            s.catalog
-                                .columns
-                                .iter()
-                                .filter(|x| x.column_id() == column_id)
-                                .map(|x| x.column_desc.clone())
-                                .exactly_one()
-                                .unwrap()
+                            Itertools::exactly_one(
+                                s.catalog
+                                    .columns
+                                    .iter()
+                                    .filter(|x| x.column_id() == column_id)
+                                    .map(|x| x.column_desc.clone()),
+                            )
+                            .unwrap()
                         })
                         .collect_vec();
                     (
@@ -71,6 +73,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                         vec![],
                         s.catalog.name,
                         None, // Description
+                        None,
                     )
                 }
                 Relation::BaseTable(t) => {
@@ -93,6 +96,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                         t.table_indexes,
                         t.table_catalog.name.clone(),
                         t.table_catalog.description.clone(),
+                        None,
                     )
                 }
                 Relation::SystemTable(t) => {
@@ -109,6 +113,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                         vec![],
                         t.sys_table_catalog.name.clone(),
                         None, // Description
+                        None,
                     )
                 }
                 Relation::Share(_) => {
@@ -130,6 +135,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                             vec![],
                             view.view_catalog.name.clone(),
                             None,
+                            None,
                         )
                     } else {
                         return Err(not_found_err.into());
@@ -141,9 +147,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
             }
         } else if let Ok(sink) = binder.bind_sink_by_name(object_name.clone()) {
             let columns = sink.sink_catalog.full_columns().to_vec();
-            let pk_columns = sink
-                .sink_catalog
-                .downstream_pk_indices()
+            let pk_columns = (sink.sink_catalog.downstream_pk.clone().unwrap_or_default())
                 .into_iter()
                 .map(|idx| columns[idx].column_desc.clone())
                 .collect_vec();
@@ -153,6 +157,10 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                 .iter()
                 .map(|idx| columns[*idx].column_desc.clone())
                 .collect_vec();
+            let target_table_name = sink
+                .sink_catalog
+                .target_table
+                .and_then(|table_id| catalog_reader.get_table_name_by_id(table_id).ok());
             (
                 columns,
                 pk_columns,
@@ -160,6 +168,7 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
                 vec![],
                 sink.sink_catalog.name.clone(),
                 None,
+                target_table_name,
             )
         } else {
             return Err(not_found_err.into());
@@ -234,6 +243,15 @@ pub fn handle_describe(handler_args: HandlerArgs, object_name: ObjectName) -> Re
         description,
     });
 
+    if let Some(target_table) = target_table_name {
+        rows.push(ShowColumnRow {
+            name: ShowColumnName::special("target table name"),
+            r#type: target_table,
+            is_hidden: None,
+            description: None,
+        });
+    };
+
     // TODO: table name and description as title of response
     // TODO: recover the original user statement
     Ok(PgResponse::builder(StatementType::DESCRIBE)
@@ -261,13 +279,13 @@ pub async fn handle_describe_fragments(
         let mut binder = Binder::new_for_system(&session);
 
         Binder::validate_cross_db_reference(&session.database(), &object_name)?;
-        let not_found_err = CatalogError::NotFound("stream job", object_name.to_string());
+        let not_found_err = CatalogError::not_found("stream job", object_name.to_string());
 
         if let Ok(relation) = binder.bind_catalog_relation_by_object_name(&object_name, true) {
             match relation {
                 Relation::Source(s) => {
                     if s.is_shared() {
-                        s.catalog.id
+                        s.catalog.id.as_share_source_job_id()
                     } else {
                         bail!(ErrorCode::NotSupported(
                             "non shared source has no fragments to describe".to_owned(),
@@ -275,7 +293,7 @@ pub async fn handle_describe_fragments(
                         ));
                     }
                 }
-                Relation::BaseTable(t) => t.table_catalog.id.table_id,
+                Relation::BaseTable(t) => t.table_catalog.id.as_job_id(),
                 Relation::SystemTable(_t) => {
                     bail!(ErrorCode::NotSupported(
                         "system table has no fragments to describe".to_owned(),
@@ -294,7 +312,7 @@ pub async fn handle_describe_fragments(
                 }
             }
         } else if let Ok(sink) = binder.bind_sink_by_name(object_name.clone()) {
-            sink.sink_catalog.id.sink_id
+            sink.sink_catalog.id.as_job_id()
         } else {
             return Err(not_found_err.into());
         }
@@ -374,14 +392,14 @@ fn explain_node<'a>(node: &StreamNode, verbose: bool) -> Pretty<'a> {
 
 pub async fn handle_describe_fragment(
     handler_args: HandlerArgs,
-    fragment_id: u32,
+    fragment_id: FragmentId,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session.clone();
     let meta_client = session.env().meta_client();
     let distribution = &meta_client
         .get_fragment_by_id(fragment_id)
         .await?
-        .ok_or_else(|| CatalogError::NotFound("fragment", fragment_id.to_string()))?;
+        .ok_or_else(|| CatalogError::not_found("fragment", fragment_id.to_string()))?;
     let res: PgResponse<super::PgResponseStream> = generate_enhanced_fragment_string(distribution)?;
     Ok(res)
 }
@@ -493,6 +511,45 @@ mod tests {
             "_rw_timestamp".into() => "timestamp with time zone".into(),
             "idx1".into() => "index(v1 DESC, v2 ASC, v3 ASC) include(v4) distributed by(v1)".into(),
             "table description".into() => "t".into(),
+        };
+
+        assert_eq!(columns, expected_columns);
+    }
+
+    #[tokio::test]
+    async fn test_describe_handler_with_target_table() {
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql("CREATE TABLE t(v int);").await.unwrap();
+
+        frontend.run_sql("CREATE TABLE tt(v int);").await.unwrap();
+
+        frontend.run_sql("CREATE SINK ssss INTO tt AS SELECT * FROM t WITH (type = 'append-only', force_append_only = 'true');").await.unwrap();
+
+        let sql = "describe ssss;";
+        let mut pg_response = frontend.run_sql(sql).await.unwrap();
+
+        let mut columns = HashMap::new();
+        #[for_await]
+        for row_set in pg_response.values_stream() {
+            let row_set = row_set.unwrap();
+            for row in row_set {
+                columns.insert(
+                    std::str::from_utf8(row.index(0).as_ref().unwrap())
+                        .unwrap()
+                        .to_owned(),
+                    std::str::from_utf8(row.index(1).as_ref().unwrap())
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+
+        let expected_columns: HashMap<String, String> = maplit::hashmap! {
+            "v".into() => "integer".into(),
+            "\"t._row_id\"".into() => "serial".into(),
+            "distribution key".into() => "t._row_id".into(),
+            "table description".into() => "ssss".into(),
+            "target table name".into() => "tt".into(),
         };
 
         assert_eq!(columns, expected_columns);

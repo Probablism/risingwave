@@ -29,6 +29,27 @@ IcebergConnection:
   - name: s3.secret.key
     field_type: String
     required: false
+  - name: s3.iam_role_arn
+    field_type: String
+    required: false
+  - name: glue.access.key
+    field_type: String
+    required: false
+  - name: glue.secret.key
+    field_type: String
+    required: false
+  - name: glue.iam_role_arn
+    field_type: String
+    required: false
+  - name: glue.region
+    field_type: String
+    required: false
+  - name: glue.id
+    field_type: String
+    comments: |-
+      AWS Client id, can be omitted for storage catalog or when
+      caller's AWS account ID matches glue id
+    required: false
   - name: gcs.credential
     field_type: String
     required: false
@@ -41,15 +62,18 @@ IcebergConnection:
   - name: azblob.endpoint_url
     field_type: String
     required: false
+  - name: adlsgen2.account_name
+    field_type: String
+    required: false
+  - name: adlsgen2.account_key
+    field_type: String
+    required: false
+  - name: adlsgen2.endpoint
+    field_type: String
+    required: false
   - name: warehouse.path
     field_type: String
     comments: Path of iceberg warehouse.
-    required: false
-  - name: glue.id
-    field_type: String
-    comments: |-
-      Catalog id, can be omitted for storage catalog or when
-      caller's AWS account ID matches glue id
     required: false
   - name: catalog.name
     field_type: String
@@ -100,12 +124,6 @@ IcebergConnection:
     field_type: bool
     required: false
     default: Default::default
-  - name: catalog.jdbc.user
-    field_type: String
-    required: false
-  - name: catalog.jdbc.password
-    field_type: String
-    required: false
   - name: enable_config_load
     field_type: bool
     comments: Enable config load. This parameter set to true will load warehouse credentials from the environment. Only allowed to be used in a self-hosted environment.
@@ -119,12 +137,56 @@ IcebergConnection:
   - name: catalog.header
     field_type: String
     comments: |-
-      The http header to be used in the catalog requests.
+      The HTTP header to be used in catalog requests.
       Example:
       `catalog.header = "key1=value1;key2=value2;key3=value3"`
-      explain the format of the header:
+      For Google Cloud Lakehouse Iceberg REST catalogs, set
+      `catalog.header = "x-goog-user-project=PROJECT_ID"` to specify the billing project.
+      Explain the format of the header:
       - Each header is a key-value pair, separated by an '='.
       - Multiple headers can be specified, separated by a ';'.
+    required: false
+  - name: vended_credentials
+    field_type: bool
+    comments: |-
+      Enable vended credentials for Iceberg REST catalog.
+      For Google Cloud Lakehouse Iceberg REST catalogs, this sends
+      `X-Iceberg-Access-Delegation: vended-credentials`.
+    required: false
+    default: Default::default
+  - name: catalog.security
+    field_type: String
+    comments: |-
+      Security type for REST catalog authentication.
+      Supported values: `none`, `oauth2`, `google`.
+      When set to `google`, uses Iceberg's `GoogleAuthManager` (requires Iceberg 1.10+)
+      for authentication using Google Application Default Credentials (ADC).
+    required: false
+  - name: gcp.auth.scopes
+    field_type: String
+    comments: |-
+      OAuth-based scopes for Google authentication.
+      Comma-separated list of OAuth-based scopes to request.
+      Only applicable when `catalog.security` is set to `google`.
+      Default: <https://www.googleapis.com/auth/cloud-platform>
+    required: false
+  - name: catalog.io_impl
+    field_type: String
+    comments: |-
+      Custom `FileIO` implementation class for the Iceberg catalog.
+      Allows specifying a custom `FileIO` implementation instead of the default.
+      Examples:
+      - `org.apache.iceberg.aws.s3.S3FileIO` for Amazon S3 (default)
+      - `org.apache.iceberg.gcp.gcs.GCSFileIO` for Google Cloud Storage
+      - `org.apache.iceberg.azure.adlsv2.ADLSFileIO` for Azure Data Lake Storage Gen2
+      Google Cloud Lakehouse Iceberg REST catalogs with credential vending require
+      `org.apache.iceberg.gcp.gcs.GCSFileIO`.
+    required: false
+  - name: catalog.jdbc.user
+    field_type: String
+    required: false
+  - name: catalog.jdbc.password
+    field_type: String
     required: false
 KafkaConnection:
   fields:
@@ -148,30 +210,37 @@ KafkaConnection:
     field_type: String
     comments: Path to CA certificate file for verifying the broker's key.
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.ca.pem
     field_type: String
     comments: CA certificate string (PEM format) for verifying the broker's key.
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.certificate.location
     field_type: String
     comments: Path to client's certificate file (PEM).
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.certificate.pem
     field_type: String
     comments: Client's public key string (PEM format) used for authentication.
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.key.location
     field_type: String
     comments: Path to client's private key file (PEM).
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.key.pem
     field_type: String
     comments: Client's private key string (PEM format) used for authentication.
     required: false
+    allow_alter_on_fly: true
   - name: properties.ssl.key.password
     field_type: String
     comments: Passphrase of client's private key.
     required: false
+    allow_alter_on_fly: true
   - name: properties.sasl.mechanism
     field_type: String
     comments: SASL mechanism if SASL is enabled. Currently support PLAIN, SCRAM, GSSAPI, and `AWS_MSK_IAM`.

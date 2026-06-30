@@ -9,13 +9,18 @@ def _(outer_panels: Panels):
         outer_panels.row_collapsed(
             "Kafka Metrics",
             [
+                panels.subheader("Source Offsets"),
                 panels.timeseries_count(
                     "Kafka high watermark and source latest message",
-                    "Kafka high watermark by source and partition and source latest message by partition, source and actor",
+                    "Kafka high watermark, resolved EOF offset, and source latest message by partition.",
                     [
                         panels.target(
                             f"{metric('source_kafka_high_watermark')}",
                             "high watermark: source={{source_id}} partition={{partition}}",
+                        ),
+                        panels.target(
+                            f"{metric('source_partition_eof_offset')}",
+                            "resolved eof: source={{source_id}} partition={{partition}} fragment={{fragment_id}}",
                         ),
                         panels.target(
                             f"{metric('source_latest_message_id')}",
@@ -23,6 +28,17 @@ def _(outer_panels: Panels):
                         ),
                     ],
                 ),
+                panels.timeseries_ops(
+                    "Kafka Partition EOF Events",
+                    "Rate of Kafka partition EOF events observed by the source reader.",
+                    [
+                        panels.target(
+                            f"sum(rate({metric('source_partition_eof_count')}[$__rate_interval])) by (source_id, partition, source_name, fragment_id)",
+                            "{{source_name}} source={{source_id}} partition={{partition}} fragment={{fragment_id}}",
+                        ),
+                    ],
+                ),
+                panels.subheader("Producer Queue"),
                 panels.timeseries_count(
                     "Message Count in Producer Queue",
                     "Current number of messages in producer queues",
@@ -63,6 +79,7 @@ def _(outer_panels: Panels):
                         )
                     ],
                 ),
+                panels.subheader("Broker"),
                 panels.timeseries_count(
                     "Message Count Pending to Transmit (per broker)",
                     "Number of messages awaiting transmission to broker",
@@ -173,8 +190,9 @@ def _(outer_panels: Panels):
                         ),
                     ],
                 ),
+                panels.subheader("Topics"),
                 panels.timeseries_latency_ms(
-                    "Topic Metadata_age Age",
+                    "Topic Metadata Age",
                     "Age of metadata from broker for this topic (milliseconds)",
                     [
                         panels.target(
@@ -211,38 +229,39 @@ def _(outer_panels: Panels):
                             f"{metric('rdkafka_topic_batchsize_out_of_range')}",
                             "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
                         ),
-                        panels.timeseries_count(
-                            "Topic Batch Messages",
-                            "Batch message counts",
-                            [
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_avg')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_p75')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_p90')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_p99')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_p99_99')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                                panels.target(
-                                    f"{metric('rdkafka_topic_batchcnt_out_of_range')}",
-                                    "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
-                                ),
-                            ],
+                    ],
+                ),
+                panels.timeseries_count(
+                    "Topic Batch Messages",
+                    "Batch message counts",
+                    [
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_avg')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
+                        ),
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_p75')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
+                        ),
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_p90')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
+                        ),
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_p99')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
+                        ),
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_p99_99')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
+                        ),
+                        panels.target(
+                            f"{metric('rdkafka_topic_batchcnt_out_of_range')}",
+                            "id {{ id }}, client_id {{ client_id}}, broker {{ broker }}, topic {{ topic }}",
                         ),
                     ],
                 ),
+                panels.subheader("Consumer"),
                 panels.timeseries_count(
                     "Message to be Transmitted",
                     "Number of messages ready to be produced in transmit queue",
@@ -254,7 +273,7 @@ def _(outer_panels: Panels):
                     ],
                 ),
                 panels.timeseries_count(
-                    "Message in pre fetch queue",
+                    "Message in Prefetch Queue",
                     "Number of pre-fetched messages in fetch queue",
                     [
                         panels.target(
@@ -264,7 +283,7 @@ def _(outer_panels: Panels):
                     ],
                 ),
                 panels.timeseries_count(
-                    "Next offset to fetch",
+                    "Next Offset to Fetch",
                     "Next offset to fetch",
                     [
                         panels.target(

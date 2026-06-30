@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@ use itertools::Itertools;
 use pgwire::pg_field_descriptor::PgFieldDescriptor;
 use pgwire::pg_protocol::ParameterStatus;
 use pgwire::pg_response::{PgResponse, StatementType};
-use risingwave_common::session_config::{ConfigReporter, SESSION_CONFIG_LIST_SEP};
+use risingwave_common::session_config::{ConfigReporter, SESSION_CONFIG_LIST_SEP, SessionConfig};
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::types::Fields;
 use risingwave_sqlparser::ast::{Ident, SetTimeZoneValue, SetVariableValue, Value};
@@ -47,6 +47,18 @@ pub fn handle_set(
     // Strip double and single quotes
     let string_val = set_var_to_param_str(&value);
 
+    // Check connection existence for iceberg_engine_connection
+    let param_name = name.real_value().to_lowercase();
+    if param_name.eq_ignore_ascii_case("iceberg_engine_connection")
+        && let Some(val) = string_val.as_deref()
+        && !val.is_empty()
+        && let Some((schema_name, connection_name)) = val.split_once('.')
+    {
+        handler_args
+            .session
+            .get_connection_by_name(Some(schema_name.to_owned()), connection_name)?;
+    }
+
     let mut status = ParameterStatus::default();
 
     struct Reporter<'a> {
@@ -65,12 +77,16 @@ pub fn handle_set(
     // In future we can add converter/parser to make the API more robust.
     // We remark that the name of session parameter is always case-insensitive.
     handler_args.session.set_config_report(
-        &name.real_value().to_lowercase(),
+        &param_name,
         string_val,
         Reporter {
             status: &mut status,
         },
     )?;
+
+    if let Some(notice) = SessionConfig::deprecated_notice(&param_name)? {
+        handler_args.session.notice_to_user(notice);
+    }
 
     Ok(PgResponse::builder(StatementType::SET_VARIABLE)
         .status(status)
@@ -103,7 +119,7 @@ pub(super) fn handle_show(handler_args: HandlerArgs, variable: Vec<Ident>) -> Re
     if name.eq_ignore_ascii_case("PARAMETERS") {
         handle_show_system_params(handler_args)
     } else if name.eq_ignore_ascii_case("ALL") {
-        handle_show_all(handler_args.clone())
+        handle_show_all(handler_args)
     } else {
         let config_reader = handler_args.session.config();
         Ok(PgResponse::builder(StatementType::SHOW_VARIABLE)

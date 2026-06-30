@@ -1,10 +1,10 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-// http://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,11 +16,11 @@
 //!
 //! This should the default arrow version to be used in our system.
 //!
-//! The corresponding version of arrow is currently used by `udf` and `iceberg` sink.
+//! The corresponding version of arrow is currently used by `udf`.
 
 use std::sync::Arc;
 
-pub use super::arrow_54::{
+pub use super::arrow_58::{
     FromArrow, ToArrow, arrow_array, arrow_buffer, arrow_cast, arrow_schema,
 };
 use crate::array::{ArrayError, ArrayImpl, DataType, DecimalArray, JsonbArray};
@@ -140,7 +140,7 @@ mod tests {
         );
 
         // Empty array - arrow to risingwave conversion.
-        let test_arr_2 = arrow_array::StructArray::from(vec![]);
+        let test_arr_2 = arrow_array::StructArray::new_empty_fields(0, None);
         assert_eq!(
             UdfArrowConvert::default()
                 .from_struct_array(&test_arr_2)
@@ -209,17 +209,16 @@ mod tests {
         let mut builder = MapArrayBuilder::with_type(3, rw_map_type.clone());
         builder.append_owned(Some(
             MapValue::try_from_kv(
-                ListValue::from_str("{a,b,c}", &DataType::List(Box::new(DataType::Varchar)))
-                    .unwrap(),
-                ListValue::from_str("{1,2,3}", &DataType::List(Box::new(DataType::Int32))).unwrap(),
+                ListValue::from_str("{a,b,c}", &DataType::Varchar.list()).unwrap(),
+                ListValue::from_str("{1,2,3}", &DataType::Int32.list()).unwrap(),
             )
             .unwrap(),
         ));
         builder.append_owned(None);
         builder.append_owned(Some(
             MapValue::try_from_kv(
-                ListValue::from_str("{a,c}", &DataType::List(Box::new(DataType::Varchar))).unwrap(),
-                ListValue::from_str("{1,3}", &DataType::List(Box::new(DataType::Int32))).unwrap(),
+                ListValue::from_str("{a,c}", &DataType::Varchar.list()).unwrap(),
+                ListValue::from_str("{1,3}", &DataType::Int32.list()).unwrap(),
             )
             .unwrap(),
         ));
@@ -237,25 +236,14 @@ mod tests {
                             Field {
                                 name: "key",
                                 data_type: Utf8,
-                                nullable: false,
-                                dict_id: 0,
-                                dict_is_ordered: false,
-                                metadata: {},
                             },
                             Field {
                                 name: "value",
                                 data_type: Int32,
                                 nullable: true,
-                                dict_id: 0,
-                                dict_is_ordered: false,
-                                metadata: {},
                             },
                         ],
                     ),
-                    nullable: false,
-                    dict_id: 0,
-                    dict_is_ordered: false,
-                    metadata: {},
                 },
                 false,
             )

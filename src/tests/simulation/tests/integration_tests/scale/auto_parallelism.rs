@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use itertools::Itertools;
+use risingwave_common::id::WorkerId;
 use risingwave_pb::common::{WorkerNode, WorkerType};
 use risingwave_simulation::cluster::{Cluster, Configuration};
 use risingwave_simulation::ctl_ext::Fragment;
@@ -67,11 +68,11 @@ async fn test_passive_online_and_offline() -> Result<()> {
     let used_worker_slots = single_agg_fragment.used_worker_count();
 
     let (single_used_worker_id, should_be_one) =
-        used_worker_slots.into_iter().exactly_one().unwrap();
+        Itertools::exactly_one(used_worker_slots.into_iter()).unwrap();
 
     assert_eq!(should_be_one, 1);
 
-    let worker_map: HashMap<_, _> = cluster
+    let worker_map: HashMap<WorkerId, _> = cluster
         .get_cluster_info()
         .await?
         .worker_nodes
@@ -86,14 +87,14 @@ async fn test_passive_online_and_offline() -> Result<()> {
 
     let all_worker_slots = table_mat_fragment.all_worker_count();
     let used_worker_slots = table_mat_fragment.used_worker_count();
-    assert_eq!(all_worker_slots, used_worker_slots);
+    assert_eq!(
+        all_worker_slots.keys().copied().sorted().collect_vec(),
+        used_worker_slots.keys().copied().sorted().collect_vec()
+    );
 
     let initialized_parallelism = table_mat_fragment.parallelism();
 
-    assert_eq!(
-        initialized_parallelism,
-        config.compute_nodes * config.compute_node_cores
-    );
+    assert_eq!(initialized_parallelism, 4);
 
     cluster.simple_kill_nodes(vec![host_name.clone()]).await;
     // wait for a while
@@ -108,19 +109,13 @@ async fn test_passive_online_and_offline() -> Result<()> {
         ])
         .await?;
 
-    assert_eq!(
-        initialized_parallelism - config.compute_node_cores,
-        table_mat_fragment.parallelism()
-    );
+    assert_eq!(initialized_parallelism, table_mat_fragment.parallelism());
 
     let stream_scan_fragment = cluster
         .locate_one_fragment(vec![identity_contains("streamTableScan")])
         .await?;
 
-    assert_eq!(
-        initialized_parallelism - config.compute_node_cores,
-        stream_scan_fragment.parallelism()
-    );
+    assert_eq!(initialized_parallelism, stream_scan_fragment.parallelism());
 
     let single_agg_fragment = cluster
         .locate_one_fragment(vec![
@@ -131,7 +126,8 @@ async fn test_passive_online_and_offline() -> Result<()> {
 
     let used_worker_slots = single_agg_fragment.used_worker_count();
 
-    let (curr_used_worker_id, should_be_one) = used_worker_slots.into_iter().exactly_one().unwrap();
+    let (curr_used_worker_id, should_be_one) =
+        Itertools::exactly_one(used_worker_slots.into_iter()).unwrap();
     assert_eq!(should_be_one, 1);
     assert_ne!(single_used_worker_id, curr_used_worker_id);
     session
@@ -175,13 +171,13 @@ async fn test_passive_online_and_offline() -> Result<()> {
         ])
         .await?;
 
-    assert_eq!(initialized_parallelism, table_mat_fragment.parallelism());
-
     let stream_scan_fragment = cluster
         .locate_one_fragment(vec![identity_contains("streamTableScan")])
         .await?;
 
-    assert_eq!(initialized_parallelism, stream_scan_fragment.parallelism());
+    let restored_parallelism = config.compute_nodes * config.compute_node_cores;
+    assert_eq!(initialized_parallelism, table_mat_fragment.parallelism());
+    assert_eq!(restored_parallelism, stream_scan_fragment.parallelism());
 
     session
         .run("select count(*) from t")
@@ -263,7 +259,10 @@ async fn test_active_online() -> Result<()> {
 
     let used_worker_slots = table_mat_fragment.used_worker_count();
 
-    assert_eq!(all_worker_slots, used_worker_slots);
+    assert_eq!(
+        all_worker_slots.keys().copied().sorted().collect_vec(),
+        used_worker_slots.keys().copied().sorted().collect_vec()
+    );
     assert_eq!(all_worker_slots.len(), config.compute_nodes);
 
     Ok(())
@@ -300,13 +299,16 @@ async fn test_auto_parallelism_control_with_fixed_and_auto_helper(
     .await;
 
     let mut session = cluster.start_session();
+    session
+        .run("set streaming_parallelism_for_table = default")
+        .await?;
 
     session.run("create table t (v1 int);").await?;
 
     session
         .run("select parallelism from rw_table_fragments")
         .await?
-        .assert_result_eq("ADAPTIVE");
+        .assert_result_eq("bounded(4)");
 
     async fn locate_table_fragment(cluster: &mut Cluster) -> Result<Fragment> {
         cluster
@@ -330,7 +332,7 @@ async fn test_auto_parallelism_control_with_fixed_and_auto_helper(
     session
         .run("select parallelism from rw_table_fragments")
         .await?
-        .assert_result_eq("FIXED(3)");
+        .assert_result_eq("3");
 
     let table_mat_fragment = locate_table_fragment(&mut cluster).await?;
 
@@ -398,7 +400,7 @@ async fn test_auto_parallelism_control_with_fixed_and_auto_helper(
     session
         .run("select parallelism from rw_table_fragments")
         .await?
-        .assert_result_eq("ADAPTIVE");
+        .assert_result_eq("adaptive");
 
     let table_mat_fragment = locate_table_fragment(&mut cluster).await?;
 
@@ -430,258 +432,6 @@ async fn test_auto_parallelism_control_with_fixed_and_auto_helper(
     } else {
         assert_eq!(used_worker_slots.len(), config.compute_nodes - 1);
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_compatibility_with_low_level() -> Result<()> {
-    let config = Configuration::for_auto_parallelism(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE,
-        true,
-    );
-    let mut cluster = Cluster::start(config.clone()).await?;
-
-    // Keep one worker reserved for adding later.
-    let select_worker = "compute-2";
-    cluster
-        .simple_kill_nodes(vec![select_worker.to_owned()])
-        .await;
-
-    sleep(Duration::from_secs(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE * 2,
-    ))
-    .await;
-
-    let mut session = cluster.start_session();
-    session
-        .run("SET streaming_use_arrangement_backfill = false;")
-        .await?;
-
-    session.run("create table t(v int);").await?;
-
-    // single fragment downstream
-    session
-        .run("create materialized view m_simple as select * from t;")
-        .await?;
-
-    // multi fragment downstream
-    session
-        .run("create materialized view m_join as select t1.v as t1v, t2.v as t2v from t t1, t t2 where t1.v = t2.v;")
-        .await?;
-
-    session
-        .run("select parallelism from table_parallelism")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    let table_mat_fragment = cluster
-        .locate_one_fragment(vec![
-            identity_contains("materialize"),
-            identity_contains("union"),
-        ])
-        .await?;
-
-    let mut all_workers = table_mat_fragment
-        .all_worker_count()
-        .into_keys()
-        .collect_vec();
-
-    let chosen_worker_a = all_workers.pop().unwrap();
-    let chosen_worker_b = all_workers.pop().unwrap();
-
-    let table_mat_fragment_id = table_mat_fragment.id();
-
-    // manual scale in table materialize fragment
-    cluster
-        .reschedule(format!("{table_mat_fragment_id}:[{chosen_worker_a}:-1]",))
-        .await?;
-
-    session
-        .run("select parallelism from table_parallelism")
-        .await?
-        .assert_result_eq("CUSTOM");
-
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_simple'")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    let simple_mv_fragment = cluster
-        .locate_one_fragment(vec![
-            identity_contains("materialize"),
-            identity_contains("StreamTableScan"),
-        ])
-        .await?;
-
-    let simple_mv_fragment_id = simple_mv_fragment.id();
-
-    // manual scale in m_simple materialize fragment
-    cluster
-        .reschedule_resolve_no_shuffle(format!("{simple_mv_fragment_id}:[{chosen_worker_b}:-1]",))
-        .await?;
-
-    // Since `m_simple` only has 1 fragment, and this fragment is a downstream of NO_SHUFFLE relation,
-    // in reality, `m_simple` does not have a fragment of its own.
-    // Therefore, any low-level modifications to this fragment will only be passed up to the highest level through the NO_SHUFFLE relationship and then passed back down.
-    // Hence, the parallelism of `m_simple` should still be equivalent to ADAPTIVE of 0 fragment.
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_simple'")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_join'")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    let hash_join_fragment = cluster
-        .locate_one_fragment(vec![identity_contains("hashJoin")])
-        .await?;
-
-    let hash_join_fragment_id = hash_join_fragment.id();
-
-    // manual scale in m_join materialize fragment
-    cluster
-        .reschedule_resolve_no_shuffle(format!("{hash_join_fragment_id}:[{chosen_worker_a}:-1]"))
-        .await?;
-
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_join'")
-        .await?
-        .assert_result_eq("CUSTOM");
-
-    let before_fragment_parallelism = session
-        .run("select fragment_id, parallelism from rw_fragments order by fragment_id;")
-        .await?;
-
-    cluster
-        .simple_restart_nodes(vec![select_worker.to_owned()])
-        .await;
-
-    sleep(Duration::from_secs(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE * 2,
-    ))
-    .await;
-
-    let after_fragment_parallelism = session
-        .run("select fragment_id, parallelism from rw_fragments order by fragment_id;")
-        .await?;
-
-    assert_eq!(before_fragment_parallelism, after_fragment_parallelism);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_compatibility_with_low_level_and_arrangement_backfill() -> Result<()> {
-    let config = Configuration::for_auto_parallelism(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE,
-        true,
-    );
-    let mut cluster = Cluster::start(config.clone()).await?;
-
-    // Keep one worker reserved for adding later.
-    let select_worker = "compute-2";
-    cluster
-        .simple_kill_nodes(vec![select_worker.to_owned()])
-        .await;
-
-    sleep(Duration::from_secs(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE * 2,
-    ))
-    .await;
-
-    let mut session = cluster.start_session();
-
-    session.run("create table t(v int);").await?;
-
-    // Streaming arrangement backfill
-    session
-        .run("SET streaming_use_arrangement_backfill = true;")
-        .await?;
-    session
-        .run("create materialized view m_simple as select * from t;")
-        .await?;
-
-    session
-        .run("select parallelism from table_parallelism")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    // Find the table materialize fragment
-    let table_mat_fragment = cluster
-        .locate_one_fragment(vec![
-            identity_contains("materialize"),
-            identity_contains("union"),
-        ])
-        .await?;
-
-    let mut all_workers = table_mat_fragment
-        .all_worker_count()
-        .into_keys()
-        .collect_vec();
-
-    let chosen_worker_a = all_workers.pop().unwrap();
-    let chosen_worker_b = all_workers.pop().unwrap();
-
-    let table_mat_fragment_id = table_mat_fragment.id();
-
-    // manual scale in table materialize fragment
-    cluster
-        .reschedule(format!("{table_mat_fragment_id}:[{chosen_worker_a}:-1]",))
-        .await?;
-
-    session
-        .run("select parallelism from table_parallelism")
-        .await?
-        .assert_result_eq("CUSTOM");
-
-    // Upstream changes should not affect downstream.
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_simple'")
-        .await?
-        .assert_result_eq("ADAPTIVE");
-
-    // Find the table fragment for materialized view
-    let simple_mv_fragment = cluster
-        .locate_one_fragment(vec![
-            identity_contains("materialize"),
-            identity_contains("StreamTableScan"),
-        ])
-        .await?;
-
-    let simple_mv_fragment_id = simple_mv_fragment.id();
-
-    // manual scale in m_simple materialize fragment
-    cluster
-        .reschedule_resolve_no_shuffle(format!("{simple_mv_fragment_id}:[{chosen_worker_b}:-1]",))
-        .await?;
-
-    // The downstream table fragment should be separate from the upstream table fragment.
-    session
-        .run("select parallelism from mview_parallelism where name = 'm_simple'")
-        .await?
-        .assert_result_eq("CUSTOM");
-
-    let before_fragment_parallelism = session
-        .run("select fragment_id, parallelism from rw_fragments order by fragment_id;")
-        .await?;
-
-    cluster
-        .simple_restart_nodes(vec![select_worker.to_owned()])
-        .await;
-
-    sleep(Duration::from_secs(
-        MAX_HEARTBEAT_INTERVAL_SECS_CONFIG_FOR_AUTO_SCALE * 2,
-    ))
-    .await;
-
-    let after_fragment_parallelism = session
-        .run("select fragment_id, parallelism from rw_fragments order by fragment_id;")
-        .await?;
-
-    assert_eq!(before_fragment_parallelism, after_fragment_parallelism);
 
     Ok(())
 }

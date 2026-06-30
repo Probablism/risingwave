@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,9 +26,7 @@ use risingwave_pb::hummock::hummock_version_delta::PbGroupDeltas;
 use risingwave_pb::hummock::*;
 use tracing::warn;
 
-use crate::change_log::{
-    ChangeLogDeltaCommon, EpochNewChangeLogCommon, TableChangeLog, TableChangeLogCommon,
-};
+use crate::change_log::{ChangeLogDeltaCommon, EpochNewChangeLogCommon, TableChangeLogCommon};
 use crate::compaction_group::StaticCompactionGroupId;
 use crate::compaction_group::hummock_version_ext::build_initial_compaction_group_levels;
 use crate::level::LevelsCommon;
@@ -39,6 +37,8 @@ use crate::{
     CompactionGroupId, FIRST_VERSION_ID, HummockEpoch, HummockObjectId, HummockSstableId,
     HummockSstableObjectId, HummockVersionId,
 };
+
+pub const MAX_HUMMOCK_VERSION_ID: HummockVersionId = HummockVersionId::new(i64::MAX as _);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HummockVersionStateTableInfo {
@@ -77,10 +77,10 @@ impl HummockVersionStateTableInfo {
             .collect()
     }
 
-    pub fn from_protobuf(state_table_info: &HashMap<u32, PbStateTableInfo>) -> Self {
+    pub fn from_protobuf(state_table_info: &HashMap<TableId, PbStateTableInfo>) -> Self {
         let state_table_info = state_table_info
             .iter()
-            .map(|(table_id, info)| (TableId::new(*table_id), *info))
+            .map(|(table_id, info)| (*table_id, *info))
             .collect();
         let compaction_group_member_tables =
             Self::build_compaction_group_member_tables(&state_table_info);
@@ -90,11 +90,13 @@ impl HummockVersionStateTableInfo {
         }
     }
 
-    pub fn to_protobuf(&self) -> HashMap<u32, PbStateTableInfo> {
-        self.state_table_info
-            .iter()
-            .map(|(table_id, info)| (table_id.table_id, *info))
-            .collect()
+    pub fn from_protobuf_owned(state_table_info: HashMap<TableId, PbStateTableInfo>) -> Self {
+        let compaction_group_member_tables =
+            Self::build_compaction_group_member_tables(&state_table_info);
+        Self {
+            state_table_info,
+            compaction_group_member_tables,
+        }
     }
 
     pub fn apply_delta(
@@ -131,7 +133,7 @@ impl HummockVersionStateTableInfo {
                 assert!(changed_table.insert(*table_id, Some(prev_info)).is_none());
             } else {
                 warn!(
-                    table_id = table_id.table_id,
+                    %table_id,
                     "table to remove does not exist"
                 );
             }
@@ -150,7 +152,7 @@ impl HummockVersionStateTableInfo {
                     assert!(
                         new_info.committed_epoch >= prev_info.committed_epoch,
                         "state table info regress. table id: {}, prev_info: {:?}, new_info: {:?}",
-                        table_id.table_id,
+                        table_id,
                         prev_info,
                         new_info
                     );
@@ -227,6 +229,7 @@ pub struct HummockVersionCommon<T, L = T> {
     #[deprecated]
     pub(crate) max_committed_epoch: u64,
     pub table_watermarks: HashMap<TableId, Arc<TableWatermarks>>,
+    #[deprecated]
     pub table_change_log: HashMap<TableId, TableChangeLogCommon<L>>,
     pub state_table_info: HummockVersionStateTableInfo,
     pub vector_indexes: HashMap<TableId, VectorIndex>,
@@ -264,7 +267,20 @@ where
     }
 }
 
+impl<T> HummockVersionCommon<T>
+where
+    T: From<PbSstableInfo>,
+    PbSstableInfo: for<'a> From<&'a T>,
+{
+    /// Convert an owned `PbHummockVersion` deserialized from persisted state to `HummockVersion`,
+    /// moving data instead of cloning for better performance on large checkpoints.
+    pub fn from_persisted_protobuf_owned(pb_version: PbHummockVersion) -> Self {
+        pb_version.into()
+    }
+}
+
 impl HummockVersion {
+    #[expect(deprecated)]
     pub fn estimated_encode_len(&self) -> usize {
         self.levels.len() * size_of::<CompactionGroupId>()
             + self
@@ -303,33 +319,25 @@ where
     fn from(pb_version: &PbHummockVersion) -> Self {
         #[expect(deprecated)]
         Self {
-            id: HummockVersionId(pb_version.id),
+            id: pb_version.id,
             levels: pb_version
                 .levels
                 .iter()
-                .map(|(group_id, levels)| {
-                    (*group_id as CompactionGroupId, LevelsCommon::from(levels))
-                })
+                .map(|(group_id, levels)| (*group_id, LevelsCommon::from(levels)))
                 .collect(),
             max_committed_epoch: pb_version.max_committed_epoch,
             table_watermarks: pb_version
                 .table_watermarks
                 .iter()
                 .map(|(table_id, table_watermark)| {
-                    (
-                        TableId::new(*table_id),
-                        Arc::new(TableWatermarks::from(table_watermark)),
-                    )
+                    (*table_id, Arc::new(TableWatermarks::from(table_watermark)))
                 })
                 .collect(),
             table_change_log: pb_version
                 .table_change_logs
                 .iter()
                 .map(|(table_id, change_log)| {
-                    (
-                        TableId::new(*table_id),
-                        TableChangeLogCommon::from_protobuf(change_log),
-                    )
+                    (*table_id, TableChangeLogCommon::from_protobuf(change_log))
                 })
                 .collect(),
             state_table_info: HummockVersionStateTableInfo::from_protobuf(
@@ -338,7 +346,50 @@ where
             vector_indexes: pb_version
                 .vector_indexes
                 .iter()
-                .map(|(table_id, index)| (table_id.into(), index.clone().into()))
+                .map(|(table_id, index)| (*table_id, index.clone().into()))
+                .collect(),
+        }
+    }
+}
+
+impl<T> From<PbHummockVersion> for HummockVersionCommon<T>
+where
+    T: From<PbSstableInfo>,
+{
+    fn from(pb_version: PbHummockVersion) -> Self {
+        #[expect(deprecated)]
+        Self {
+            id: pb_version.id,
+            levels: pb_version
+                .levels
+                .into_iter()
+                .map(|(group_id, levels)| (group_id, LevelsCommon::from(levels)))
+                .collect(),
+            max_committed_epoch: pb_version.max_committed_epoch,
+            table_watermarks: pb_version
+                .table_watermarks
+                .into_iter()
+                .map(|(table_id, table_watermark)| {
+                    (table_id, Arc::new(TableWatermarks::from(table_watermark)))
+                })
+                .collect(),
+            table_change_log: pb_version
+                .table_change_logs
+                .into_iter()
+                .map(|(table_id, change_log)| {
+                    (
+                        table_id,
+                        TableChangeLogCommon::from_protobuf_owned(change_log),
+                    )
+                })
+                .collect(),
+            state_table_info: HummockVersionStateTableInfo::from_protobuf_owned(
+                pb_version.state_table_info,
+            ),
+            vector_indexes: pb_version
+                .vector_indexes
+                .into_iter()
+                .map(|(table_id, index)| (table_id, index.into()))
                 .collect(),
         }
     }
@@ -351,28 +402,28 @@ where
     fn from(version: &HummockVersionCommon<T>) -> Self {
         #[expect(deprecated)]
         Self {
-            id: version.id.0,
+            id: version.id,
             levels: version
                 .levels
                 .iter()
-                .map(|(group_id, levels)| (*group_id as _, levels.into()))
+                .map(|(group_id, levels)| (*group_id, levels.into()))
                 .collect(),
             max_committed_epoch: version.max_committed_epoch,
             table_watermarks: version
                 .table_watermarks
                 .iter()
-                .map(|(table_id, watermark)| (table_id.table_id, watermark.as_ref().into()))
+                .map(|(table_id, watermark)| (*table_id, watermark.as_ref().into()))
                 .collect(),
             table_change_logs: version
                 .table_change_log
                 .iter()
-                .map(|(table_id, change_log)| (table_id.table_id, change_log.to_protobuf()))
+                .map(|(table_id, change_log)| (*table_id, change_log.to_protobuf()))
                 .collect(),
-            state_table_info: version.state_table_info.to_protobuf(),
+            state_table_info: version.state_table_info.state_table_info.clone(),
             vector_indexes: version
                 .vector_indexes
                 .iter()
-                .map(|(table_id, index)| (table_id.table_id, index.clone().into()))
+                .map(|(table_id, index)| (*table_id, index.clone().into()))
                 .collect(),
         }
     }
@@ -386,28 +437,28 @@ where
     fn from(version: HummockVersionCommon<T>) -> Self {
         #[expect(deprecated)]
         Self {
-            id: version.id.0,
+            id: version.id,
             levels: version
                 .levels
                 .into_iter()
-                .map(|(group_id, levels)| (group_id as _, levels.into()))
+                .map(|(group_id, levels)| (group_id, levels.into()))
                 .collect(),
             max_committed_epoch: version.max_committed_epoch,
             table_watermarks: version
                 .table_watermarks
                 .into_iter()
-                .map(|(table_id, watermark)| (table_id.table_id, watermark.as_ref().into()))
+                .map(|(table_id, watermark)| (table_id, watermark.as_ref().into()))
                 .collect(),
             table_change_logs: version
                 .table_change_log
                 .into_iter()
-                .map(|(table_id, change_log)| (table_id.table_id, change_log.to_protobuf()))
+                .map(|(table_id, change_log)| (table_id, change_log.to_protobuf()))
                 .collect(),
-            state_table_info: version.state_table_info.to_protobuf(),
+            state_table_info: version.state_table_info.state_table_info.clone(),
             vector_indexes: version
                 .vector_indexes
                 .into_iter()
-                .map(|(table_id, index)| (table_id.table_id, index.into()))
+                .map(|(table_id, index)| (table_id, index.into()))
                 .collect(),
         }
     }
@@ -415,7 +466,7 @@ where
 
 impl HummockVersion {
     pub fn next_version_id(&self) -> HummockVersionId {
-        self.id.next()
+        self.id + 1
     }
 
     pub fn need_fill_backward_compatible_state_table_info_delta(&self) -> bool {
@@ -440,7 +491,7 @@ impl HummockVersion {
                     delta
                         .state_table_info_delta
                         .insert(
-                            TableId::new(*table_id),
+                            (*table_id).into(),
                             StateTableInfoDelta {
                                 committed_epoch: self.max_committed_epoch,
                                 compaction_group_id: *cg_id,
@@ -492,29 +543,6 @@ impl HummockVersion {
             state_table_info_delta: Default::default(),
             vector_index_delta: Default::default(),
         }
-    }
-
-    pub fn split_change_log(mut self) -> (LocalHummockVersion, HashMap<TableId, TableChangeLog>) {
-        let table_change_log = {
-            let mut table_change_log = HashMap::new();
-            for (table_id, log) in &mut self.table_change_log {
-                let change_log_iter =
-                    log.change_log_iter_mut()
-                        .map(|item| EpochNewChangeLogCommon {
-                            new_value: std::mem::take(&mut item.new_value),
-                            old_value: std::mem::take(&mut item.old_value),
-                            non_checkpoint_epochs: item.non_checkpoint_epochs.clone(),
-                            checkpoint_epoch: item.checkpoint_epoch,
-                        });
-                table_change_log.insert(*table_id, TableChangeLogCommon::new(change_log_iter));
-            }
-
-            table_change_log
-        };
-
-        let local_version = LocalHummockVersion::from(self);
-
-        (local_version, table_change_log)
     }
 }
 
@@ -574,6 +602,18 @@ where
     }
 }
 
+impl<T> HummockVersionDeltaCommon<T>
+where
+    T: From<PbSstableInfo>,
+    PbSstableInfo: for<'a> From<&'a T>,
+{
+    /// Convert an owned `PbHummockVersionDelta` deserialized from persisted state to
+    /// `HummockVersionDelta`, moving data instead of cloning.
+    pub fn from_persisted_protobuf_owned(delta: PbHummockVersionDelta) -> Self {
+        delta.into()
+    }
+}
+
 pub trait SstableIdReader {
     fn sst_id(&self) -> HummockSstableId;
 }
@@ -600,6 +640,7 @@ where
         match HummockObjectId::Sstable(0.into()) {
             HummockObjectId::Sstable(_) => {}
             HummockObjectId::VectorFile(_) => {}
+            HummockObjectId::HnswGraphFile(_) => {}
         };
         self.newly_added_sst_infos(exclude_table_change_log)
             .map(|sst| HummockObjectId::Sstable(sst.object_id()))
@@ -644,7 +685,8 @@ impl<T> HummockVersionDeltaCommon<T> {
                         }) => Some(inserted_table_infos.iter()),
                         GroupDeltaCommon::GroupConstruct(_)
                         | GroupDeltaCommon::GroupDestroy(_)
-                        | GroupDeltaCommon::GroupMerge(_) => None,
+                        | GroupDeltaCommon::GroupMerge(_)
+                        | GroupDeltaCommon::PruneTableIdsFromSsts(_) => None,
                     };
                     sst_slice.into_iter().flatten()
                 })
@@ -677,38 +719,27 @@ where
     fn from(pb_version_delta: &PbHummockVersionDelta) -> Self {
         #[expect(deprecated)]
         Self {
-            id: HummockVersionId(pb_version_delta.id),
-            prev_id: HummockVersionId(pb_version_delta.prev_id),
+            id: pb_version_delta.id,
+            prev_id: pb_version_delta.prev_id,
             group_deltas: pb_version_delta
                 .group_deltas
                 .iter()
-                .map(|(group_id, deltas)| {
-                    (
-                        *group_id as CompactionGroupId,
-                        GroupDeltasCommon::from(deltas),
-                    )
-                })
+                .map(|(group_id, deltas)| (*group_id, GroupDeltasCommon::from(deltas)))
                 .collect(),
             max_committed_epoch: pb_version_delta.max_committed_epoch,
             trivial_move: pb_version_delta.trivial_move,
             new_table_watermarks: pb_version_delta
                 .new_table_watermarks
                 .iter()
-                .map(|(table_id, watermarks)| {
-                    (TableId::new(*table_id), TableWatermarks::from(watermarks))
-                })
+                .map(|(table_id, watermarks)| (*table_id, TableWatermarks::from(watermarks)))
                 .collect(),
-            removed_table_ids: pb_version_delta
-                .removed_table_ids
-                .iter()
-                .map(|table_id| TableId::new(*table_id))
-                .collect(),
+            removed_table_ids: pb_version_delta.removed_table_ids.iter().copied().collect(),
             change_log_delta: pb_version_delta
                 .change_log_delta
                 .iter()
                 .map(|(table_id, log_delta)| {
                     (
-                        TableId::new(*table_id),
+                        *table_id,
                         ChangeLogDeltaCommon {
                             truncate_epoch: log_delta.truncate_epoch,
                             new_log: log_delta.new_log.as_ref().unwrap().into(),
@@ -720,12 +751,12 @@ where
             state_table_info_delta: pb_version_delta
                 .state_table_info_delta
                 .iter()
-                .map(|(table_id, delta)| (TableId::new(*table_id), *delta))
+                .map(|(table_id, delta)| (*table_id, *delta))
                 .collect(),
             vector_index_delta: pb_version_delta
                 .vector_index_delta
                 .iter()
-                .map(|(table_id, delta)| (TableId::new(*table_id), delta.clone().into()))
+                .map(|(table_id, delta)| (*table_id, delta.clone().into()))
                 .collect(),
         }
     }
@@ -738,39 +769,31 @@ where
     fn from(version_delta: &HummockVersionDeltaCommon<T>) -> Self {
         #[expect(deprecated)]
         Self {
-            id: version_delta.id.0,
-            prev_id: version_delta.prev_id.0,
+            id: version_delta.id,
+            prev_id: version_delta.prev_id,
             group_deltas: version_delta
                 .group_deltas
                 .iter()
-                .map(|(group_id, deltas)| (*group_id as _, deltas.into()))
+                .map(|(group_id, deltas)| (*group_id, deltas.into()))
                 .collect(),
             max_committed_epoch: version_delta.max_committed_epoch,
             trivial_move: version_delta.trivial_move,
             new_table_watermarks: version_delta
                 .new_table_watermarks
                 .iter()
-                .map(|(table_id, watermarks)| (table_id.table_id, watermarks.into()))
+                .map(|(table_id, watermarks)| (*table_id, watermarks.into()))
                 .collect(),
-            removed_table_ids: version_delta
-                .removed_table_ids
-                .iter()
-                .map(|table_id| table_id.table_id)
-                .collect(),
+            removed_table_ids: version_delta.removed_table_ids.iter().copied().collect(),
             change_log_delta: version_delta
                 .change_log_delta
                 .iter()
-                .map(|(table_id, log_delta)| (table_id.table_id, log_delta.into()))
+                .map(|(table_id, log_delta)| (*table_id, log_delta.into()))
                 .collect(),
-            state_table_info_delta: version_delta
-                .state_table_info_delta
-                .iter()
-                .map(|(table_id, delta)| (table_id.table_id, *delta))
-                .collect(),
+            state_table_info_delta: version_delta.state_table_info_delta.clone(),
             vector_index_delta: version_delta
                 .vector_index_delta
                 .iter()
-                .map(|(table_id, delta)| (table_id.table_id, delta.clone().into()))
+                .map(|(table_id, delta)| (*table_id, delta.clone().into()))
                 .collect(),
         }
     }
@@ -783,39 +806,31 @@ where
     fn from(version_delta: HummockVersionDeltaCommon<T>) -> Self {
         #[expect(deprecated)]
         Self {
-            id: version_delta.id.0,
-            prev_id: version_delta.prev_id.0,
+            id: version_delta.id,
+            prev_id: version_delta.prev_id,
             group_deltas: version_delta
                 .group_deltas
                 .into_iter()
-                .map(|(group_id, deltas)| (group_id as _, deltas.into()))
+                .map(|(group_id, deltas)| (group_id, deltas.into()))
                 .collect(),
             max_committed_epoch: version_delta.max_committed_epoch,
             trivial_move: version_delta.trivial_move,
             new_table_watermarks: version_delta
                 .new_table_watermarks
                 .into_iter()
-                .map(|(table_id, watermarks)| (table_id.table_id, watermarks.into()))
+                .map(|(table_id, watermarks)| (table_id, watermarks.into()))
                 .collect(),
-            removed_table_ids: version_delta
-                .removed_table_ids
-                .into_iter()
-                .map(|table_id| table_id.table_id)
-                .collect(),
+            removed_table_ids: version_delta.removed_table_ids.into_iter().collect(),
             change_log_delta: version_delta
                 .change_log_delta
                 .into_iter()
-                .map(|(table_id, log_delta)| (table_id.table_id, log_delta.into()))
+                .map(|(table_id, log_delta)| (table_id, log_delta.into()))
                 .collect(),
-            state_table_info_delta: version_delta
-                .state_table_info_delta
-                .into_iter()
-                .map(|(table_id, delta)| (table_id.table_id, delta))
-                .collect(),
+            state_table_info_delta: version_delta.state_table_info_delta,
             vector_index_delta: version_delta
                 .vector_index_delta
                 .into_iter()
-                .map(|(table_id, delta)| (table_id.table_id, delta.into()))
+                .map(|(table_id, delta)| (table_id, delta.into()))
                 .collect(),
         }
     }
@@ -828,47 +843,31 @@ where
     fn from(pb_version_delta: PbHummockVersionDelta) -> Self {
         #[expect(deprecated)]
         Self {
-            id: HummockVersionId(pb_version_delta.id),
-            prev_id: HummockVersionId(pb_version_delta.prev_id),
+            id: pb_version_delta.id,
+            prev_id: pb_version_delta.prev_id,
             group_deltas: pb_version_delta
                 .group_deltas
                 .into_iter()
-                .map(|(group_id, deltas)| (group_id as CompactionGroupId, deltas.into()))
+                .map(|(group_id, deltas)| (group_id, deltas.into()))
                 .collect(),
             max_committed_epoch: pb_version_delta.max_committed_epoch,
             trivial_move: pb_version_delta.trivial_move,
             new_table_watermarks: pb_version_delta
                 .new_table_watermarks
                 .into_iter()
-                .map(|(table_id, watermarks)| (TableId::new(table_id), watermarks.into()))
+                .map(|(table_id, watermarks)| (table_id, watermarks.into()))
                 .collect(),
-            removed_table_ids: pb_version_delta
-                .removed_table_ids
-                .into_iter()
-                .map(TableId::new)
-                .collect(),
+            removed_table_ids: pb_version_delta.removed_table_ids.into_iter().collect(),
             change_log_delta: pb_version_delta
                 .change_log_delta
-                .iter()
-                .map(|(table_id, log_delta)| {
-                    (
-                        TableId::new(*table_id),
-                        ChangeLogDeltaCommon {
-                            new_log: log_delta.new_log.clone().unwrap().into(),
-                            truncate_epoch: log_delta.truncate_epoch,
-                        },
-                    )
-                })
+                .into_iter()
+                .map(|(table_id, log_delta)| (table_id, log_delta.into()))
                 .collect(),
-            state_table_info_delta: pb_version_delta
-                .state_table_info_delta
-                .iter()
-                .map(|(table_id, delta)| (TableId::new(*table_id), *delta))
-                .collect(),
+            state_table_info_delta: pb_version_delta.state_table_info_delta,
             vector_index_delta: pb_version_delta
                 .vector_index_delta
                 .into_iter()
-                .map(|(table_id, delta)| (TableId::new(table_id), delta.into()))
+                .map(|(table_id, delta)| (table_id, delta.into()))
                 .collect(),
         }
     }
@@ -909,10 +908,7 @@ where
             level_idx: pb_intra_level_delta.level_idx,
             l0_sub_level_id: pb_intra_level_delta.l0_sub_level_id,
             removed_table_ids: HashSet::from_iter(
-                pb_intra_level_delta
-                    .removed_table_ids
-                    .iter()
-                    .map(|sst_id| (*sst_id).into()),
+                pb_intra_level_delta.removed_table_ids.iter().copied(),
             ),
             inserted_table_infos: pb_intra_level_delta
                 .inserted_table_infos
@@ -933,11 +929,7 @@ where
         Self {
             level_idx: intra_level_delta.level_idx,
             l0_sub_level_id: intra_level_delta.l0_sub_level_id,
-            removed_table_ids: intra_level_delta
-                .removed_table_ids
-                .into_iter()
-                .map(|sst_id| sst_id.inner())
-                .collect(),
+            removed_table_ids: intra_level_delta.removed_table_ids.into_iter().collect(),
             inserted_table_infos: intra_level_delta
                 .inserted_table_infos
                 .into_iter()
@@ -960,7 +952,7 @@ where
             removed_table_ids: intra_level_delta
                 .removed_table_ids
                 .iter()
-                .map(|sst_id| sst_id.inner())
+                .copied()
                 .collect(),
             inserted_table_infos: intra_level_delta
                 .inserted_table_infos
@@ -982,10 +974,7 @@ where
             level_idx: pb_intra_level_delta.level_idx,
             l0_sub_level_id: pb_intra_level_delta.l0_sub_level_id,
             removed_table_ids: HashSet::from_iter(
-                pb_intra_level_delta
-                    .removed_table_ids
-                    .iter()
-                    .map(|sst_id| (*sst_id).into()),
+                pb_intra_level_delta.removed_table_ids.iter().copied(),
             ),
             inserted_table_infos: pb_intra_level_delta
                 .inserted_table_infos
@@ -1025,6 +1014,10 @@ pub enum GroupDeltaCommon<T> {
     GroupConstruct(Box<PbGroupConstruct>),
     GroupDestroy(PbGroupDestroy),
     GroupMerge(PbGroupMerge),
+    /// Prunes table ids from SST metadata.
+    ///
+    /// Serialized as protobuf `truncate_tables` for compatibility.
+    PruneTableIdsFromSsts(HashSet<TableId>),
 }
 
 pub type GroupDelta = GroupDeltaCommon<SstableInfo>;
@@ -1054,6 +1047,12 @@ where
                     .map(T::from)
                     .collect(),
             ),
+            Some(PbDeltaType::TruncateTables(pb_truncate_tables)) => {
+                GroupDeltaCommon::PruneTableIdsFromSsts(
+                    pb_truncate_tables.table_ids.into_iter().collect(),
+                )
+            }
+
             None => panic!("delta_type is not set"),
         }
     }
@@ -1085,6 +1084,11 @@ where
                         .collect(),
                 })),
             },
+            GroupDeltaCommon::PruneTableIdsFromSsts(table_ids) => PbGroupDelta {
+                delta_type: Some(PbDeltaType::TruncateTables(PbTruncateTables {
+                    table_ids: table_ids.iter().copied().collect(),
+                })),
+            },
         }
     }
 }
@@ -1110,6 +1114,11 @@ where
             GroupDeltaCommon::NewL0SubLevel(new_sub_level) => PbGroupDelta {
                 delta_type: Some(PbDeltaType::NewL0SubLevel(PbNewL0SubLevel {
                     inserted_table_infos: new_sub_level.iter().map(PbSstableInfo::from).collect(),
+                })),
+            },
+            GroupDeltaCommon::PruneTableIdsFromSsts(table_ids) => PbGroupDelta {
+                delta_type: Some(PbDeltaType::TruncateTables(PbTruncateTables {
+                    table_ids: table_ids.iter().copied().collect(),
                 })),
             },
         }
@@ -1141,6 +1150,11 @@ where
                     .map(T::from)
                     .collect(),
             ),
+            Some(PbDeltaType::TruncateTables(pb_truncate_tables)) => {
+                GroupDeltaCommon::PruneTableIdsFromSsts(
+                    pb_truncate_tables.table_ids.iter().copied().collect(),
+                )
+            }
             None => panic!("delta_type is not set"),
         }
     }
@@ -1273,22 +1287,7 @@ impl From<HummockVersion> for LocalHummockVersion {
             levels: version.levels,
             max_committed_epoch: version.max_committed_epoch,
             table_watermarks: version.table_watermarks,
-            table_change_log: version
-                .table_change_log
-                .into_iter()
-                .map(|(k, v)| {
-                    let epoch_new_change_logs: Vec<EpochNewChangeLogCommon<()>> = v
-                        .change_log_into_iter()
-                        .map(|epoch_new_change_log| EpochNewChangeLogCommon {
-                            new_value: Vec::new(),
-                            old_value: Vec::new(),
-                            non_checkpoint_epochs: epoch_new_change_log.non_checkpoint_epochs,
-                            checkpoint_epoch: epoch_new_change_log.checkpoint_epoch,
-                        })
-                        .collect();
-                    (k, TableChangeLogCommon::new(epoch_new_change_logs))
-                })
-                .collect(),
+            table_change_log: HashMap::default(),
             state_table_info: version.state_table_info,
             vector_indexes: version.vector_indexes,
         }

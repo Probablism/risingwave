@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@ use educe::Educe;
 
 use super::generic::GenericPlanNode;
 use super::*;
-use crate::optimizer::property::{Distribution, WatermarkColumns};
+use crate::optimizer::property::{Distribution, StreamKind, WatermarkColumns};
 
 /// No extra fields for logical plan nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -51,9 +51,9 @@ pub struct StreamExtra {
     /// Common fields for physical plan nodes.
     physical: PhysicalCommonExtra,
 
-    /// The append-only property of the `PlanNode`'s output is a stream-only property. Append-only
-    /// means the stream contains only insert operation.
-    append_only: bool,
+    /// Whether the `PlanNode`'s output is append-only, retract, or upsert.
+    stream_kind: StreamKind,
+
     /// Whether the output is emitted on window close.
     emit_on_window_close: bool,
     /// The watermark column indices of the `PlanNode`'s output. There could be watermark output from
@@ -79,9 +79,20 @@ pub struct BatchExtra {
     /// Common fields for physical plan nodes.
     physical: PhysicalCommonExtra,
 
-    /// The order property of the `PlanNode`'s output, store an `&Order::any()` here will not affect
-    /// correctness, but insert unnecessary sort in plan
-    order: Order,
+    /// Equivalent order properties of the `PlanNode`'s output.
+    ///
+    /// The first item is canonical and returned by `order()`. Additional items represent
+    /// equivalent orders that can also satisfy required order checks.
+    ///
+    /// Example (`BatchSeqScan`):
+    /// - Base table order: `(a, b, c, d)`.
+    /// - Scan range fixes `a = const` and `b = const` (`eq_prefix_len = 2`).
+    /// - The scan can provide these equivalent orders:
+    ///   `(a, b, c, d)`, `(b, c, d)`, `(c, d)`.
+    ///
+    /// This lets optimization rules avoid unnecessary `BatchSort` when required order is a suffix
+    /// after fixed equality prefixes.
+    orders: Vec<Order>,
 }
 
 impl GetPhysicalCommon for BatchExtra {
@@ -159,8 +170,8 @@ where
 }
 
 impl stream::StreamPlanNodeMetadata for PlanBase<Stream> {
-    fn append_only(&self) -> bool {
-        self.extra.append_only
+    fn stream_kind(&self) -> StreamKind {
+        self.extra.stream_kind
     }
 
     fn emit_on_window_close(&self) -> bool {
@@ -178,7 +189,14 @@ impl stream::StreamPlanNodeMetadata for PlanBase<Stream> {
 
 impl batch::BatchPlanNodeMetadata for PlanBase<Batch> {
     fn order(&self) -> &Order {
-        &self.extra.order
+        self.extra
+            .orders
+            .first()
+            .expect("batch plan node should always have at least one order")
+    }
+
+    fn orders(&self) -> Vec<Order> {
+        self.extra.orders.clone()
     }
 }
 
@@ -225,7 +243,7 @@ impl PlanBase<Stream> {
         stream_key: Option<Vec<usize>>,
         functional_dependency: FunctionalDependencySet,
         dist: Distribution,
-        append_only: bool,
+        stream_kind: StreamKind,
         emit_on_window_close: bool,
         watermark_columns: WatermarkColumns,
         columns_monotonicity: MonotonicityMap,
@@ -239,7 +257,7 @@ impl PlanBase<Stream> {
             functional_dependency,
             extra: StreamExtra {
                 physical: PhysicalCommonExtra { dist },
-                append_only,
+                stream_kind,
                 emit_on_window_close,
                 watermark_columns,
                 columns_monotonicity,
@@ -250,7 +268,7 @@ impl PlanBase<Stream> {
     pub fn new_stream_with_core(
         core: &impl GenericPlanNode,
         dist: Distribution,
-        append_only: bool,
+        stream_kind: StreamKind,
         emit_on_window_close: bool,
         watermark_columns: WatermarkColumns,
         columns_monotonicity: MonotonicityMap,
@@ -261,7 +279,7 @@ impl PlanBase<Stream> {
             core.stream_key(),
             core.functional_dependency(),
             dist,
-            append_only,
+            stream_kind,
             emit_on_window_close,
             watermark_columns,
             columns_monotonicity,
@@ -276,6 +294,19 @@ impl PlanBase<Batch> {
         dist: Distribution,
         order: Order,
     ) -> Self {
+        Self::new_batch_with_orders(ctx, schema, dist, vec![order])
+    }
+
+    pub fn new_batch_with_orders(
+        ctx: OptimizerContextRef,
+        schema: Schema,
+        dist: Distribution,
+        orders: Vec<Order>,
+    ) -> Self {
+        assert!(
+            !orders.is_empty(),
+            "batch plan node should always have at least one order"
+        );
         let id = ctx.next_plan_node_id();
         let functional_dependency = FunctionalDependencySet::new(schema.len());
         Self {
@@ -286,7 +317,7 @@ impl PlanBase<Batch> {
             functional_dependency,
             extra: BatchExtra {
                 physical: PhysicalCommonExtra { dist },
-                order,
+                orders,
             },
         }
     }
@@ -297,6 +328,14 @@ impl PlanBase<Batch> {
         order: Order,
     ) -> Self {
         Self::new_batch(core.ctx(), core.schema(), dist, order)
+    }
+
+    pub fn new_batch_with_core_and_orders(
+        core: &impl GenericPlanNode,
+        dist: Distribution,
+        orders: Vec<Order>,
+    ) -> Self {
+        Self::new_batch_with_orders(core.ctx(), core.schema(), dist, orders)
     }
 }
 

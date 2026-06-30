@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,10 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 #![feature(coroutines)]
 #![feature(proc_macro_hygiene)]
-#![feature(stmt_expr_attributes)]
-#![feature(let_chains)]
 #![recursion_limit = "256"]
 
 use core::str::FromStr;
@@ -64,7 +63,6 @@ use risingwave_connector::source::{
 };
 use risingwave_stream::executor::test_utils::prelude::ColumnDesc;
 use risingwave_stream::executor::{Barrier, Message, MessageStreamItem, StreamExecutorError};
-use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Deserializer};
 use thiserror_ext::AsReport;
 use tokio::sync::oneshot::Sender;
@@ -111,6 +109,7 @@ impl LogReader for MockRangeLogReader {
                                 is_checkpoint: true,
                                 new_vnode_bitmap: None,
                                 is_stop: false,
+                                schema_change: None,
                             },
                         ))
                     }
@@ -206,7 +205,7 @@ impl ThroughputMetric {
     pub async fn print_throughput(self) {
         self.stop_tx.send(()).unwrap();
         let throughput_sum_vec = self.vec_rx.await.unwrap();
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         let throughput_vec = throughput_sum_vec
             .iter()
             .zip(throughput_sum_vec.iter().skip(1))
@@ -380,17 +379,10 @@ async fn consume_log_stream<S: Sink>(
     sink: S,
     mut log_reader: MockRangeLogReader,
     mut sink_writer_param: SinkWriterParam,
-) -> Result<(), String>
-where
-    <S as risingwave_connector::sink::Sink>::Coordinator: std::marker::Send,
-    <S as risingwave_connector::sink::Sink>::Coordinator: 'static,
-{
-    if let Ok(coordinator) = sink
-        .new_coordinator(DatabaseConnection::Disconnected, None)
-        .await
-    {
+) -> Result<(), String> {
+    if let Ok(coordinator) = sink.new_coordinator(None).await {
         sink_writer_param.meta_client = Some(SinkMetaClient::MockMetaClient(MockMetaClient::new(
-            Box::new(coordinator),
+            coordinator,
         )));
         sink_writer_param.vnode_bitmap = Some(Bitmap::ones(1));
     }
@@ -402,10 +394,10 @@ where
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[expect(dead_code)]
 struct TableSchemaFromYml {
     table_name: String,
-    pk_indices: Vec<usize>,
+    pk_indices: Option<Vec<usize>>,
     columns: Vec<ColumnDescFromYml>,
 }
 
@@ -542,7 +534,7 @@ async fn main() {
 
         let connector = properties.get("connector").unwrap().clone();
         let format_desc = mock_from_legacy_type(
-            &connector.clone(),
+            &connector,
             properties.get("type").unwrap_or(&"append-only".to_owned()),
         )
         .unwrap();
@@ -553,6 +545,7 @@ async fn main() {
             columns: table_schema.get_sink_schema(),
             downstream_pk: table_schema.pk_indices,
             sink_type: SinkType::AppendOnly,
+            ignore_delete: false,
             format_desc,
             db_name: "not_need_set".to_owned(),
             sink_from_name: "not_need_set".to_owned(),

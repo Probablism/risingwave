@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -60,7 +60,7 @@ impl<R: Rng> SqlGenerator<'_, R> {
     }
 
     /// We do custom generation for the `OVERLAY` function call.
-    /// See: [`https://github.com/risingwavelabs/risingwave/issues/10695`] for rationale.
+    /// See: `https://github.com/risingwavelabs/risingwave/issues/10695` for rationale.
     fn gen_overlay(&mut self, context: SqlGeneratorContext) -> Expr {
         let expr = Box::new(self.gen_expr(&DataType::Varchar, context));
         let new_substring = Box::new(self.gen_expr(&DataType::Varchar, context));
@@ -172,7 +172,8 @@ impl<R: Rng> SqlGenerator<'_, R> {
 }
 
 fn make_unary_op(func: ExprType, expr: &Expr) -> Option<Expr> {
-    use {ExprType as E, UnaryOperator as U};
+    use ExprType as E;
+    use UnaryOperator as U;
     let unary_op = match func {
         E::Neg => U::Minus,
         E::Not => U::Not,
@@ -267,7 +268,8 @@ pub fn make_simple_func(func_name: &str, exprs: &[Expr]) -> Function {
 }
 
 fn make_bin_op(func: ExprType, exprs: &[Expr]) -> Option<Expr> {
-    use {BinaryOperator as B, ExprType as E};
+    use BinaryOperator as B;
+    use ExprType as E;
     let bin_op = match func {
         E::Add => B::Plus,
         E::Subtract => B::Minus,

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use risingwave_pb::id::TypedId;
 
 use super::{
     DataType, Date, Decimal, F32, F64, Fields, Int256, Interval, JsonbRef, JsonbVal, Serial,
@@ -120,7 +121,7 @@ where
     T: WithDataType,
 {
     fn default_data_type() -> DataType {
-        DataType::List(Box::new(T::default_data_type()))
+        DataType::list(T::default_data_type())
     }
 }
 
@@ -129,7 +130,7 @@ where
     T: WithDataType,
 {
     fn default_data_type() -> DataType {
-        DataType::List(Box::new(T::default_data_type()))
+        DataType::list(T::default_data_type())
     }
 }
 
@@ -139,5 +140,17 @@ where
 {
     fn default_data_type() -> DataType {
         DataType::Struct(StructType::new(T::fields()))
+    }
+}
+
+impl<const N: usize> WithDataType for TypedId<N, u32> {
+    fn default_data_type() -> DataType {
+        DataType::Int32
+    }
+}
+
+impl<const N: usize> WithDataType for TypedId<N, u64> {
+    fn default_data_type() -> DataType {
+        DataType::Int64
     }
 }

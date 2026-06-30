@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,8 @@ use super::*;
 use crate::executor::project::ProjectExecutor;
 
 pub struct ProjectExecutorBuilder;
+
+impl_stream_node_body!(Project(ProjectNode) => ProjectExecutorBuilder);
 
 impl ExecutorBuilder for ProjectExecutorBuilder {
     type Node = ProjectNode;

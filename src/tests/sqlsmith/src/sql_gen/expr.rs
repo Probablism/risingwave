@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -115,7 +115,8 @@ impl<R: Rng> SqlGenerator<'_, R> {
                 .data_type
                 .clone(),
             _ => {
-                use {DataType as S, DataTypeName as T};
+                use DataType as S;
+                use DataTypeName as T;
                 let mut candidate_ret_types = vec![
                     T::Boolean,
                     T::Int16,
@@ -160,7 +161,7 @@ impl<R: Rng> SqlGenerator<'_, R> {
     }
 
     pub(crate) fn gen_list_data_type(&mut self, depth: usize) -> DataType {
-        DataType::List(Box::new(self.gen_data_type_inner(depth)))
+        DataType::list(self.gen_data_type_inner(depth))
     }
 
     fn gen_struct_data_type(&mut self, depth: usize) -> DataType {

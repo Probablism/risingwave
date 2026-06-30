@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ use std::cmp::max;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,6 +94,10 @@ pub struct Configuration {
 
     /// Resource groups for compute nodes.
     pub compute_resource_groups: HashMap<usize, String>,
+
+    /// Roles for compute nodes (1-indexed). If not set, defaults to "both".
+    /// Values: "serving", "streaming", "both".
+    pub compute_node_roles: HashMap<usize, String>,
 }
 
 impl Default for Configuration {
@@ -122,6 +126,7 @@ metrics_level = "Disabled"
             compute_node_cores: 1,
             per_session_queries: vec![].into(),
             compute_resource_groups: Default::default(),
+            compute_node_roles: Default::default(),
         }
     }
 }
@@ -146,6 +151,7 @@ impl Configuration {
             meta_nodes: 1,
             compactor_nodes: 2,
             compute_node_cores: 2,
+            per_session_queries: vec![].into(),
             ..Default::default()
         }
     }
@@ -154,8 +160,11 @@ impl Configuration {
     /// so table scan will use `no_shuffle`.
     pub fn for_scale_no_shuffle() -> Self {
         let mut conf = Self::for_scale();
-        conf.per_session_queries =
-            vec!["SET STREAMING_USE_ARRANGEMENT_BACKFILL = false;".into()].into();
+        conf.per_session_queries = vec![
+            "SET STREAMING_USE_ARRANGEMENT_BACKFILL = false;".into(),
+            "SET STREAMING_USE_SNAPSHOT_BACKFILL = false;".into(),
+        ]
+        .into();
         conf
     }
 
@@ -226,8 +235,7 @@ metrics_level = "Disabled"
 [meta]
 default_parallelism = {default_parallelism}
 "#
-            )
-            .to_owned();
+            );
             file.write_all(config_data.as_bytes())
                 .expect("failed to write config file");
             file.into_temp_path()
@@ -242,6 +250,7 @@ default_parallelism = {default_parallelism}
             compute_node_cores: default_parallelism * 2,
             per_session_queries: vec![].into(),
             compute_resource_groups: Default::default(),
+            compute_node_roles: Default::default(),
         }
     }
 
@@ -286,8 +295,11 @@ default_parallelism = {default_parallelism}
             meta_nodes: 1,
             compactor_nodes: 1,
             compute_node_cores: 1,
-            per_session_queries: vec!["SET STREAMING_USE_ARRANGEMENT_BACKFILL = true;".into()]
-                .into(),
+            per_session_queries: vec![
+                "SET STREAMING_USE_ARRANGEMENT_BACKFILL = true;".into(),
+                "SET STREAMING_USE_SNAPSHOT_BACKFILL = false;".into(),
+            ]
+            .into(),
             ..Default::default()
         }
     }
@@ -338,6 +350,11 @@ default_parallelism = {default_parallelism}
             ..Default::default()
         }
     }
+
+    /// Returns the total number of cores for streaming compute nodes.
+    pub fn total_streaming_cores(&self) -> u32 {
+        (self.compute_nodes * self.compute_node_cores) as u32
+    }
 }
 
 /// A risingwave cluster.
@@ -367,6 +384,12 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Filesystem path of the `SQLite` metastore backing this simulated cluster.
+    #[cfg_or_panic(madsim)]
+    pub fn meta_sqlite_path(&self) -> &Path {
+        self.sqlite_file_handle.path()
+    }
+
     /// Start a RisingWave cluster for testing.
     ///
     /// This function should be called exactly once in a test.
@@ -527,6 +550,12 @@ impl Cluster {
                     .get(&i)
                     .cloned()
                     .unwrap_or(DEFAULT_RESOURCE_GROUP.to_string()),
+                "--role",
+                &conf
+                    .compute_node_roles
+                    .get(&i)
+                    .cloned()
+                    .unwrap_or("both".to_string()),
             ]);
             handle
                 .create_node()
@@ -665,7 +694,7 @@ impl Cluster {
         let rand_nodes = worker_nodes
             .iter()
             .choose_multiple(&mut rand::rng(), n)
-            .to_vec();
+            .clone();
         Ok(rand_nodes.iter().cloned().cloned().collect_vec())
     }
 

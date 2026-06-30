@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,8 +22,9 @@ use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColum
 use risingwave_pb::plan_common::{
     AdditionalCollectionName, AdditionalColumn, AdditionalColumnFilename, AdditionalColumnHeader,
     AdditionalColumnHeaders, AdditionalColumnKey, AdditionalColumnOffset,
-    AdditionalColumnPartition, AdditionalColumnPayload, AdditionalColumnTimestamp,
-    AdditionalDatabaseName, AdditionalSchemaName, AdditionalSubject, AdditionalTableName,
+    AdditionalColumnPartition, AdditionalColumnPayload, AdditionalColumnPulsarMessageIdData,
+    AdditionalColumnTimestamp, AdditionalDatabaseName, AdditionalSchemaName, AdditionalSubject,
+    AdditionalTableName,
 };
 
 use crate::error::ConnectorResult;
@@ -53,7 +54,14 @@ pub static COMPATIBLE_ADDITIONAL_COLUMNS: LazyLock<HashMap<&'static str, HashSet
             ),
             (
                 PULSAR_CONNECTOR,
-                HashSet::from(["key", "partition", "offset", "payload"]),
+                HashSet::from([
+                    "key",
+                    "partition",
+                    "offset",
+                    "payload",
+                    "message_id_data",
+                    "header",
+                ]),
             ),
             (
                 KINESIS_CONNECTOR,
@@ -277,10 +285,48 @@ pub fn build_additional_column_desc(
                 column_type: Some(AdditionalColumnType::Subject(AdditionalSubject {})),
             },
         ),
+        "message_id_data" => ColumnDesc::named_with_additional_column(
+            column_name,
+            column_id,
+            DataType::Bytea,
+            AdditionalColumn {
+                column_type: Some(AdditionalColumnType::PulsarMessageIdData(
+                    AdditionalColumnPulsarMessageIdData {},
+                )),
+            },
+        ),
         _ => unreachable!(),
     };
 
     Ok(col_desc)
+}
+
+pub fn derive_pulsar_message_id_data_column(
+    connector_name: &str,
+    column_exist: &mut Vec<bool>,
+    additional_columns: &mut Vec<ColumnDesc>,
+) {
+    // additional columns already check the max_column_id
+    // so we can take the max column id of additional columns as the max column id of all columns
+    let max_column_id = additional_columns
+        .iter()
+        .fold(ColumnId::first_user_column(), |a, b| a.max(b.column_id));
+
+    // assume user does not include `message_id_data` column
+    column_exist.push(false);
+    additional_columns.push(
+        build_additional_column_desc(
+            max_column_id.next(),
+            connector_name,
+            "message_id_data",
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap(),
+    );
 }
 
 /// Utility function for adding partition and offset columns to the columns, if not specified by the user.
@@ -292,8 +338,8 @@ pub fn source_add_partition_offset_cols(
     columns: &[ColumnCatalog],
     connector_name: &str,
     skip_col_id: bool,
-) -> ([bool; 2], [ColumnDesc; 2]) {
-    let mut columns_exist = [false; 2];
+) -> (Vec<bool>, Vec<ColumnDesc>) {
+    let mut columns_exist = vec![false; 2];
 
     let mut last_column_id = max_column_id(columns);
     let mut assign_col_id = || {
@@ -365,7 +411,7 @@ pub fn source_add_partition_offset_cols(
         }
     }
 
-    (columns_exist, additional_columns.try_into().unwrap())
+    (columns_exist, additional_columns)
 }
 
 fn build_header_catalog(
@@ -392,7 +438,7 @@ fn build_header_catalog(
         ColumnDesc::named_with_additional_column(
             col_name,
             column_id,
-            DataType::List(get_kafka_header_item_datatype().into()),
+            DataType::list(get_kafka_header_item_datatype()),
             AdditionalColumn {
                 column_type: Some(AdditionalColumnType::Headers(AdditionalColumnHeaders {})),
             },
@@ -407,6 +453,8 @@ pub fn get_kafka_header_item_datatype() -> DataType {
 
 #[cfg(test)]
 mod test {
+    use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
+
     use super::*;
 
     #[test]
@@ -427,6 +475,29 @@ mod test {
                 Some(&DataType::Varchar)
             ),
             "_rw_kafka_header_inner_varchar"
+        );
+    }
+
+    #[test]
+    fn test_build_pulsar_header_additional_column() {
+        let col = build_additional_column_desc(
+            ColumnId::new(1),
+            PULSAR_CONNECTOR,
+            "header",
+            Some("pulsar_header".to_owned()),
+            Some("tenant"),
+            Some(&DataType::Varchar),
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(col.name, "pulsar_header");
+        assert_eq!(col.data_type, DataType::Varchar);
+        assert_matches::assert_matches!(
+            col.additional_column.column_type,
+            Some(AdditionalColumnType::HeaderInner(ref header))
+                if header.inner_field == "tenant"
         );
     }
 }

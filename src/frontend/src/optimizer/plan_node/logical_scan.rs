@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,26 +13,26 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use itertools::Itertools;
 use pretty_xmlish::{Pretty, XmlNode};
-use risingwave_common::catalog::{ColumnDesc, Schema, TableDesc};
-use risingwave_common::util::sort_util::ColumnOrder;
-use risingwave_pb::stream_plan::StreamScanType;
+use risingwave_common::catalog::{ColumnDesc, Schema};
+use risingwave_common::util::sort_util::{ColumnOrder, OrderType};
 use risingwave_sqlparser::ast::AsOf;
 
 use super::generic::{GenericPlanNode, GenericPlanRef};
 use super::utils::{Distill, childless_record};
 use super::{
-    BatchFilter, BatchPlanRef, BatchProject, ColPrunable, ExprRewritable, Logical,
-    LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PredicatePushdown, StreamTableScan, ToBatch,
-    ToStream, generic,
+    BackfillType, BatchFilter, BatchPlanRef, BatchProject, ColPrunable, ExprRewritable, Logical,
+    LogicalPlanRef as PlanRef, PlanBase, PlanNodeId, PredicatePushdown, StreamFilter,
+    StreamProject, StreamTableScan, ToBatch, ToStream, generic,
 };
 use crate::TableCatalog;
-use crate::catalog::{ColumnId, IndexCatalog};
-use crate::error::Result;
+use crate::binder::BoundBaseTable;
+use crate::catalog::ColumnId;
+use crate::catalog::index_catalog::{IndexType, TableIndex, VectorIndex};
+use crate::error::{ErrorCode, Result};
 use crate::expr::{CorrelatedInputRef, ExprImpl, ExprRewriter, ExprVisitor, InputRef};
 use crate::optimizer::ApplyResult;
 use crate::optimizer::optimizer_context::OptimizerContextRef;
@@ -43,7 +43,7 @@ use crate::optimizer::plan_node::{
     PredicatePushdownContext, RewriteStreamContext, ToStreamContext,
 };
 use crate::optimizer::property::{Cardinality, FunctionalDependencySet, Order, WatermarkColumns};
-use crate::optimizer::rule::IndexSelectionRule;
+use crate::optimizer::rule::{IndexSelectionRule, StreamingIndexSelectionRule};
 use crate::utils::{ColIndexMapping, Condition, ConditionDisplay};
 
 /// `LogicalScan` returns contents of a table or other equivalent object
@@ -91,29 +91,52 @@ impl GenericPlanRef for LogicalScan {
 impl LogicalScan {
     /// Create a [`LogicalScan`] node. Used by planner.
     pub fn create(
-        table_name: String, // explain-only
         table_catalog: Arc<TableCatalog>,
-        indexes: Vec<Rc<IndexCatalog>>,
         ctx: OptimizerContextRef,
         as_of: Option<AsOf>,
-        table_cardinality: Cardinality,
     ) -> Self {
         let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
         generic::TableScan::new(
-            table_name,
             output_col_idx,
             table_catalog,
-            indexes,
+            vec![],
+            vec![],
             ctx,
             Condition::true_cond(),
             as_of,
-            table_cardinality,
+        )
+        .into()
+    }
+
+    pub fn from_base_table(
+        base_table: &BoundBaseTable,
+        ctx: OptimizerContextRef,
+        as_of: Option<AsOf>,
+    ) -> Self {
+        let table_catalog = base_table.table_catalog.clone();
+        let output_col_idx: Vec<usize> = (0..table_catalog.columns().len()).collect();
+        let mut table_indexes = vec![];
+        let mut vector_indexes = vec![];
+        for index in &base_table.table_indexes {
+            match &index.index_type {
+                IndexType::Table(index) => table_indexes.push(index.clone()),
+                IndexType::Vector(index) => vector_indexes.push(index.clone()),
+            }
+        }
+        generic::TableScan::new(
+            output_col_idx,
+            table_catalog,
+            table_indexes,
+            vector_indexes,
+            ctx,
+            Condition::true_cond(),
+            as_of,
         )
         .into()
     }
 
     pub fn table_name(&self) -> &str {
-        &self.core.table_name
+        &self.core.table_catalog.name
     }
 
     pub fn as_of(&self) -> Option<AsOf> {
@@ -122,17 +145,11 @@ impl LogicalScan {
 
     /// The cardinality of the table **without** applying the predicate.
     pub fn table_cardinality(&self) -> Cardinality {
-        self.core.table_cardinality
+        self.core.table_catalog.cardinality
     }
 
-    // FIXME(kwannoel): Fetch from `table_catalog` + lazily instantiate?
-    /// Get a reference to the logical scan's table desc.
-    pub fn table_desc(&self) -> &TableDesc {
-        self.core.table_desc.as_ref()
-    }
-
-    pub fn table_catalog(&self) -> Arc<TableCatalog> {
-        self.core.table_catalog.clone()
+    pub fn table(&self) -> &Arc<TableCatalog> {
+        &self.core.table_catalog
     }
 
     /// Get the descs of the output columns.
@@ -145,9 +162,14 @@ impl LogicalScan {
         self.core.output_column_ids()
     }
 
-    /// Get all indexes on this table
-    pub fn indexes(&self) -> &[Rc<IndexCatalog>] {
-        &self.core.indexes
+    /// Get all table indexes on this table
+    pub fn table_indexes(&self) -> &[Arc<TableIndex>] {
+        &self.core.table_indexes
+    }
+
+    /// Get all vector indexes on this table
+    pub fn vector_indexes(&self) -> &[Arc<VectorIndex>] {
+        &self.core.vector_indexes
     }
 
     /// Get the logical scan's filter predicate
@@ -169,8 +191,12 @@ impl LogicalScan {
         self.core.watermark_columns()
     }
 
+    pub fn cross_database(&self) -> bool {
+        self.core.cross_database()
+    }
+
     /// Return indexes can satisfy the required order.
-    pub fn indexes_satisfy_order(&self, required_order: &Order) -> Vec<&Rc<IndexCatalog>> {
+    pub fn indexes_satisfy_order(&self, required_order: &Order) -> Vec<&Arc<TableIndex>> {
         self.indexes_satisfy_order_with_prefix(required_order, &HashSet::new())
             .into_iter()
             .map(|(index, _)| index)
@@ -185,7 +211,7 @@ impl LogicalScan {
         &self,
         required_order: &Order,
         prefix: &HashSet<ColumnOrder>,
-    ) -> Vec<(&Rc<IndexCatalog>, Order)> {
+    ) -> Vec<(&Arc<TableIndex>, Order)> {
         let output_col_map = self
             .output_col_idx()
             .iter()
@@ -195,7 +221,7 @@ impl LogicalScan {
             .collect::<BTreeMap<_, _>>();
         let unmatched_idx = output_col_map.len();
         let mut index_catalog_and_orders = vec![];
-        for index in self.indexes() {
+        for index in self.table_indexes() {
             let s2p_mapping = index.secondary_to_primary_mapping();
             let index_orders: Vec<ColumnOrder> = index
                 .index_table
@@ -241,7 +267,7 @@ impl LogicalScan {
     }
 
     /// If the index can cover the scan, transform it to the index scan.
-    pub fn to_index_scan_if_index_covered(&self, index: &Rc<IndexCatalog>) -> Option<LogicalScan> {
+    pub fn to_index_scan_if_index_covered(&self, index: &Arc<TableIndex>) -> Option<LogicalScan> {
         let p2s_mapping = index.primary_to_secondary_mapping();
         if self
             .required_col_idx()
@@ -249,7 +275,6 @@ impl LogicalScan {
             .all(|x| p2s_mapping.contains_key(x))
         {
             let index_scan = self.core.to_index_scan(
-                &index.name,
                 index.index_table.clone(),
                 p2s_mapping,
                 index.function_mapping(),
@@ -270,7 +295,11 @@ impl LogicalScan {
             .iter()
             .enumerate()
             .map(|(i, &col_idx)| {
-                InputRef::new(i, self.table_desc().columns[col_idx].data_type.clone()).into()
+                InputRef::new(
+                    i,
+                    self.table().columns[col_idx].column_desc.data_type.clone(),
+                )
+                .into()
             })
             .collect_vec()
     }
@@ -285,7 +314,7 @@ impl LogicalScan {
         let mut inverse_mapping = {
             let mapping = ColIndexMapping::new(
                 self.required_col_idx().iter().map(|i| Some(*i)).collect(),
-                self.table_desc().columns.len(),
+                self.table().columns.len(),
             );
             // Since `required_col_idx` mapping is not invertible, we need to inverse manually.
             let mut inverse_map = vec![None; mapping.target_size()];
@@ -298,14 +327,13 @@ impl LogicalScan {
         predicate = predicate.rewrite_expr(&mut inverse_mapping);
 
         let scan_without_predicate = generic::TableScan::new(
-            self.table_name().to_owned(),
-            self.required_col_idx().to_vec(),
+            self.required_col_idx().clone(),
             self.core.table_catalog.clone(),
-            self.indexes().to_vec(),
+            self.table_indexes().to_vec(),
+            self.vector_indexes().to_vec(),
             self.ctx(),
             Condition::true_cond(),
             self.as_of(),
-            self.table_cardinality(),
         );
         let project_expr = if self.required_col_idx() != self.output_col_idx() {
             Some(self.output_idx_to_input_ref())
@@ -315,30 +343,30 @@ impl LogicalScan {
         (scan_without_predicate, predicate, project_expr)
     }
 
-    fn clone_with_predicate(&self, predicate: Condition) -> Self {
+    pub(crate) fn clone_with_predicate(&self, predicate: Condition) -> Self {
         generic::TableScan::new_inner(
-            self.table_name().to_owned(),
-            self.output_col_idx().to_vec(),
-            self.table_catalog(),
-            self.indexes().to_vec(),
-            self.base.ctx().clone(),
+            self.output_col_idx().clone(),
+            self.table().clone(),
+            self.table_indexes().to_vec(),
+            self.vector_indexes().to_vec(),
+            self.base.ctx(),
             predicate,
             self.as_of(),
-            self.table_cardinality(),
+            self.core.table_scan_stream_key().map(ToOwned::to_owned),
         )
         .into()
     }
 
     pub fn clone_with_output_indices(&self, output_col_idx: Vec<usize>) -> Self {
         generic::TableScan::new_inner(
-            self.table_name().to_owned(),
             output_col_idx,
             self.core.table_catalog.clone(),
-            self.indexes().to_vec(),
-            self.base.ctx().clone(),
+            self.table_indexes().to_vec(),
+            self.vector_indexes().to_vec(),
+            self.base.ctx(),
             self.predicate().clone(),
             self.as_of(),
-            self.table_cardinality(),
+            self.core.table_scan_stream_key().map(ToOwned::to_owned),
         )
         .into()
     }
@@ -374,7 +402,7 @@ impl Distill for LogicalScan {
                     self.required_col_idx()
                         .iter()
                         .map(|i| {
-                            let col_name = &self.table_desc().columns[*i].name;
+                            let col_name = &self.table().columns[*i].name;
                             Pretty::from(if verbose {
                                 format!("{}.{}", self.table_name(), col_name)
                             } else {
@@ -473,7 +501,7 @@ impl PredicatePushdown for LogicalScan {
             .collect();
         let predicate = predicate.rewrite_expr(&mut ColIndexMapping::new(
             self.output_col_idx().iter().map(|i| Some(*i)).collect(),
-            self.table_desc().columns.len(),
+            self.table().columns.len(),
         ));
         if non_pushable_predicate.is_empty() {
             self.clone_with_predicate(predicate.and(self.predicate().clone()))
@@ -497,7 +525,7 @@ impl LogicalScan {
                 .enforce_if_not_satisfies(BatchSeqScan::new(self.core.clone(), vec![], None).into())
         } else {
             let (scan_ranges, predicate) = self.predicate().clone().split_to_scan_ranges(
-                self.core.table_desc.clone(),
+                self.table(),
                 self.base.ctx().session_ctx().config().max_split_range_gap() as u64,
             )?;
             let mut scan = self.clone();
@@ -555,7 +583,14 @@ impl ToBatch for LogicalScan {
     ) -> Result<crate::optimizer::plan_node::BatchPlanRef> {
         let new = self.clone_with_predicate(self.predicate().clone());
 
-        if !new.indexes().is_empty() {
+        if !new.table_indexes().is_empty()
+            && self
+                .base
+                .ctx()
+                .session_ctx()
+                .config()
+                .enable_index_selection()
+        {
             let index_selection_rule = IndexSelectionRule::create();
             if let ApplyResult::Ok(applied) = index_selection_rule.apply(new.clone().into()) {
                 if let Some(scan) = applied.as_logical_scan() {
@@ -585,21 +620,48 @@ impl ToStream for LogicalScan {
         ctx: &mut ToStreamContext,
     ) -> Result<crate::optimizer::plan_node::StreamPlanRef> {
         if self.predicate().always_true() {
-            // Force rewrite scan type to cross-db scan
-            if self.core.table_catalog.database_id != self.base.ctx().session_ctx().database_id() {
-                Ok(StreamTableScan::new_with_stream_scan_type(
-                    self.core.clone(),
-                    StreamScanType::CrossDbSnapshotBackfill,
+            if self.core.cross_database()
+                && (ctx.backfill_type() == BackfillType::Replicated
+                    || ctx.backfill_type().without_snapshot())
+            {
+                return Err(ErrorCode::NotSupported(
+                    "We currently do not support cross database scan in replicated or without-snapshot mode."
+                        .to_owned(),
+                    "Please ensure the source table is in the same database.".to_owned(),
                 )
-                .into())
-            } else {
-                Ok(StreamTableScan::new_with_stream_scan_type(
-                    self.core.clone(),
-                    ctx.stream_scan_type(),
-                )
-                .into())
+                .into());
             }
+
+            Ok(
+                StreamTableScan::new_with_backfill_type(self.core.clone(), ctx.backfill_type())
+                    .into(),
+            )
         } else {
+            if ctx.backfill_type().is_snapshot_backfill() {
+                let (scan_ranges, _residual) = self.predicate().clone().split_to_scan_ranges(
+                    self.table(),
+                    self.base.ctx().session_ctx().config().max_split_range_gap() as u64,
+                )?;
+
+                if scan_ranges.len() == 1 && !scan_ranges[0].is_full_table_scan() {
+                    // Single scan range — direct pushdown.
+                    let (core, predicate, project_expr) = self.predicate_pull_up();
+                    let scan = StreamTableScan::new_with_scan_range(
+                        core,
+                        ctx.backfill_type(),
+                        Some(scan_ranges.into_iter().next().unwrap()),
+                    );
+                    LogicalFilter::check_stream_predicate(&predicate)?;
+
+                    let mut plan: crate::optimizer::plan_node::StreamPlanRef =
+                        StreamFilter::new(generic::Filter::new(predicate, scan.into())).into();
+                    if let Some(exprs) = project_expr {
+                        plan = StreamProject::new(generic::Project::new(exprs, plan)).into();
+                    }
+                    return Ok(plan);
+                }
+            }
+
             let (scan, predicate, project_expr) = self.predicate_pull_up();
             let mut plan = LogicalFilter::create(scan.into(), predicate);
             if let Some(exprs) = project_expr {
@@ -611,40 +673,122 @@ impl ToStream for LogicalScan {
 
     fn logical_rewrite_for_stream(
         &self,
-        _ctx: &mut RewriteStreamContext,
+        ctx: &mut RewriteStreamContext,
     ) -> Result<(PlanRef, ColIndexMapping)> {
-        match self.base.stream_key().is_none() {
-            true => {
-                let mut col_ids = HashSet::new();
-
-                for &idx in self.output_col_idx() {
-                    col_ids.insert(self.table_desc().columns[idx].column_id);
-                }
-                let col_need_to_add = self
-                    .table_desc()
-                    .pk
-                    .iter()
-                    .filter_map(|c| {
-                        if !col_ids.contains(&self.table_desc().columns[c.column_index].column_id) {
-                            Some(c.column_index)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect_vec();
-
-                let mut output_col_idx = self.output_col_idx().clone();
-                output_col_idx.extend(col_need_to_add);
-                let new_len = output_col_idx.len();
-                Ok((
-                    self.clone_with_output_indices(output_col_idx).into(),
-                    ColIndexMapping::identity_or_none(self.schema().len(), new_len),
-                ))
-            }
-            false => Ok((
-                self.clone().into(),
-                ColIndexMapping::identity(self.schema().len()),
-            )),
+        // For snapshot backfill, apply streaming index selection rule which handles:
+        // 1. Covering index selection (picks lowest-cost covering index)
+        // 2. IN expansion (splits IN predicates into LogicalUnion of LogicalScans)
+        // This must happen here (not in to_stream) so that upper operators see the
+        // correct stream key from the rewritten plan.
+        if ctx.backfill_type().is_snapshot_backfill()
+            && !self.predicate().always_true()
+            && self
+                .base
+                .ctx()
+                .session_ctx()
+                .config()
+                .enable_index_selection()
+            && let Some(rewritten) = StreamingIndexSelectionRule::rewrite(self)
+        {
+            return rewritten.logical_rewrite_for_stream(ctx);
         }
+
+        let mut output_col_idx = self.output_col_idx().clone();
+        let original_len = output_col_idx.len();
+
+        // Ensure pk columns are in the output.
+        for idx in self.table().pk.iter().map(|c| c.column_index) {
+            if !output_col_idx.contains(&idx) {
+                output_col_idx.push(idx);
+            }
+        }
+        // Ensure catalog stream-key columns are in the output for stream planning.
+        for idx in self.table().stream_key() {
+            if !output_col_idx.contains(&idx) {
+                output_col_idx.push(idx);
+            }
+        }
+
+        let (mut scan, col_index_mapping) = if output_col_idx.len() == original_len {
+            (self.clone(), ColIndexMapping::identity(self.schema().len()))
+        } else {
+            let new_len = output_col_idx.len();
+            (
+                self.clone_with_output_indices(output_col_idx),
+                ColIndexMapping::identity_or_none(self.schema().len(), new_len),
+            )
+        };
+
+        if ctx.backfill_type().is_snapshot_backfill() || self.core.cross_database() {
+            // Snapshot and cross-database backfill must use the upstream table primary key while
+            // planning operators above the scan, before `StreamTableScan` is built. Other scan
+            // types keep the logical stream key here so they preserve the original
+            // normal-backfill behavior.
+            scan.core.extend_table_scan_stream_key_with_primary_key();
+            scan.base = PlanBase::new_logical_with_core(&scan.core);
+        }
+        Ok((scan.into(), col_index_mapping))
+    }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        if columns.is_empty() {
+            return None;
+        }
+        let enable_index_selection = self
+            .core
+            .ctx()
+            .session_ctx()
+            .config()
+            .enable_index_selection();
+        let has_indexes = !self.table_indexes().is_empty();
+        let primary_order = self.get_out_column_index_order();
+        let primary_dist_key_satisfied = self
+            .distribution_key()
+            .is_some_and(|dist_key| dist_key.iter().all(|k| columns.contains(k)));
+        let orders = if columns.len() <= 3 {
+            OrderType::all()
+        } else {
+            // Limit the number of order type combinations to avoid explosion.
+            // For more than 3 columns, we only consider ascending nulls last and descending.
+            // Since by default, indexes are created with ascending nulls last.
+            // This is a heuristic to reduce the search space.
+            vec![OrderType::ascending_nulls_last(), OrderType::descending()]
+        };
+        for order_type_combo in columns
+            .iter()
+            .map(|&col| orders.iter().map(move |ot| ColumnOrder::new(col, *ot)))
+            .multi_cartesian_product()
+            .take(256)
+        // limit the number of combinations
+        {
+            let required_order = Order {
+                column_orders: order_type_combo,
+            };
+
+            if primary_dist_key_satisfied && primary_order.satisfies(&required_order) {
+                return Some(self.clone().into());
+            }
+
+            if !enable_index_selection || !has_indexes {
+                continue;
+            }
+
+            let order_satisfied_index = self.indexes_satisfy_order(&required_order);
+            for index in order_satisfied_index {
+                if let Some(index_scan) = self.to_index_scan_if_index_covered(index) {
+                    // The selected index's distribution key must be the subset the locality columns.
+                    // Because index's stream key is [distribution key] + [primary table's primary key].
+                    // For streaming queries, we have to ensure any updates ordering (U-/U+) isn't disturbed
+                    // after the later shuffle introduced by the locality operator,
+                    // so we have to ensure the distribution key of the index scan is the subset of the locality columns.
+                    if let Some(dist_key) = index_scan.distribution_key()
+                        && dist_key.iter().all(|k| columns.contains(k))
+                    {
+                        return Some(index_scan.into());
+                    }
+                }
+            }
+        }
+        None
     }
 }

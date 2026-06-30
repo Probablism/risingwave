@@ -14,50 +14,17 @@
 
 use anyhow::anyhow;
 use itertools::Itertools;
+use risingwave_connector::source::fill_adaptive_split;
 
 use super::*;
-use crate::model::{FragmentNewNoShuffle, FragmentReplaceUpstream, StreamJobFragments};
+use crate::model::{ActorNewNoShuffle, FragmentReplaceUpstream, StreamJobFragments};
+
+#[derive(Debug, Clone)]
+pub struct SplitState {
+    pub split_assignment: SplitAssignment,
+}
 
 impl SourceManager {
-    /// Migrates splits from previous actors to the new actors for a rescheduled fragment.
-    ///
-    /// Very occasionally split removal may happen during scaling, in which case we need to
-    /// use the old splits for reallocation instead of the latest splits (which may be missing),
-    /// so that we can resolve the split removal in the next command.
-    pub async fn migrate_splits_for_source_actors(
-        &self,
-        fragment_id: FragmentId,
-        prev_actor_ids: &[ActorId],
-        curr_actor_ids: &[ActorId],
-    ) -> MetaResult<HashMap<ActorId, Vec<SplitImpl>>> {
-        let core = self.core.lock().await;
-
-        let prev_splits = prev_actor_ids
-            .iter()
-            .flat_map(|actor_id| {
-                // Note: File Source / Iceberg Source doesn't have splits assigned by meta.
-                core.actor_splits.get(actor_id).cloned().unwrap_or_default()
-            })
-            .map(|split| (split.id(), split))
-            .collect();
-
-        let empty_actor_splits = curr_actor_ids
-            .iter()
-            .map(|actor_id| (*actor_id, vec![]))
-            .collect();
-
-        let diff = reassign_splits(
-            fragment_id,
-            empty_actor_splits,
-            &prev_splits,
-            // pre-allocate splits is the first time getting splits and it does not have scale-in scene
-            SplitDiffOptions::default(),
-        )
-        .unwrap_or_default();
-
-        Ok(diff)
-    }
-
     /// Migrates splits from previous actors to the new actors for a rescheduled fragment.
     pub fn migrate_splits_for_backfill_actors(
         &self,
@@ -83,34 +50,34 @@ impl SourceManager {
             .get(&upstream_source_fragment_id)
             .unwrap();
         tracing::info!(
-            fragment_id,
-            upstream_source_fragment_id,
+            %fragment_id,
+            %upstream_source_fragment_id,
             ?upstream_assignment,
             "migrate_splits_for_backfill_actors"
         );
         Ok(align_splits(
             actors,
-            upstream_assignment,
+            |upstream_actor_id| upstream_assignment.get(&upstream_actor_id).cloned(),
             fragment_id,
             upstream_source_fragment_id,
         )?)
     }
 
-    /// Allocates splits to actors for a newly created source executor.
+    /// Discovers splits for a newly created source executor.
+    /// Returns fragment-level split information. Actor-level assignment
+    /// will happen during Phase 2 inside the barrier worker.
     #[await_tree::instrument]
-    pub async fn allocate_splits(
+    pub async fn discover_splits(
         &self,
         table_fragments: &StreamJobFragments,
-    ) -> MetaResult<SplitAssignment> {
+    ) -> MetaResult<SourceSplitAssignment> {
         let core = self.core.lock().await;
 
-        // stream_job_id is used to fetch pre-calculated splits for CDC table.
-        let stream_job_id = table_fragments.stream_job_id;
         let source_fragments = table_fragments.stream_source_fragments();
 
         let mut assigned = HashMap::new();
 
-        'loop_source: for (source_id, fragments) in source_fragments {
+        for (source_id, _fragments) in source_fragments {
             let handle = core
                 .managed_sources
                 .get(&source_id)
@@ -120,54 +87,115 @@ impl SourceManager {
                 handle.force_tick().await?;
             }
 
-            for fragment_id in fragments {
-                let empty_actor_splits: HashMap<u32, Vec<SplitImpl>> = table_fragments
-                    .fragments
-                    .get(&fragment_id)
-                    .unwrap()
-                    .actors
-                    .iter()
-                    .map(|actor| (actor.actor_id, vec![]))
-                    .collect();
-                let actor_hashset: HashSet<u32> = empty_actor_splits.keys().cloned().collect();
-                let splits = handle.discovered_splits(source_id, &actor_hashset).await?;
-                if splits.is_empty() {
-                    tracing::warn!(?stream_job_id, source_id, "no splits detected");
-                    continue 'loop_source;
-                }
-                if let Some(diff) = reassign_splits(
-                    fragment_id,
-                    empty_actor_splits,
-                    &splits,
-                    SplitDiffOptions::default(),
-                ) {
-                    assigned.insert(fragment_id, diff);
-                }
+            let Some(discovered) = handle.discovered_splits(source_id).await? else {
+                tracing::warn!(%source_id, "no splits detected (not ready)");
+                continue;
+            };
+            if let DiscoveredSplits::Fixed(ref splits) = discovered
+                && splits.is_empty()
+            {
+                tracing::warn!(%source_id, "no splits detected");
+                continue;
             }
+            // Store the discovered splits enum at source level.
+            // The enum is preserved until the barrier worker resolves it
+            // to concrete per-fragment, per-actor splits during actor rendering.
+            assigned.insert(source_id, discovered);
         }
 
         Ok(assigned)
     }
 
-    /// Allocates splits to actors for replace source job.
-    pub async fn allocate_splits_for_replace_source(
+    /// Resolve a [`SourceSplitAssignment`] (source-level, containing [`DiscoveredSplits`])
+    /// into an actor-level [`SplitAssignment`] using the source→fragment mapping and
+    /// the rendered actor IDs for each fragment.
+    ///
+    /// `fragment_actor_ids` provides the actor IDs assigned to each fragment from rendering.
+    /// For `Fixed` splits, splits are distributed across actors via [`reassign_splits`].
+    /// For `Adaptive` splits, `fill_adaptive_split` expands the template per actor count.
+    pub fn resolve_fragment_to_actor_splits(
+        table_fragments: &StreamJobFragments,
+        source_assignment: &SourceSplitAssignment,
+        fragment_actor_ids: &HashMap<FragmentId, Vec<ActorId>>,
+    ) -> MetaResult<SplitAssignment> {
+        let source_fragments = table_fragments.stream_source_fragments();
+        let mut result: SplitAssignment = HashMap::new();
+        for (source_id, discovered) in source_assignment {
+            let fragment_ids = source_fragments.get(source_id).unwrap_or_else(|| {
+                panic!("source {} not found in stream job fragments", source_id)
+            });
+            for fragment_id in fragment_ids {
+                let actor_ids = fragment_actor_ids.get(fragment_id).unwrap_or_else(|| {
+                    panic!("fragment {} not found in rendered actor IDs", fragment_id)
+                });
+                let actor_count = actor_ids.len();
+                match discovered {
+                    DiscoveredSplits::Fixed(splits) => {
+                        let empty_actor_splits: HashMap<ActorId, Vec<SplitImpl>> = actor_ids
+                            .iter()
+                            .map(|actor_id| (*actor_id, vec![]))
+                            .collect();
+                        if let Some(diff) = reassign_splits(
+                            *fragment_id,
+                            empty_actor_splits,
+                            splits,
+                            SplitDiffOptions::default(),
+                        ) {
+                            result.insert(*fragment_id, diff);
+                        }
+                    }
+                    DiscoveredSplits::Adaptive(template) => {
+                        let expanded = fill_adaptive_split(template, actor_count)?;
+                        let expanded_splits: Vec<SplitImpl> = expanded.into_values().collect();
+                        let mut actor_splits = HashMap::new();
+                        for (i, actor_id) in actor_ids.iter().enumerate() {
+                            actor_splits.insert(*actor_id, vec![expanded_splits[i].clone()]);
+                        }
+                        result.insert(*fragment_id, actor_splits);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Phase 1 for replace source: gathers fragment-level split information.
+    ///
+    /// When there are no existing downstream (`upstream_updates` is empty), we can
+    /// re-allocate splits fresh by delegating to [`Self::discover_splits`].
+    /// When there are existing downstream, returns `None` — the actual
+    /// split alignment happens in Phase 2 inside the barrier worker via
+    /// [`Self::resolve_replace_source_splits`].
+    pub async fn discover_splits_for_replace_source(
         &self,
         table_fragments: &StreamJobFragments,
         upstream_updates: &FragmentReplaceUpstream,
-        // new_no_shuffle:
+    ) -> MetaResult<Option<SourceSplitAssignment>> {
+        if upstream_updates.is_empty() {
+            // No existing downstream. We can just re-allocate splits arbitrarily.
+            return Ok(Some(self.discover_splits(table_fragments).await?));
+        }
+        // Splits will be aligned with the previous fragment in Phase 2
+        // using new_no_shuffle and inflight database info inside the barrier worker.
+        Ok(None)
+    }
+
+    /// Phase 2 resolve for replace source: align the new source fragment's actor splits
+    /// with the previous source fragment using the `new_no_shuffle` actor mapping and
+    /// the existing split assignment looked up via the provided closure.
+    pub fn resolve_replace_source_splits(
+        table_fragments: &StreamJobFragments,
+        upstream_updates: &FragmentReplaceUpstream,
+        // actor_no_shuffle:
         //     upstream fragment_id ->
         //     downstream fragment_id ->
         //     upstream actor_id ->
         //     downstream actor_id
-        new_no_shuffle: &FragmentNewNoShuffle,
+        actor_no_shuffle: &ActorNewNoShuffle,
+        get_upstream_actor_splits: impl Fn(FragmentId, ActorId) -> Option<Vec<SplitImpl>>,
     ) -> MetaResult<SplitAssignment> {
         tracing::debug!(?upstream_updates, "allocate_splits_for_replace_source");
-        if upstream_updates.is_empty() {
-            // no existing downstream. We can just re-allocate splits arbitrarily.
-            return self.allocate_splits(table_fragments).await;
-        }
-
-        let core = self.core.lock().await;
+        assert!(!upstream_updates.is_empty());
 
         let source_fragments = table_fragments.stream_source_fragments();
         assert_eq!(
@@ -217,7 +245,7 @@ impl SourceManager {
         //
         // Note: we can choose any backfill actor to align here.
         // We use `HashMap` to dedup.
-        let aligned_actors: HashMap<ActorId, ActorId> = new_no_shuffle
+        let aligned_actors: HashMap<ActorId, ActorId> = actor_no_shuffle
             .get(&fragment_id)
             .map(HashMap::values)
             .into_iter()
@@ -226,57 +254,55 @@ impl SourceManager {
             .map(|(upstream_actor_id, actor_id)| (*upstream_actor_id, *actor_id))
             .collect();
         let assignment = align_splits(
-            aligned_actors.into_iter(),
-            &core.actor_splits,
+            aligned_actors,
+            |actor_id| get_upstream_actor_splits(prev_fragment_id, actor_id),
             fragment_id,
             prev_fragment_id,
         )?;
         Ok(HashMap::from([(fragment_id, assignment)]))
     }
 
-    /// Allocates splits to actors for a newly created `SourceBackfill` executor.
-    ///
-    /// Unlike [`Self::allocate_splits`], which creates a new assignment,
-    /// this method aligns the splits for backfill fragments with its upstream source fragment ([`align_splits`]).
-    #[await_tree::instrument]
-    pub async fn allocate_splits_for_backfill(
-        &self,
+    /// Phase 2 resolve for source backfill: align each backfill fragment's actor splits
+    /// with its upstream source fragment using the `new_no_shuffle` actor mapping and
+    /// the existing split assignment looked up via the provided closure.
+    pub fn resolve_backfill_splits(
         table_fragments: &StreamJobFragments,
-        upstream_new_no_shuffle: &FragmentNewNoShuffle,
-        upstream_actors: &HashMap<FragmentId, HashSet<ActorId>>,
+        actor_no_shuffle: &ActorNewNoShuffle,
+        get_upstream_actor_splits: impl Fn(FragmentId, ActorId) -> Option<Vec<SplitImpl>>,
     ) -> MetaResult<SplitAssignment> {
-        let core = self.core.lock().await;
-
         let source_backfill_fragments = table_fragments.source_backfill_fragments();
 
         let mut assigned = HashMap::new();
 
         for (_source_id, fragments) in source_backfill_fragments {
             for (fragment_id, upstream_source_fragment_id) in fragments {
-                let upstream_actors = upstream_actors
+                // Get upstream actors from actor_no_shuffle mapping
+                let upstream_actors: HashSet<ActorId> = actor_no_shuffle
                     .get(&upstream_source_fragment_id)
+                    .and_then(|m| m.get(&fragment_id))
                     .ok_or_else(|| {
                         anyhow!(
                             "no upstream actors found from fragment {} to upstream source fragment {}",
                             fragment_id,
                             upstream_source_fragment_id
                         )
-                    })?;
+                    })?.keys().copied().collect();
+
                 let mut backfill_actors = vec![];
-                let Some(source_new_no_shuffle) = upstream_new_no_shuffle
+                let Some(source_new_no_shuffle) = actor_no_shuffle
                     .get(&upstream_source_fragment_id)
-                    .and_then(|source_upstream_new_no_shuffle| {
-                        source_upstream_new_no_shuffle.get(&fragment_id)
+                    .and_then(|source_upstream_actor_no_shuffle| {
+                        source_upstream_actor_no_shuffle.get(&fragment_id)
                     })
                 else {
                     return Err(anyhow::anyhow!(
-                            "source backfill fragment's upstream fragment should have one-on-one no_shuffle mapping, fragment_id: {fragment_id}, upstream_fragment_id: {upstream_source_fragment_id}, upstream_new_no_shuffle: {upstream_new_no_shuffle:?}",
+                            "source backfill fragment's upstream fragment should have one-on-one no_shuffle mapping, fragment_id: {fragment_id}, upstream_fragment_id: {upstream_source_fragment_id}, actor_no_shuffle: {actor_no_shuffle:?}",
                             fragment_id = fragment_id,
                             upstream_source_fragment_id = upstream_source_fragment_id,
-                            upstream_new_no_shuffle = upstream_new_no_shuffle,
+                            actor_no_shuffle = actor_no_shuffle,
                         ).into());
                 };
-                for upstream_actor in upstream_actors {
+                for upstream_actor in &upstream_actors {
                     let Some(no_shuffle_backfill_actor) = source_new_no_shuffle.get(upstream_actor)
                     else {
                         return Err(anyhow::anyhow!(
@@ -293,7 +319,7 @@ impl SourceManager {
                     fragment_id,
                     align_splits(
                         backfill_actors,
-                        &core.actor_splits,
+                        |actor_id| get_upstream_actor_splits(upstream_source_fragment_id, actor_id),
                         fragment_id,
                         upstream_source_fragment_id,
                     )?,
@@ -311,7 +337,7 @@ impl SourceManagerCore {
     ///
     /// `self.actor_splits` will not be updated. It will be updated by `Self::apply_source_change`,
     /// after the mutation barrier has been collected.
-    pub async fn reassign_splits(&self) -> MetaResult<HashMap<DatabaseId, SplitAssignment>> {
+    pub async fn reassign_splits(&self) -> MetaResult<HashMap<DatabaseId, SplitState>> {
         let mut split_assignment: SplitAssignment = HashMap::new();
 
         'loop_source: for (source_id, handle) in &self.managed_sources {
@@ -327,7 +353,6 @@ impl SourceManagerCore {
                 let actors = match self
                     .metadata_manager
                     .get_running_actors_of_fragment(fragment_id)
-                    .await
                 {
                     Ok(actors) => {
                         if actors.is_empty() {
@@ -342,24 +367,38 @@ impl SourceManagerCore {
                     }
                 };
 
-                let discovered_splits = handle.discovered_splits(*source_id, &actors).await?;
-                if discovered_splits.is_empty() {
+                let Some(discovered) = handle.discovered_splits(*source_id).await? else {
                     // The discover loop for this source is not ready yet; we'll wait for the next run
                     continue 'loop_source;
-                }
+                };
+                let discovered_splits = match discovered {
+                    DiscoveredSplits::Fixed(splits) => {
+                        if splits.is_empty() {
+                            continue 'loop_source;
+                        }
+                        splits
+                    }
+                    DiscoveredSplits::Adaptive(template) => {
+                        fill_adaptive_split(&template, actors.len())?
+                    }
+                };
 
-                let prev_actor_splits: HashMap<_, _> = actors
-                    .into_iter()
-                    .map(|actor_id| {
-                        (
-                            actor_id,
-                            self.actor_splits
-                                .get(&actor_id)
-                                .cloned()
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
+                let prev_actor_splits = {
+                    let guard = self.env.shared_actor_infos().read_guard();
+
+                    guard
+                        .get_fragment(fragment_id)
+                        .and_then(|info| {
+                            info.actors
+                                .iter()
+                                .map(|(actor_id, actor_info)| {
+                                    (*actor_id, actor_info.splits.clone())
+                                })
+                                .collect::<HashMap<_, _>>()
+                                .into()
+                        })
+                        .unwrap_or_default()
+                };
 
                 if let Some(new_assignment) = reassign_splits(
                     fragment_id,
@@ -377,7 +416,8 @@ impl SourceManagerCore {
             if let Some(backfill_fragment_ids) = backfill_fragment_ids {
                 // align splits for backfill fragments with its upstream source fragment
                 for (fragment_id, upstream_fragment_id) in backfill_fragment_ids {
-                    let Some(upstream_assignment) = split_assignment.get(upstream_fragment_id)
+                    let Some(upstream_assignment): Option<&HashMap<ActorId, Vec<SplitImpl>>> =
+                        split_assignment.get(upstream_fragment_id)
                     else {
                         // upstream fragment unchanged, do not update backfill fragment too
                         continue;
@@ -403,7 +443,9 @@ impl SourceManagerCore {
                         *fragment_id,
                         align_splits(
                             actors,
-                            upstream_assignment,
+                            |upstream_actor_id| {
+                                upstream_assignment.get(&upstream_actor_id).cloned()
+                            },
                             *fragment_id,
                             *upstream_fragment_id,
                         )?,
@@ -412,9 +454,22 @@ impl SourceManagerCore {
             }
         }
 
-        self.metadata_manager
+        let assignments = self
+            .metadata_manager
             .split_fragment_map_by_database(split_assignment)
-            .await
+            .await?;
+
+        let mut result = HashMap::new();
+        for (database_id, assignment) in assignments {
+            result.insert(
+                database_id,
+                SplitState {
+                    split_assignment: assignment,
+                },
+            );
+        }
+
+        Ok(result)
     }
 }
 
@@ -446,13 +501,14 @@ impl SourceManagerCore {
 /// See also:
 /// - [Kinesis resharding doc](https://docs.aws.amazon.com/streams/latest/dev/kinesis-using-sdk-java-after-resharding.html#kinesis-using-sdk-java-resharding-data-routing)
 /// - An example of how the shards can be like: <https://stackoverflow.com/questions/72272034/list-shard-show-more-shards-than-provisioned>
-fn reassign_splits<T>(
+pub fn reassign_splits<I, T>(
     fragment_id: FragmentId,
-    actor_splits: HashMap<ActorId, Vec<T>>,
+    actor_splits: HashMap<I, Vec<T>>,
     discovered_splits: &BTreeMap<SplitId, T>,
     opts: SplitDiffOptions,
-) -> Option<HashMap<ActorId, Vec<T>>>
+) -> Option<HashMap<I, Vec<T>>>
 where
+    I: Ord + std::hash::Hash + Eq,
     T: SplitMetaData + Clone,
 {
     // if no actors, return
@@ -465,8 +521,8 @@ where
         .flat_map(|splits| splits.iter().map(SplitMetaData::id))
         .collect();
 
-    tracing::trace!(fragment_id, prev_split_ids = ?prev_split_ids, "previous splits");
-    tracing::trace!(fragment_id, prev_split_ids = ?discovered_splits.keys(), "discovered splits");
+    tracing::trace!(%fragment_id, prev_split_ids = ?prev_split_ids, "previous splits");
+    tracing::trace!(%fragment_id, prev_split_ids = ?discovered_splits.keys(), "discovered splits");
 
     let discovered_split_ids: HashSet<_> = discovered_splits.keys().cloned().collect();
 
@@ -477,9 +533,9 @@ where
 
     if !dropped_splits.is_empty() {
         if opts.enable_scale_in {
-            tracing::info!(fragment_id, dropped_spltis = ?dropped_splits, "new dropped splits");
+            tracing::info!(%fragment_id, dropped_spltis = ?dropped_splits, "new dropped splits");
         } else {
-            tracing::warn!(fragment_id, dropped_spltis = ?dropped_splits, "split dropping happened, but it is not allowed");
+            tracing::warn!(%fragment_id, dropped_spltis = ?dropped_splits, "split dropping happened, but it is not allowed");
         }
     }
 
@@ -505,7 +561,7 @@ where
         }
     }
 
-    tracing::info!(fragment_id, new_discovered_splits = ?new_discovered_splits, "new discovered splits");
+    tracing::info!(%fragment_id, new_discovered_splits = ?new_discovered_splits, "new discovered splits");
 
     let mut heap = BinaryHeap::with_capacity(actor_splits.len());
 
@@ -514,11 +570,11 @@ where
             splits.retain(|split| !dropped_splits.contains(&split.id()));
         }
 
-        heap.push(ActorSplitsAssignment { actor_id, splits })
+        heap.push(SplitsAssignment { actor_id, splits })
     }
 
     for split_id in new_discovered_splits {
-        // ActorSplitsAssignment's Ord is reversed, so this is min heap, i.e.,
+        // SplitsAssignment's Ord is reversed, so this is min heap, i.e.,
         // we get the assignment with the least splits here.
 
         // Note: If multiple actors have the same number of splits, it will be randomly picked.
@@ -534,12 +590,17 @@ where
 
     Some(
         heap.into_iter()
-            .map(|ActorSplitsAssignment { actor_id, splits }| (actor_id, splits))
+            .map(|SplitsAssignment { actor_id, splits }| (actor_id, splits))
             .collect(),
     )
 }
 
 /// Assign splits to a new set of actors, according to existing assignment.
+///
+/// The `get_upstream_actor_splits` closure looks up the current splits for a given
+/// upstream actor ID. How exactly this lookup works depends on the caller:
+/// - Inside the barrier worker, it reads from `InflightDatabaseInfo`.
+/// - During reassignment, it reads from the pending upstream assignment.
 ///
 /// illustration:
 /// ```text
@@ -548,22 +609,23 @@ where
 /// actor x2 [split 3]              ->     actor y2 [split 3]
 /// ...
 /// ```
-fn align_splits(
+pub fn align_splits(
     // (actor_id, upstream_actor_id)
     aligned_actors: impl IntoIterator<Item = (ActorId, ActorId)>,
-    existing_assignment: &HashMap<ActorId, Vec<SplitImpl>>,
+    get_upstream_actor_splits: impl Fn(ActorId) -> Option<Vec<SplitImpl>>,
     fragment_id: FragmentId,
     upstream_source_fragment_id: FragmentId,
 ) -> anyhow::Result<HashMap<ActorId, Vec<SplitImpl>>> {
     aligned_actors
         .into_iter()
         .map(|(actor_id, upstream_actor_id)| {
-            let Some(splits) = existing_assignment.get(&upstream_actor_id) else {
-                return Err(anyhow::anyhow!("upstream assignment not found, fragment_id: {fragment_id}, upstream_fragment_id: {upstream_source_fragment_id}, actor_id: {actor_id}, upstream_assignment: {existing_assignment:?}, upstream_actor_id: {upstream_actor_id:?}"));
+            let Some(splits) = get_upstream_actor_splits(upstream_actor_id) else {
+                return Err(anyhow::anyhow!("upstream assignment not found, fragment_id: {fragment_id}, upstream_fragment_id: {upstream_source_fragment_id}, actor_id: {actor_id}, upstream_actor_id: {upstream_actor_id:?}"));
             };
+
             Ok((
                 actor_id,
-                splits.clone(),
+                splits,
             ))
         })
         .collect()
@@ -571,29 +633,33 @@ fn align_splits(
 
 /// Note: the `PartialEq` and `Ord` impl just compares the number of splits.
 #[derive(Debug)]
-struct ActorSplitsAssignment<T: SplitMetaData> {
-    actor_id: ActorId,
+struct SplitsAssignment<I, T: SplitMetaData> {
+    actor_id: I,
     splits: Vec<T>,
 }
 
-impl<T: SplitMetaData + Clone> Eq for ActorSplitsAssignment<T> {}
+impl<I, T: SplitMetaData + Clone> Eq for SplitsAssignment<I, T> {}
 
-impl<T: SplitMetaData + Clone> PartialEq<Self> for ActorSplitsAssignment<T> {
+impl<I, T: SplitMetaData + Clone> PartialEq<Self> for SplitsAssignment<I, T> {
     fn eq(&self, other: &Self) -> bool {
         self.splits.len() == other.splits.len()
     }
 }
 
-impl<T: SplitMetaData + Clone> PartialOrd<Self> for ActorSplitsAssignment<T> {
+impl<I: Ord, T: SplitMetaData + Clone> PartialOrd<Self> for SplitsAssignment<I, T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<T: SplitMetaData + Clone> Ord for ActorSplitsAssignment<T> {
+impl<I: Ord, T: SplitMetaData + Clone> Ord for SplitsAssignment<I, T> {
     fn cmp(&self, other: &Self) -> Ordering {
         // Note: this is reversed order, to make BinaryHeap a min heap.
-        other.splits.len().cmp(&self.splits.len())
+        other
+            .splits
+            .len()
+            .cmp(&self.splits.len())
+            .then(self.actor_id.cmp(&other.actor_id))
     }
 }
 
@@ -605,7 +671,7 @@ pub struct SplitDiffOptions {
     pub enable_adaptive: bool,
 }
 
-#[allow(clippy::derivable_impls)]
+#[expect(clippy::derivable_impls)]
 impl Default for SplitDiffOptions {
     fn default() -> Self {
         SplitDiffOptions {
@@ -668,9 +734,9 @@ mod tests {
     #[test]
     fn test_drop_splits() {
         let mut actor_splits: HashMap<ActorId, _> = HashMap::new();
-        actor_splits.insert(0, vec![TestSplit { id: 0 }, TestSplit { id: 1 }]);
-        actor_splits.insert(1, vec![TestSplit { id: 2 }, TestSplit { id: 3 }]);
-        actor_splits.insert(2, vec![TestSplit { id: 4 }, TestSplit { id: 5 }]);
+        actor_splits.insert(0.into(), vec![TestSplit { id: 0 }, TestSplit { id: 1 }]);
+        actor_splits.insert(1.into(), vec![TestSplit { id: 2 }, TestSplit { id: 3 }]);
+        actor_splits.insert(2.into(), vec![TestSplit { id: 4 }, TestSplit { id: 5 }]);
 
         let mut prev_split_to_actor = HashMap::new();
         for (actor_id, splits) in &actor_splits {
@@ -728,7 +794,7 @@ mod tests {
     #[test]
     fn test_drop_splits_to_empty() {
         let mut actor_splits: HashMap<ActorId, _> = HashMap::new();
-        actor_splits.insert(0, vec![TestSplit { id: 0 }]);
+        actor_splits.insert(0.into(), vec![TestSplit { id: 0 }]);
 
         let discovered_splits: BTreeMap<SplitId, TestSplit> = BTreeMap::new();
 
@@ -750,7 +816,7 @@ mod tests {
 
     #[test]
     fn test_reassign_splits() {
-        let actor_splits = HashMap::new();
+        let actor_splits: HashMap<u32, _> = HashMap::new();
         let discovered_splits: BTreeMap<SplitId, TestSplit> = BTreeMap::new();
         assert!(
             reassign_splits(
@@ -776,7 +842,7 @@ mod tests {
             assert!(splits.is_empty())
         }
 
-        let actor_splits = (0..3).map(|i| (i, vec![])).collect();
+        let actor_splits = (0..3).map(|i| (i.into(), vec![])).collect();
         let discovered_splits: BTreeMap<SplitId, TestSplit> = (0..3)
             .map(|i| {
                 let split = TestSplit { id: i };
@@ -798,7 +864,9 @@ mod tests {
 
         check_all_splits(&discovered_splits, &diff);
 
-        let actor_splits = (0..3).map(|i| (i, vec![TestSplit { id: i }])).collect();
+        let actor_splits = (0..3)
+            .map(|i| (i.into(), vec![TestSplit { id: i }]))
+            .collect();
         let discovered_splits: BTreeMap<SplitId, TestSplit> = (0..5)
             .map(|i| {
                 let split = TestSplit { id: i };
@@ -821,10 +889,11 @@ mod tests {
 
         check_all_splits(&discovered_splits, &diff);
 
-        let mut actor_splits: HashMap<ActorId, Vec<TestSplit>> =
-            (0..3).map(|i| (i, vec![TestSplit { id: i }])).collect();
-        actor_splits.insert(3, vec![]);
-        actor_splits.insert(4, vec![]);
+        let mut actor_splits: HashMap<ActorId, Vec<TestSplit>> = (0..3)
+            .map(|i| (i.into(), vec![TestSplit { id: i }]))
+            .collect();
+        actor_splits.insert(3.into(), vec![]);
+        actor_splits.insert(4.into(), vec![]);
 
         let discovered_splits: BTreeMap<SplitId, TestSplit> = (0..5)
             .map(|i| {

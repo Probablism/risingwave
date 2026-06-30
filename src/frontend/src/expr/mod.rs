@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ use risingwave_pb::expr::{ExprNode, ProjectSetSelectItem};
 use user_defined_function::UserDefinedFunctionDisplay;
 
 use crate::error::{ErrorCode, Result as RwResult};
+use crate::session::current;
 
 mod agg_call;
 mod correlated_input_ref;
@@ -47,12 +48,13 @@ mod expr_mutator;
 mod expr_rewriter;
 mod expr_visitor;
 pub mod function_impl;
+mod secret_ref;
 mod session_timezone;
 mod type_inference;
 mod utils;
 
 pub use agg_call::AggCall;
-pub use correlated_input_ref::{CorrelatedId, CorrelatedInputRef, Depth};
+pub use correlated_input_ref::{CorrelatedId, CorrelatedInputRef, Depth, InputRefDepthRewriter};
 pub use expr_mutator::ExprMutator;
 pub use expr_rewriter::{ExprRewriter, default_rewrite_expr};
 pub use expr_visitor::{ExprVisitor, default_visit_expr};
@@ -64,6 +66,7 @@ pub use now::{InlineNowProcTime, Now, NowProcTimeFinder};
 pub use parameter::Parameter;
 pub use pure::*;
 pub use risingwave_pb::expr::expr_node::Type as ExprType;
+pub use secret_ref::SecretRef;
 pub use session_timezone::{SessionTimezone, TimestamptzExprFinder};
 pub use subquery::{Subquery, SubqueryKind};
 pub use table_function::{TableFunction, TableFunctionType};
@@ -72,17 +75,64 @@ pub use user_defined_function::UserDefinedFunction;
 pub use utils::*;
 pub use window_function::WindowFunction;
 
-const EXPR_DEPTH_THRESHOLD: usize = 30;
-const EXPR_TOO_DEEP_NOTICE: &str = "Some expression is too complicated. \
+pub(crate) const EXPR_DEPTH_THRESHOLD: usize = 30;
+pub(crate) const EXPR_TOO_DEEP_NOTICE: &str = "Some expression is too complicated. \
 Consider simplifying or splitting the query if you encounter any issues.";
+
+pub(crate) fn reject_impure(expr: impl Into<ExprImpl>, context: &str) -> RwResult<()> {
+    if let Some(impure_expr_desc) = impure_expr_desc(&expr.into()) {
+        let msg = format!(
+            "using an impure expression ({impure_expr_desc}) in {context} \
+             on a retract stream may lead to inconsistent results"
+        );
+        if current::config()
+            .is_some_and(|c| c.read().streaming_unsafe_allow_unmaterialized_impure_expr())
+        {
+            current::notice_to_user(msg);
+        } else {
+            return Err(ErrorCode::NotSupported(
+                msg,
+                "rewrite the query to extract the impure expression into the select list, \
+                 or set `streaming_unsafe_allow_unmaterialized_impure_expr` to allow \
+                 the behavior at the risk of inconsistent results or panics during execution"
+                    .into(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
 
 /// the trait of bound expressions
 pub trait Expr: Into<ExprImpl> {
     /// Get the return type of the expr
     fn return_type(&self) -> DataType;
 
-    /// Serialize the expression
-    fn to_expr_proto(&self) -> ExprNode;
+    /// Try to serialize the expression, returning an error if it's impossible.
+    fn try_to_expr_proto(&self) -> Result<ExprNode, String>;
+
+    /// Serialize the expression. Panic if it's impossible.
+    fn to_expr_proto(&self) -> ExprNode {
+        self.try_to_expr_proto()
+            .expect("failed to serialize expression to protobuf")
+    }
+
+    /// Serialize the expression. Returns an error if this will result in an impure expression on a
+    /// retract stream, which may lead to inconsistent results.
+    fn to_expr_proto_checked_pure(
+        &self,
+        retract: bool,
+        context: &str,
+    ) -> crate::error::Result<ExprNode>
+    where
+        Self: Clone,
+    {
+        if retract {
+            reject_impure(self.clone(), context)?;
+        }
+        self.try_to_expr_proto()
+            .map_err(|e| ErrorCode::InternalError(e).into())
+    }
 }
 
 macro_rules! impl_expr_impl {
@@ -114,9 +164,9 @@ macro_rules! impl_expr_impl {
                 }
             }
 
-            fn to_expr_proto(&self) -> ExprNode {
+            fn try_to_expr_proto(&self) -> Result<ExprNode, String> {
                 match self {
-                    $(ExprImpl::$t(expr) => expr.to_expr_proto(),)*
+                    $(ExprImpl::$t(expr) => expr.try_to_expr_proto(),)*
                 }
             }
         }
@@ -137,6 +187,7 @@ impl_expr_impl!(
     UserDefinedFunction,
     Parameter,
     Now,
+    SecretRef,
 );
 
 impl ExprImpl {
@@ -185,11 +236,7 @@ impl ExprImpl {
     /// A literal list value.
     #[inline(always)]
     pub fn literal_list(v: ListValue, element_type: DataType) -> Self {
-        Literal::new(
-            Some(v.to_scalar_value()),
-            DataType::List(Box::new(element_type)),
-        )
-        .into()
+        Literal::new(Some(v.to_scalar_value()), DataType::list(element_type)).into()
     }
 
     /// Takes the expression, leaving a literal null of the same type in its place.
@@ -434,27 +481,42 @@ macro_rules! impl_has_variant {
 
 impl_has_variant! {InputRef, Literal, FunctionCall, FunctionCallWithLambda, AggCall, Subquery, TableFunction, WindowFunction, UserDefinedFunction, Now}
 
+/// Inequality condition between two input columns with clearer semantics.
+/// Represents: `left_col <op> right_col` where op is one of `<`, `<=`, `>`, `>=`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InequalityInputPair {
-    /// Input index of greater side of inequality.
-    pub(crate) key_required_larger: usize,
-    /// Input index of less side of inequality.
-    pub(crate) key_required_smaller: usize,
-    /// greater >= less + `delta_expression`
-    pub(crate) delta_expression: Option<(ExprType, ExprImpl)>,
+    /// Index of the left side column (from left input).
+    pub left_idx: usize,
+    /// Index of the right side column (from right input, NOT offset by `left_cols_num`).
+    pub right_idx: usize,
+    /// Comparison operator: `left_col <op> right_col`.
+    pub op: ExprType,
 }
 
 impl InequalityInputPair {
-    fn new(
-        key_required_larger: usize,
-        key_required_smaller: usize,
-        delta_expression: Option<(ExprType, ExprImpl)>,
-    ) -> Self {
+    pub fn new(left_idx: usize, right_idx: usize, op: ExprType) -> Self {
+        debug_assert!(matches!(
+            op,
+            ExprType::LessThan
+                | ExprType::LessThanOrEqual
+                | ExprType::GreaterThan
+                | ExprType::GreaterThanOrEqual
+        ));
         Self {
-            key_required_larger,
-            key_required_smaller,
-            delta_expression,
+            left_idx,
+            right_idx,
+            op,
         }
+    }
+
+    /// Returns true if the left side has larger values based on the operator.
+    /// For `>` and `>=`, left side is larger.
+    /// State cleanup applies to the side with larger values.
+    pub fn left_side_is_larger(&self) -> bool {
+        matches!(
+            self.op,
+            ExprType::GreaterThan | ExprType::GreaterThanOrEqual
+        )
     }
 }
 
@@ -572,11 +634,8 @@ impl ExprImpl {
         collector.correlated_indices
     }
 
-    /// Checks whether this is a constant expr that can be evaluated over a dummy chunk.
-    ///
-    /// The expression tree should only consist of literals and **pure** function calls.
-    pub fn is_const(&self) -> bool {
-        let only_literal_and_func = {
+    pub fn only_literal_and_func(&self) -> bool {
+        {
             struct HasOthers {
                 has_others: bool,
             }
@@ -592,7 +651,8 @@ impl ExprImpl {
                         | ExprImpl::WindowFunction(_)
                         | ExprImpl::UserDefinedFunction(_)
                         | ExprImpl::Parameter(_)
-                        | ExprImpl::Now(_) => self.has_others = true,
+                        | ExprImpl::Now(_)
+                        | ExprImpl::SecretRef(_) => self.has_others = true,
                         ExprImpl::Literal(_inner) => {}
                         ExprImpl::FunctionCall(inner) => {
                             if !self.is_short_circuit(inner) {
@@ -631,11 +691,14 @@ impl ExprImpl {
             let mut visitor = HasOthers { has_others: false };
             visitor.visit_expr(self);
             !visitor.has_others
-        };
+        }
+    }
 
-        let is_pure = self.is_pure();
-
-        only_literal_and_func && is_pure
+    /// Checks whether this is a constant expr that can be evaluated over a dummy chunk.
+    ///
+    /// The expression tree should only consist of literals and **pure** function calls.
+    pub fn is_const(&self) -> bool {
+        self.only_literal_and_func() && self.is_pure()
     }
 
     /// Returns the `InputRefs` of an Equality predicate if it matches
@@ -745,56 +808,11 @@ impl ExprImpl {
         }
     }
 
-    /// Accepts expressions of the form `InputRef cmp InputRef [+- const_expr]` or
-    /// `InputRef [+- const_expr] cmp InputRef`.
-    pub(crate) fn as_input_comparison_cond(&self) -> Option<InequalityInputPair> {
-        if let ExprImpl::FunctionCall(function_call) = self {
-            match function_call.func_type() {
-                ty @ (ExprType::LessThan
-                | ExprType::LessThanOrEqual
-                | ExprType::GreaterThan
-                | ExprType::GreaterThanOrEqual) => {
-                    let (_, mut op1, mut op2) = function_call.clone().decompose_as_binary();
-                    if matches!(ty, ExprType::LessThan | ExprType::LessThanOrEqual) {
-                        std::mem::swap(&mut op1, &mut op2);
-                    }
-                    if let (Some((lft_input, lft_offset)), Some((rht_input, rht_offset))) =
-                        (op1.as_input_offset(), op2.as_input_offset())
-                    {
-                        match (lft_offset, rht_offset) {
-                            (Some(_), Some(_)) => None,
-                            (None, rht_offset @ Some(_)) => {
-                                Some(InequalityInputPair::new(lft_input, rht_input, rht_offset))
-                            }
-                            (Some((operator, operand)), None) => Some(InequalityInputPair::new(
-                                lft_input,
-                                rht_input,
-                                Some((
-                                    if operator == ExprType::Add {
-                                        ExprType::Subtract
-                                    } else {
-                                        ExprType::Add
-                                    },
-                                    operand,
-                                )),
-                            )),
-                            (None, None) => {
-                                Some(InequalityInputPair::new(lft_input, rht_input, None))
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-
     /// Returns the `InputRef` and offset of a predicate if it matches
     /// the form `InputRef [+- const_expr]`, else returns None.
+    ///
+    /// Deprecated: Only used by `as_input_comparison_cond`.
+    #[expect(dead_code)]
     fn as_input_offset(&self) -> Option<(usize, Option<(ExprType, ExprImpl)>)> {
         match self {
             ExprImpl::InputRef(input_ref) => Some((input_ref.index(), None)),
@@ -948,6 +966,22 @@ impl ExprImpl {
         }
     }
 
+    /// Serialize the expression. Returns an error if this will result in an impure expression on a
+    /// retract stream, which may lead to inconsistent results.
+    pub fn to_project_set_select_item_proto_checked_pure(
+        &self,
+        retract: bool,
+    ) -> crate::error::Result<ProjectSetSelectItem> {
+        use risingwave_pb::expr::project_set_select_item::SelectItem::*;
+
+        Ok(ProjectSetSelectItem {
+            select_item: Some(match self {
+                ExprImpl::TableFunction(tf) => TableFunction(tf.to_protobuf_checked_pure(retract)?),
+                expr => Expr(expr.to_expr_proto_checked_pure(retract, "SELECT list")?),
+            }),
+        })
+    }
+
     pub fn from_expr_proto(proto: &ExprNode) -> RwResult<Self> {
         let rex_node = proto.get_rex_node()?;
         let ret_type = proto.get_return_type()?.into();
@@ -969,6 +1003,12 @@ impl ExprImpl {
                 )?))
             }
             RexNode::Now(_) => Self::Now(Box::new(Now {})),
+            RexNode::SecretRef(sr) => Self::SecretRef(Box::new(SecretRef {
+                secret_id: sr.secret_id.into(),
+                ref_as: risingwave_pb::secret::secret_ref::RefAsType::try_from(sr.ref_as)
+                    .unwrap_or(risingwave_pb::secret::secret_ref::RefAsType::Text),
+                secret_name: format!("<secret:{}>", sr.secret_id),
+            })),
         })
     }
 }
@@ -1004,6 +1044,7 @@ impl std::fmt::Debug for ExprImpl {
                 }
                 Self::Parameter(arg0) => f.debug_tuple("Parameter").field(arg0).finish(),
                 Self::Now(_) => f.debug_tuple("Now").finish(),
+                Self::SecretRef(arg0) => f.debug_tuple("SecretRef").field(arg0).finish(),
             };
         }
         match self {
@@ -1019,6 +1060,7 @@ impl std::fmt::Debug for ExprImpl {
             Self::UserDefinedFunction(x) => write!(f, "{:?}", x),
             Self::Parameter(x) => write!(f, "{:?}", x),
             Self::Now(x) => write!(f, "{:?}", x),
+            Self::SecretRef(x) => write!(f, "Secret({})", x.secret_name),
         }
     }
 }
@@ -1080,6 +1122,7 @@ impl std::fmt::Debug for ExprDisplay<'_> {
             }
             ExprImpl::Parameter(x) => write!(f, "{:?}", x),
             ExprImpl::Now(x) => write!(f, "{:?}", x),
+            ExprImpl::SecretRef(x) => write!(f, "Secret({})", x.secret_name),
         }
     }
 }
@@ -1111,6 +1154,8 @@ use crate::utils::Condition;
 
 #[cfg(test)]
 mod tests {
+    use risingwave_pb::secret::secret_ref::RefAsType;
+
     use super::*;
 
     #[test]
@@ -1119,5 +1164,27 @@ mod tests {
         e = FunctionCall::new(ExprType::Not, vec![e]).unwrap().into();
         let s = format!("{:#?}", e);
         assert!(s.contains("return_type: Boolean"))
+    }
+
+    #[test]
+    fn test_secret_ref_display_contains_name() {
+        let expr = ExprImpl::SecretRef(Box::new(SecretRef {
+            secret_id: 42.into(),
+            ref_as: RefAsType::Text,
+            secret_name: "test_secret".to_owned(),
+        }));
+
+        assert_eq!(format!("{expr:?}"), "Secret(test_secret)");
+        assert_eq!(
+            format!(
+                "{:?}",
+                ExprDisplay {
+                    expr: &expr,
+                    input_schema: Schema::empty(),
+                }
+            ),
+            "Secret(test_secret)"
+        );
+        assert!(format!("{expr:#?}").contains("test_secret"));
     }
 }

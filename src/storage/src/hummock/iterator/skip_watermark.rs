@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ use risingwave_hummock_sdk::table_watermark::{
 };
 
 use super::SkipWatermarkState;
-use crate::compaction_catalog_manager::CompactionCatalogAgentRef;
+use crate::compaction_catalog_manager::{CompactionCatalogAgentRef, ValueWatermarkColumnSerdeRef};
 use crate::hummock::HummockResult;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::value::HummockValue;
@@ -41,7 +41,7 @@ pub struct SkipWatermarkIterator<I, S> {
     /// The stats of skipped key-value pairs for each table.
     skipped_entry_table_stats: TableStatsMap,
     /// The id of table currently undergoing processing.
-    last_table_id: Option<u32>,
+    last_table_id: Option<TableId>,
     /// The stats of table currently undergoing processing.
     last_table_stats: TableStats,
 }
@@ -75,15 +75,19 @@ impl<I: HummockIterator<Direction = Forward>, S: SkipWatermarkState> SkipWaterma
         // advance key and watermark in an interleave manner until nothing
         // changed after the method is called.
         while self.inner.is_valid() {
-            if !self.state.should_delete(&self.inner.key()) {
+            if !self
+                .state
+                .should_delete(&self.inner.key(), self.inner.value())
+            {
                 break;
             }
 
-            if self.last_table_id.is_none_or(|last_table_id| {
-                last_table_id != self.inner.key().user_key.table_id.table_id
-            }) {
+            if self
+                .last_table_id
+                .is_none_or(|last_table_id| last_table_id != self.inner.key().user_key.table_id)
+            {
                 self.add_last_table_stats();
-                self.last_table_id = Some(self.inner.key().user_key.table_id.table_id);
+                self.last_table_id = Some(self.inner.key().user_key.table_id);
             }
             self.last_table_stats.total_key_count -= 1;
             self.last_table_stats.total_key_size -= self.inner.key().encoded_len() as i64;
@@ -177,7 +181,7 @@ impl SkipWatermarkState for PkPrefixSkipWatermarkState {
         !self.remain_watermarks.is_empty()
     }
 
-    fn should_delete(&mut self, key: &FullKey<&[u8]>) -> bool {
+    fn should_delete(&mut self, key: &FullKey<&[u8]>, value: HummockValue<&[u8]>) -> bool {
         if let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
             let key_table_id = key.user_key.table_id;
             let (key_vnode, inner_key) = key.user_key.table_key.split_vnode();
@@ -191,7 +195,7 @@ impl SkipWatermarkState for PkPrefixSkipWatermarkState {
                 Ordering::Greater => {
                     // The current key has advanced over the watermark.
                     // We may advance the watermark before advancing the key.
-                    return self.advance_watermark(key);
+                    return self.advance_watermark(key, value);
                 }
             }
         }
@@ -222,7 +226,7 @@ impl SkipWatermarkState for PkPrefixSkipWatermarkState {
     /// filter out the current or future key.
     ///
     /// Return a flag indicating whether the current key will be filtered by the current watermark.
-    fn advance_watermark(&mut self, key: &FullKey<&[u8]>) -> bool {
+    fn advance_watermark(&mut self, key: &FullKey<&[u8]>, _value: HummockValue<&[u8]>) -> bool {
         let key_table_id = key.user_key.table_id;
         let (key_vnode, inner_key) = key.user_key.table_key.split_vnode();
         while let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
@@ -292,7 +296,7 @@ impl PkPrefixSkipWatermarkState {
     }
 
     pub fn from_safe_epoch_watermarks(
-        safe_epoch_watermarks: BTreeMap<u32, TableWatermarks>,
+        safe_epoch_watermarks: BTreeMap<TableId, TableWatermarks>,
     ) -> Self {
         let watermarks = safe_epoch_read_table_watermarks_impl(safe_epoch_watermarks);
         Self::new(watermarks)
@@ -305,7 +309,7 @@ pub struct NonPkPrefixSkipWatermarkState {
     compaction_catalog_agent_ref: CompactionCatalogAgentRef,
 
     last_serde: Option<(OrderedRowSerde, OrderedRowSerde, usize)>,
-    last_table_id: Option<u32>,
+    last_table_id: Option<TableId>,
 }
 
 impl NonPkPrefixSkipWatermarkState {
@@ -323,7 +327,7 @@ impl NonPkPrefixSkipWatermarkState {
     }
 
     pub fn from_safe_epoch_watermarks(
-        safe_epoch_watermarks: BTreeMap<u32, TableWatermarks>,
+        safe_epoch_watermarks: BTreeMap<TableId, TableWatermarks>,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
     ) -> Self {
         let watermarks = safe_epoch_read_table_watermarks_impl(safe_epoch_watermarks);
@@ -337,18 +341,15 @@ impl SkipWatermarkState for NonPkPrefixSkipWatermarkState {
         !self.remain_watermarks.is_empty()
     }
 
-    fn should_delete(&mut self, key: &FullKey<&[u8]>) -> bool {
+    fn should_delete(&mut self, key: &FullKey<&[u8]>, value: HummockValue<&[u8]>) -> bool {
         if let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
             let key_table_id = key.user_key.table_id;
             {
                 if self
                     .last_table_id
-                    .is_none_or(|last_table_id| last_table_id != key_table_id.table_id())
+                    .is_none_or(|last_table_id| last_table_id != key_table_id)
                 {
-                    self.last_table_id = Some(key_table_id.table_id());
-                    self.last_serde = self
-                        .compaction_catalog_agent_ref
-                        .watermark_serde(table_id.table_id());
+                    self.last_table_id = Some(key_table_id);
                 }
             }
 
@@ -358,6 +359,10 @@ impl SkipWatermarkState for NonPkPrefixSkipWatermarkState {
                     return false;
                 }
                 Ordering::Equal => {
+                    if self.last_serde.is_none() {
+                        self.last_serde =
+                            self.compaction_catalog_agent_ref.watermark_serde(*table_id);
+                    }
                     let (pk_prefix_serde, watermark_col_serde, watermark_col_idx_in_pk) =
                         self.last_serde.as_ref().unwrap();
                     let row = pk_prefix_serde
@@ -375,7 +380,7 @@ impl SkipWatermarkState for NonPkPrefixSkipWatermarkState {
                 Ordering::Greater => {
                     // The current key has advanced over the watermark.
                     // We may advance the watermark before advancing the key.
-                    return self.advance_watermark(key);
+                    return self.advance_watermark(key, value);
                 }
             }
         }
@@ -383,44 +388,51 @@ impl SkipWatermarkState for NonPkPrefixSkipWatermarkState {
     }
 
     fn reset_watermark(&mut self) {
+        self.last_serde = None;
         self.remain_watermarks = self
             .watermarks
             .iter()
             .flat_map(|(table_id, read_watermarks)| {
-                let watermark_serde = self.compaction_catalog_agent_ref.watermark_serde(table_id.table_id()).map(|(_pk_serde, watermark_serde, _watermark_col_idx_in_pk)| watermark_serde);
+                let watermark_serde = self.compaction_catalog_agent_ref.watermark_serde(*table_id).map(|(_pk_serde, watermark_serde, _watermark_col_idx_in_pk)| watermark_serde);
 
                 read_watermarks
                     .vnode_watermarks
                     .iter()
-                    .map(move |(vnode, watermarks)| {
-                        (
+                    .flat_map(move |(vnode, watermarks)| {
+                        // TODO(ttl): if the watermark column is in the value, we may get a `None` here, support it.
+                        let watermark_serde = watermark_serde.as_ref()?;
+                        Some((
                             *table_id,
                             *vnode,
                             read_watermarks.direction,
                             {
-                                let watermark_serde = watermark_serde.as_ref().unwrap();
                                 let row = watermark_serde
                                 .deserialize(watermarks).unwrap_or_else(|_| {
                                     panic!("Failed to deserialize watermark {:?} serde data_types {:?} order_types {:?}", watermarks, watermark_serde.get_data_types(), watermark_serde.get_order_types());
                                 });
                                 row[0].clone()
                             },
-                        )
+                        ))
                     })
             })
             .collect();
     }
 
-    fn advance_watermark(&mut self, key: &FullKey<&[u8]>) -> bool {
+    fn advance_watermark(&mut self, key: &FullKey<&[u8]>, _value: HummockValue<&[u8]>) -> bool {
         let key_table_id = key.user_key.table_id;
         let (key_vnode, inner_key) = key.user_key.table_key.split_vnode();
         while let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
             match (table_id, vnode).cmp(&(&key_table_id, &key_vnode)) {
                 Ordering::Less => {
                     self.remain_watermarks.pop_front();
+                    self.last_serde = None;
                     continue;
                 }
                 Ordering::Equal => {
+                    if self.last_serde.is_none() {
+                        self.last_serde =
+                            self.compaction_catalog_agent_ref.watermark_serde(*table_id);
+                    }
                     let (pk_prefix_serde, watermark_col_serde, watermark_col_idx_in_pk) =
                         self.last_serde.as_ref().unwrap();
 
@@ -451,6 +463,174 @@ pub type PkPrefixSkipWatermarkIterator<I> = SkipWatermarkIterator<I, PkPrefixSki
 pub type NonPkPrefixSkipWatermarkIterator<I> =
     SkipWatermarkIterator<I, NonPkPrefixSkipWatermarkState>;
 
+pub type ValueSkipWatermarkIterator<I> = SkipWatermarkIterator<I, ValueSkipWatermarkState>;
+
+pub struct ValueSkipWatermarkState {
+    pub watermarks: BTreeMap<TableId, ReadTableWatermark>,
+    remain_watermarks: VecDeque<(TableId, VirtualNode, WatermarkDirection, Bytes)>,
+    compaction_catalog_agent_ref: CompactionCatalogAgentRef,
+    last_serde: Option<ValueWatermarkColumnSerdeRef>,
+    last_table_id: Option<TableId>,
+}
+
+impl ValueSkipWatermarkState {
+    pub fn new(
+        watermarks: BTreeMap<TableId, ReadTableWatermark>,
+        compaction_catalog_agent_ref: CompactionCatalogAgentRef,
+    ) -> Self {
+        Self {
+            remain_watermarks: VecDeque::new(),
+            watermarks,
+            compaction_catalog_agent_ref,
+            last_serde: None,
+            last_table_id: None,
+        }
+    }
+
+    pub fn from_safe_epoch_watermarks(
+        safe_epoch_watermarks: BTreeMap<TableId, TableWatermarks>,
+        compaction_catalog_agent_ref: CompactionCatalogAgentRef,
+    ) -> Self {
+        let watermarks = safe_epoch_read_table_watermarks_impl(safe_epoch_watermarks);
+        Self::new(watermarks, compaction_catalog_agent_ref)
+    }
+
+    pub fn may_delete(&self, key: &FullKey<&[u8]>) -> bool {
+        let table_id = key.user_key.table_id;
+        self.watermarks.contains_key(&table_id)
+    }
+}
+
+impl SkipWatermarkState for ValueSkipWatermarkState {
+    #[inline(always)]
+    fn has_watermark(&self) -> bool {
+        !self.remain_watermarks.is_empty()
+    }
+
+    fn should_delete(&mut self, key: &FullKey<&[u8]>, value: HummockValue<&[u8]>) -> bool {
+        if let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
+            let key_table_id = key.user_key.table_id;
+            let key_vnode = key.user_key.table_key.vnode_part();
+            if self
+                .last_table_id
+                .is_none_or(|last_table_id| last_table_id != key_table_id)
+            {
+                self.last_table_id = Some(key_table_id);
+            }
+            match (&key_table_id, &key_vnode).cmp(&(table_id, vnode)) {
+                Ordering::Less => {
+                    return false;
+                }
+                Ordering::Equal => {
+                    let HummockValue::Put(value) = value else {
+                        return false;
+                    };
+                    if self.last_serde.is_none() {
+                        self.last_serde = self
+                            .compaction_catalog_agent_ref
+                            .value_watermark_serde(*table_id);
+                    }
+                    let last_serde = self.last_serde.as_ref().unwrap();
+                    let Ok(watermark_column_value) = last_serde.deserialize(value) else {
+                        tracing::error!(
+                            ?table_id,
+                            ?vnode,
+                            ?value,
+                            "Failed to deserialize watermark column"
+                        );
+                        return false;
+                    };
+                    let Some(watermark_column_value) = watermark_column_value else {
+                        tracing::debug!(
+                            ?table_id,
+                            ?vnode,
+                            ?value,
+                            "The specified watermark column was not found in the value, likely due to the use of a non-current catalog. Restarting the compactor should resolve this issue."
+                        );
+                        return false;
+                    };
+                    return direction.key_filter_by_watermark(&watermark_column_value, watermark);
+                }
+                Ordering::Greater => {
+                    // The current key has advanced over the watermark.
+                    // We may advance the watermark before advancing the key.
+                    return self.advance_watermark(key, value);
+                }
+            }
+        }
+        false
+    }
+
+    fn reset_watermark(&mut self) {
+        self.last_serde = None;
+        self.remain_watermarks = self
+            .watermarks
+            .iter()
+            .flat_map(|(table_id, read_watermarks)| {
+                read_watermarks
+                    .vnode_watermarks
+                    .iter()
+                    .map(|(vnode, watermarks)| {
+                        (
+                            *table_id,
+                            *vnode,
+                            read_watermarks.direction,
+                            watermarks.clone(),
+                        )
+                    })
+            })
+            .collect();
+    }
+
+    fn advance_watermark(&mut self, key: &FullKey<&[u8]>, value: HummockValue<&[u8]>) -> bool {
+        let key_table_id = key.user_key.table_id;
+        let key_vnode = key.user_key.table_key.vnode_part();
+        while let Some((table_id, vnode, direction, watermark)) = self.remain_watermarks.front() {
+            match (table_id, vnode).cmp(&(&key_table_id, &key_vnode)) {
+                Ordering::Less => {
+                    self.remain_watermarks.pop_front();
+                    self.last_serde = None;
+                    continue;
+                }
+                Ordering::Equal => {
+                    let HummockValue::Put(value) = value else {
+                        return false;
+                    };
+                    if self.last_serde.is_none() {
+                        self.last_serde = self
+                            .compaction_catalog_agent_ref
+                            .value_watermark_serde(*table_id);
+                    }
+                    let last_serde = self.last_serde.as_ref().unwrap();
+                    let Ok(watermark_column_value) = last_serde.deserialize(value) else {
+                        tracing::error!(
+                            ?table_id,
+                            ?vnode,
+                            ?value,
+                            "Failed to deserialize watermark column."
+                        );
+                        return false;
+                    };
+                    let Some(watermark_column_value) = watermark_column_value else {
+                        tracing::warn!(
+                            ?table_id,
+                            ?vnode,
+                            ?value,
+                            "The specified watermark column was not found in the value, likely due to the use of a non-current catalog. Restarting the compactor should resolve this issue."
+                        );
+                        return false;
+                    };
+                    return direction.key_filter_by_watermark(&watermark_column_value, watermark);
+                }
+                Ordering::Greater => {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
@@ -474,9 +654,10 @@ mod tests {
     use crate::compaction_catalog_manager::{
         CompactionCatalogAgent, FilterKeyExtractorImpl, FullKeyFilterKeyExtractor,
     };
+    use crate::hummock::HummockValue;
     use crate::hummock::iterator::{
         HummockIterator, MergeIterator, NonPkPrefixSkipWatermarkIterator,
-        NonPkPrefixSkipWatermarkState, PkPrefixSkipWatermarkIterator,
+        NonPkPrefixSkipWatermarkState, PkPrefixSkipWatermarkIterator, SkipWatermarkState,
     };
     use crate::hummock::shared_buffer::shared_buffer_batch::{
         SharedBufferBatch, SharedBufferValue,
@@ -616,6 +797,83 @@ mod tests {
         )
     }
 
+    fn gen_full_key(table_id: TableId, vnode: usize, inner_key: &str) -> FullKey<Bytes> {
+        FullKey {
+            user_key: UserKey {
+                table_id,
+                table_key: gen_key_from_str(VirtualNode::from_index(vnode), inner_key),
+            },
+            epoch_with_gap: EpochWithGap::new_from_epoch(EPOCH),
+        }
+    }
+
+    fn assert_pk_prefix_decision_stable_after_progress(
+        watermarks: BTreeMap<TableId, ReadTableWatermark>,
+        progressed_key: FullKey<Bytes>,
+        later_key: FullKey<Bytes>,
+    ) {
+        let mut fresh_state = PkPrefixSkipWatermarkState::new(watermarks.clone());
+        fresh_state.reset_watermark();
+
+        let mut advanced_state = PkPrefixSkipWatermarkState::new(watermarks);
+        advanced_state.reset_watermark();
+
+        advanced_state.should_delete(&progressed_key.to_ref(), HummockValue::Put(&[]));
+
+        assert_eq!(
+            fresh_state.should_delete(&later_key.to_ref(), HummockValue::Put(&[])),
+            advanced_state.should_delete(&later_key.to_ref(), HummockValue::Put(&[])),
+            "pk-prefix watermark decision diverged after prior progress",
+        );
+    }
+
+    fn gen_non_pk_full_key(
+        table_id: TableId,
+        vnode: usize,
+        col_0: i32,
+        watermark_col: i32,
+        col_2: i32,
+        pk_serde: &OrderedRowSerde,
+    ) -> FullKey<Bytes> {
+        let pk = OwnedRow::new(vec![
+            Some(ScalarImpl::Int32(col_0)),
+            Some(ScalarImpl::Int32(watermark_col)),
+            Some(ScalarImpl::Int32(col_2)),
+        ]);
+        FullKey {
+            user_key: UserKey {
+                table_id,
+                table_key: serialize_pk_with_vnode(pk, pk_serde, VirtualNode::from_index(vnode)),
+            },
+            epoch_with_gap: EpochWithGap::new_from_epoch(EPOCH),
+        }
+    }
+
+    fn assert_non_pk_prefix_decision_stable_after_progress(
+        watermarks: BTreeMap<TableId, ReadTableWatermark>,
+        compaction_catalog_agent_ref: Arc<CompactionCatalogAgent>,
+        progressed_key: FullKey<Bytes>,
+        later_key: FullKey<Bytes>,
+    ) {
+        let mut fresh_state = NonPkPrefixSkipWatermarkState::new(
+            watermarks.clone(),
+            compaction_catalog_agent_ref.clone(),
+        );
+        fresh_state.reset_watermark();
+
+        let mut advanced_state =
+            NonPkPrefixSkipWatermarkState::new(watermarks, compaction_catalog_agent_ref);
+        advanced_state.reset_watermark();
+
+        advanced_state.should_delete(&progressed_key.to_ref(), HummockValue::Put(&[]));
+
+        assert_eq!(
+            fresh_state.should_delete(&later_key.to_ref(), HummockValue::Put(&[])),
+            advanced_state.should_delete(&later_key.to_ref(), HummockValue::Put(&[])),
+            "non-pk watermark decision diverged after prior progress",
+        );
+    }
+
     #[tokio::test]
     async fn test_no_watermark() {
         test_watermark(empty(), WatermarkDirection::Ascending).await;
@@ -657,6 +915,114 @@ mod tests {
     #[tokio::test]
     async fn test_advance_multi_vnode() {
         test_watermark(vec![(1, 2), (8, 0)], WatermarkDirection::Ascending).await;
+    }
+
+    #[test]
+    fn test_pk_prefix_watermark_decision_stable_after_prior_progress() {
+        let table_1 = TableId::new(1);
+        let table_2 = TableId::new(2);
+        let vnode = VirtualNode::from_index(0);
+        let watermarks = BTreeMap::from_iter([
+            (
+                table_1,
+                ReadTableWatermark {
+                    direction: WatermarkDirection::Ascending,
+                    vnode_watermarks: BTreeMap::from_iter(once((
+                        vnode,
+                        Bytes::from_static(b"mid"),
+                    ))),
+                },
+            ),
+            (
+                table_2,
+                ReadTableWatermark {
+                    direction: WatermarkDirection::Ascending,
+                    vnode_watermarks: BTreeMap::from_iter(once((
+                        vnode,
+                        Bytes::from_static(b"keep"),
+                    ))),
+                },
+            ),
+        ]);
+
+        assert_pk_prefix_decision_stable_after_progress(
+            watermarks.clone(),
+            gen_full_key(table_1, 0, "z-after-watermark"),
+            gen_full_key(table_2, 0, "drop-before-watermark"),
+        );
+
+        assert_pk_prefix_decision_stable_after_progress(
+            watermarks,
+            gen_full_key(table_1, 0, "z-after-watermark"),
+            gen_full_key(table_2, 0, "z-after-watermark"),
+        );
+    }
+
+    #[test]
+    fn test_non_pk_prefix_watermark_decision_stable_after_prior_progress() {
+        let table_1 = TableId::new(1);
+        let table_2 = TableId::new(2);
+        let vnode = VirtualNode::from_index(0);
+        let watermark_direction = WatermarkDirection::Ascending;
+        let watermark_col_serde =
+            OrderedRowSerde::new(vec![DataType::Int32], vec![OrderType::ascending()]);
+        let pk_serde = OrderedRowSerde::new(
+            vec![DataType::Int32, DataType::Int32, DataType::Int32],
+            vec![
+                OrderType::ascending(),
+                OrderType::ascending(),
+                OrderType::ascending(),
+            ],
+        );
+        let watermark_col_idx_in_pk = 1;
+        let watermark = serialize_pk(
+            OwnedRow::new(vec![Some(ScalarImpl::Int32(5))]),
+            &watermark_col_serde,
+        );
+
+        let watermarks = BTreeMap::from_iter([table_1, table_2].into_iter().map(|table_id| {
+            (
+                table_id,
+                ReadTableWatermark {
+                    direction: watermark_direction,
+                    vnode_watermarks: BTreeMap::from_iter(once((vnode, watermark.clone()))),
+                },
+            )
+        }));
+
+        let compaction_catalog_agent_ref = Arc::new(CompactionCatalogAgent::new(
+            FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor),
+            HashMap::from_iter(
+                [table_1, table_2]
+                    .into_iter()
+                    .map(|table_id| (table_id, VirtualNode::COUNT_FOR_TEST)),
+            ),
+            HashMap::from_iter([table_1, table_2].into_iter().map(|table_id| {
+                (
+                    table_id,
+                    Some((
+                        pk_serde.clone(),
+                        watermark_col_serde.clone(),
+                        watermark_col_idx_in_pk,
+                    )),
+                )
+            })),
+            HashMap::default(),
+        ));
+
+        assert_non_pk_prefix_decision_stable_after_progress(
+            watermarks.clone(),
+            compaction_catalog_agent_ref.clone(),
+            gen_non_pk_full_key(table_1, 0, 1, 8, 1, &pk_serde),
+            gen_non_pk_full_key(table_2, 0, 1, 3, 1, &pk_serde),
+        );
+
+        assert_non_pk_prefix_decision_stable_after_progress(
+            watermarks,
+            compaction_catalog_agent_ref,
+            gen_non_pk_full_key(table_1, 0, 1, 8, 1, &pk_serde),
+            gen_non_pk_full_key(table_2, 0, 1, 8, 1, &pk_serde),
+        );
     }
 
     #[tokio::test]
@@ -720,8 +1086,7 @@ mod tests {
                     vnode_watermarks: BTreeMap::default(),
                 };
 
-                let compaction_catalog_agent_ref =
-                    CompactionCatalogAgent::for_test(vec![TABLE_ID.into()]);
+                let compaction_catalog_agent_ref = CompactionCatalogAgent::for_test(vec![TABLE_ID]);
 
                 let mut iter = NonPkPrefixSkipWatermarkIterator::new(
                     shared_buffer_batch.clone().into_forward_iter(),
@@ -760,10 +1125,10 @@ mod tests {
                     FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor);
 
                 let table_id_to_vnode =
-                    HashMap::from_iter(once((TABLE_ID.table_id(), VirtualNode::COUNT_FOR_TEST)));
+                    HashMap::from_iter(once((TABLE_ID, VirtualNode::COUNT_FOR_TEST)));
 
                 let table_id_to_watermark_serde = HashMap::from_iter(once((
-                    TABLE_ID.table_id(),
+                    TABLE_ID,
                     Some((
                         pk_serde.clone(),
                         watermark_col_serde.clone(),
@@ -775,6 +1140,7 @@ mod tests {
                     full_key_filter_key_extractor,
                     table_id_to_vnode,
                     table_id_to_watermark_serde,
+                    HashMap::default(),
                 ));
 
                 let mut iter = NonPkPrefixSkipWatermarkIterator::new(
@@ -825,10 +1191,10 @@ mod tests {
                     FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor);
 
                 let table_id_to_vnode =
-                    HashMap::from_iter(once((TABLE_ID.table_id(), VirtualNode::COUNT_FOR_TEST)));
+                    HashMap::from_iter(once((TABLE_ID, VirtualNode::COUNT_FOR_TEST)));
 
                 let table_id_to_watermark_serde = HashMap::from_iter(once((
-                    TABLE_ID.table_id(),
+                    TABLE_ID,
                     Some((
                         pk_serde.clone(),
                         watermark_col_serde.clone(),
@@ -840,6 +1206,7 @@ mod tests {
                     full_key_filter_key_extractor,
                     table_id_to_vnode,
                     table_id_to_watermark_serde,
+                    HashMap::default(),
                 ));
 
                 let mut iter = NonPkPrefixSkipWatermarkIterator::new(
@@ -886,10 +1253,10 @@ mod tests {
                     FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor);
 
                 let table_id_to_vnode =
-                    HashMap::from_iter(once((TABLE_ID.table_id(), VirtualNode::COUNT_FOR_TEST)));
+                    HashMap::from_iter(once((TABLE_ID, VirtualNode::COUNT_FOR_TEST)));
 
                 let table_id_to_watermark_serde = HashMap::from_iter(once((
-                    TABLE_ID.table_id(),
+                    TABLE_ID,
                     Some((
                         pk_serde.clone(),
                         watermark_col_serde.clone(),
@@ -901,6 +1268,7 @@ mod tests {
                     full_key_filter_key_extractor,
                     table_id_to_vnode,
                     table_id_to_watermark_serde,
+                    HashMap::default(),
                 ));
 
                 let mut iter = NonPkPrefixSkipWatermarkIterator::new(
@@ -947,10 +1315,10 @@ mod tests {
                     FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor);
 
                 let table_id_to_vnode =
-                    HashMap::from_iter(once((TABLE_ID.table_id(), VirtualNode::COUNT_FOR_TEST)));
+                    HashMap::from_iter(once((TABLE_ID, VirtualNode::COUNT_FOR_TEST)));
 
                 let table_id_to_watermark_serde = HashMap::from_iter(once((
-                    TABLE_ID.table_id(),
+                    TABLE_ID,
                     Some((
                         pk_serde.clone(),
                         watermark_col_serde.clone(),
@@ -962,6 +1330,7 @@ mod tests {
                     full_key_filter_key_extractor,
                     table_id_to_vnode,
                     table_id_to_watermark_serde,
+                    HashMap::default(),
                 ));
 
                 let mut iter = NonPkPrefixSkipWatermarkIterator::new(
@@ -1046,7 +1415,7 @@ mod tests {
         );
 
         let t1_id = TABLE_ID;
-        let t2_id = TableId::from(t1_id.table_id() + 1);
+        let t2_id = TableId::from(t1_id.as_raw_id() + 1);
 
         let t1_shared_buffer_batch = {
             let mut kv_pairs = (0..10_i32)
@@ -1121,10 +1490,10 @@ mod tests {
                 FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor);
 
             let table_id_to_vnode =
-                HashMap::from_iter(once((TABLE_ID.table_id(), VirtualNode::COUNT_FOR_TEST)));
+                HashMap::from_iter(once((TABLE_ID, VirtualNode::COUNT_FOR_TEST)));
 
             let table_id_to_watermark_serde = HashMap::from_iter(once((
-                t1_id.table_id(),
+                t1_id,
                 Some((
                     t1_pk_serde.clone(),
                     watermark_col_serde.clone(),
@@ -1136,6 +1505,7 @@ mod tests {
                 full_key_filter_key_extractor,
                 table_id_to_vnode,
                 table_id_to_watermark_serde,
+                HashMap::default(),
             ));
 
             let mut iter = NonPkPrefixSkipWatermarkIterator::new(
@@ -1212,8 +1582,8 @@ mod tests {
 
             let table_id_to_vnode = HashMap::from_iter(
                 vec![
-                    (t1_id.table_id(), VirtualNode::COUNT_FOR_TEST),
-                    (t2_id.table_id(), VirtualNode::COUNT_FOR_TEST),
+                    (t1_id, VirtualNode::COUNT_FOR_TEST),
+                    (t2_id, VirtualNode::COUNT_FOR_TEST),
                 ]
                 .into_iter(),
             );
@@ -1221,14 +1591,14 @@ mod tests {
             let table_id_to_watermark_serde = HashMap::from_iter(
                 vec![
                     (
-                        t1_id.table_id(),
+                        t1_id,
                         Some((
                             t1_pk_serde.clone(),
                             watermark_col_serde.clone(),
                             t1_watermark_col_idx_in_pk,
                         )),
                     ),
-                    (t2_id.table_id(), None),
+                    (t2_id, None),
                 ]
                 .into_iter(),
             );
@@ -1237,6 +1607,7 @@ mod tests {
                 full_key_filter_key_extractor,
                 table_id_to_vnode,
                 table_id_to_watermark_serde,
+                HashMap::default(),
             ));
 
             let non_pk_prefix_iter = NonPkPrefixSkipWatermarkIterator::new(

@@ -11,6 +11,21 @@
   sql: |
     create source s with(connector='kafka') FORMAT PLAIN ENCODE JSON;
   planner_error: 'Protocol error: Schema definition is required, either from SQL or schema registry.'
+- id: parquet_case_insensitive_invalid_value
+  sql: |
+    create source s (
+      id int,
+      age int
+    ) with (
+      connector = 's3',
+      match_pattern = 'data.parquet',
+      s3.region_name = 'custom',
+      s3.bucket_name = 'hummock001',
+      s3.credentials.access = 'hummockadmin',
+      s3.credentials.secret = 'hummockadmin',
+      s3.endpoint_url = 'http://127.0.0.1:9301',
+      parquet.case_insensitive = 'maybe'
+    ) FORMAT PLAIN ENCODE PARQUET;
 - id: csv_delimiter_comma
   sql: |
     explain create table s0 (v1 int, v2 varchar) with (
@@ -25,9 +40,10 @@
       └─StreamUnion { all: true }
         ├─StreamExchange [no_shuffle] { dist: SomeShard }
         │ └─StreamSource { source: s0, columns: [v1, v2, _row_id] }
-        └─StreamExchange { dist: HashShard(_row_id) }
-          └─StreamDml { columns: [v1, v2, _row_id] }
-            └─StreamSource
+        ├─StreamExchange { dist: HashShard(_row_id) }
+        │ └─StreamDml { columns: [v1, v2, _row_id] }
+        │   └─StreamSource
+        └─StreamUpstreamSinkUnion
 - id: csv_delimiter_semicolon
   sql: |
     explain create table s0 (v1 int, v2 varchar) with (
@@ -42,9 +58,10 @@
       └─StreamUnion { all: true }
         ├─StreamExchange [no_shuffle] { dist: SomeShard }
         │ └─StreamSource { source: s0, columns: [v1, v2, _row_id] }
-        └─StreamExchange { dist: HashShard(_row_id) }
-          └─StreamDml { columns: [v1, v2, _row_id] }
-            └─StreamSource
+        ├─StreamExchange { dist: HashShard(_row_id) }
+        │ └─StreamDml { columns: [v1, v2, _row_id] }
+        │   └─StreamSource
+        └─StreamUpstreamSinkUnion
 - id: csv_delimiter_tab
   sql: |
     explain create table s0 (v1 int, v2 varchar) with (
@@ -59,6 +76,7 @@
       └─StreamUnion { all: true }
         ├─StreamExchange [no_shuffle] { dist: SomeShard }
         │ └─StreamSource { source: s0, columns: [v1, v2, _row_id] }
-        └─StreamExchange { dist: HashShard(_row_id) }
-          └─StreamDml { columns: [v1, v2, _row_id] }
-            └─StreamSource
+        ├─StreamExchange { dist: HashShard(_row_id) }
+        │ └─StreamDml { columns: [v1, v2, _row_id] }
+        │   └─StreamSource
+        └─StreamUpstreamSinkUnion

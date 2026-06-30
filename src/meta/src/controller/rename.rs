@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +17,10 @@ use risingwave_pb::expr::expr_node::{self, RexNode};
 use risingwave_pb::expr::{ExprNode, FunctionCall, UserDefinedFunction};
 use risingwave_pb::plan_common::PbColumnDesc;
 use risingwave_sqlparser::ast::{
-    Array, CreateSink, CreateSinkStatement, CreateSourceStatement, CreateSubscriptionStatement,
-    Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgList, Ident, ObjectName,
-    Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Window,
+    Array, CdcTableInfo, CreateSink, CreateSinkStatement, CreateSourceStatement,
+    CreateSubscriptionStatement, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgList, Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias,
+    TableFactor, TableWithJoins, Window,
 };
 use risingwave_sqlparser::parser::Parser;
 
@@ -35,10 +36,8 @@ pub fn alter_relation_rename(definition: &str, new_name: &str) -> String {
         return definition.into();
     }
     let ast = Parser::parse_sql(definition).expect("failed to parse relation definition");
-    let mut stmt = ast
-        .into_iter()
-        .exactly_one()
-        .expect("should contains only one statement");
+    let mut stmt =
+        Itertools::exactly_one(ast.into_iter()).expect("should contains only one statement");
 
     match &mut stmt {
         Statement::CreateTable { name, .. }
@@ -71,10 +70,8 @@ pub fn alter_relation_rename(definition: &str, new_name: &str) -> String {
 /// target relation's `Create` statement.
 pub fn alter_relation_rename_refs(definition: &str, from: &str, to: &str) -> String {
     let ast = Parser::parse_sql(definition).expect("failed to parse relation definition");
-    let mut stmt = ast
-        .into_iter()
-        .exactly_one()
-        .expect("should contains only one statement");
+    let mut stmt =
+        Itertools::exactly_one(ast.into_iter()).expect("should contains only one statement");
 
     match &mut stmt {
         Statement::CreateTable {
@@ -106,6 +103,13 @@ pub fn alter_relation_rename_refs(definition: &str, from: &str, to: &str) -> Str
                 subscription_from: table_name,
                 ..
             },
+        } | Statement::CreateTable {
+            cdc_table_info:
+            Some(CdcTableInfo {
+                source_name: table_name,
+                ..
+            }),
+            ..
         } => replace_table_name(table_name, to),
         Statement::CreateSink {
             stmt: CreateSinkStatement {
@@ -271,6 +275,7 @@ impl QueryRewriter<'_> {
                         self.visit_expr(expr);
                     }
                 }
+                FunctionArgExpr::SecretRef(_) => {}
             },
         }
     }
@@ -479,7 +484,7 @@ impl IndexItemRewriter {
             RexNode::Constant(_) => {}
             RexNode::Udf(udf) => self.rewrite_udf(udf),
             RexNode::FuncCall(function_call) => self.rewrite_function_call(function_call),
-            RexNode::Now(_) => {}
+            RexNode::Now(_) | RexNode::SecretRef(_) => {}
         }
     }
 

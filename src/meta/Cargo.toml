@@ -8,7 +8,7 @@ license = { workspace = true }
 repository = { workspace = true }
 
 [features]
-test = []
+test = ["risingwave_hummock_sdk/test"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
@@ -22,31 +22,30 @@ bytes = { version = "1", features = ["serde"] }
 chrono = { workspace = true }
 clap = { workspace = true }
 comfy-table = "7"
-crepe = "0.1"
+crepe = "0.2"
 easy-ext = "1"
 educe = "0.6"
 either = "1"
-enum-as-inner = "0.6"
+enum-as-inner = "0.7"
 fail = "0.5"
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 futures-async-stream = { workspace = true }
 hex = "0.4"
 http = "1"
 iceberg = { workspace = true }
-indexmap = { version = "2.10.0", features = ["serde"] }
+indexmap = { workspace = true }
 itertools = { workspace = true }
 jsonbb = { workspace = true }
+lz4 = "1.28.0"
 maplit = "1.0.2"
 notify = { version = "8", default-features = false, features = [
     "macos_fsevent",
 ] }
-num-integer = "0.1"
-num-traits = "0.2"
 otlp-embedded = { workspace = true }
 parking_lot = { workspace = true }
 pretty_assertions = "1"
 prometheus = "0.14"
-prometheus-http-query = "0.8"
+prometheus-http-query = "0.8.3"
 prost = { workspace = true }
 rand = { workspace = true }
 risingwave_backup = { workspace = true }
@@ -65,27 +64,22 @@ risingwave_sqlparser = { workspace = true }
 rw_futures_util = { workspace = true }
 scopeguard = "1.2.0"
 sea-orm = { workspace = true }
-serde = { version = "1.0.196", features = ["derive"] }
+serde = { workspace = true }
 serde_json = "1.0.113"
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 sync-point = { path = "../utils/sync-point" }
 thiserror = { workspace = true }
 thiserror-ext = { workspace = true }
-tokio = { version = "0.2", package = "madsim-tokio", features = [
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "macros",
-    "time",
-    "signal",
-] }
+tokio = { workspace = true }
 tokio-retry = "0.3"
 tokio-stream = { workspace = true }
+toml = { workspace = true }
 tonic = { workspace = true }
 tower = { version = "0.5", features = ["util", "load-shed"] }
 tracing = "0.1"
 twox-hash = "2.1.0"
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(not(madsim))'.dependencies]
 axum = { workspace = true }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 use risingwave_batch::error::BatchError;
 use risingwave_common::array::ArrayError;
 use risingwave_common::error::{BoxedError, NoFunction, NotImplemented};
+use risingwave_common::license::FeatureNotAvailable;
 use risingwave_common::secret::SecretError;
 use risingwave_common::session_config::SessionConfigError;
 use risingwave_common::util::value_encoding::error::ValueEncodingError;
@@ -90,6 +91,13 @@ pub enum ErrorCode {
         #[backtrace]
         ArrayError,
     ),
+    #[cfg(feature = "datafusion")]
+    #[error("DataFusion error: {0}")]
+    DataFusionError(
+        #[from]
+        #[backtrace]
+        datafusion_common::DataFusionError,
+    ),
     #[error("Stream error: {0}")]
     StreamError(
         #[backtrace]
@@ -127,10 +135,11 @@ pub enum ErrorCode {
     CatalogError(
         #[source]
         #[backtrace]
+        #[message]
         BoxedError,
     ),
     #[error("Protocol error: {0}")]
-    ProtocolError(String),
+    ProtocolError(#[message] String),
     #[error("Scheduler error: {0}")]
     SchedulerError(
         #[source]
@@ -141,10 +150,16 @@ pub enum ErrorCode {
     TaskNotFound,
     #[error("Session not found")]
     SessionNotFound,
+    #[error("Invalid reference: {0}")]
+    InvalidReference(String),
     #[error("Item not found: {0}")]
     ItemNotFound(String),
+    #[error("Duplicate Relation Name: {0}")]
+    DuplicateRelationName(String),
+    #[error("Invalid insert operation: {0}")]
+    InsertViolation(String),
     #[error("Invalid input syntax: {0}")]
-    InvalidInputSyntax(String),
+    InvalidInputSyntax(#[message] String),
     #[error("Can not compare in memory: {0}")]
     MemComparableError(#[from] memcomparable::Error),
     #[error("Error while de/se values: {0}")]
@@ -167,7 +182,7 @@ pub enum ErrorCode {
         BoxedError,
     ),
     #[error("Permission denied: {0}")]
-    PermissionDenied(String),
+    PermissionDenied(#[message] String),
     #[error("Failed to get/set session config: {0}")]
     SessionConfig(
         #[from]
@@ -182,6 +197,12 @@ pub enum ErrorCode {
     ),
     #[error("{0} has been deprecated, please use {1} instead.")]
     Deprecated(String, String),
+    #[error(transparent)]
+    FeatureNotAvailable(
+        #[from]
+        #[backtrace]
+        FeatureNotAvailable,
+    ),
 }
 
 /// The result type for the frontend crate.

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,14 +14,15 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, atomic};
 use std::time::Instant;
 
 use await_tree::{InstrumentAwait, SpanExt};
 use fail::fail_point;
+use risingwave_common::catalog::TableId;
 use risingwave_hummock_sdk::KeyComparator;
-use risingwave_hummock_sdk::compaction_group::StateTableId;
 use risingwave_hummock_sdk::key::FullKey;
 use risingwave_hummock_sdk::key_range::KeyRange;
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
@@ -31,7 +32,7 @@ use crate::hummock::compactor::task_progress::TaskProgress;
 use crate::hummock::iterator::{Forward, HummockIterator, ValueMeta};
 use crate::hummock::sstable_store::SstableStoreRef;
 use crate::hummock::value::HummockValue;
-use crate::hummock::{BlockHolder, BlockIterator, BlockMeta, HummockResult};
+use crate::hummock::{BlockHolder, BlockIterator, BlockMeta, HummockResult, TableHolder};
 use crate::monitor::StoreLocalStatistic;
 
 const PROGRESS_KEY_INTERVAL: usize = 100;
@@ -41,15 +42,16 @@ const PROGRESS_KEY_INTERVAL: usize = 100;
 ///  Note that a `block_meta` does not necessarily correspond to the entire sstable, but rather to a subset, which is documented via the `block_idx`.
 pub struct SstableStreamIterator {
     sstable_store: SstableStoreRef,
-    /// The block metas subset of the SST.
-    block_metas: Vec<BlockMeta>,
+    sstable: TableHolder,
+    /// The range of block metas to iterate over
+    block_metas_range: Range<usize>,
     /// The downloading stream.
     block_stream: Option<BlockDataStream>,
 
     /// Iterates over the KV-pairs of the current block.
     block_iter: Option<BlockIterator>,
 
-    /// Index of the current block.
+    /// Index of the current block within the range.
     block_idx: usize,
 
     /// Counts the time used for IO.
@@ -58,8 +60,8 @@ pub struct SstableStreamIterator {
     /// For key sanity check of divided SST and debugging
     sstable_info: SstableInfo,
 
-    /// To Filter out the blocks
-    sstable_table_ids: HashSet<StateTableId>,
+    /// Table ids used to decide which blocks should be read from this SST.
+    read_table_ids: HashSet<TableId>,
     task_progress: Arc<TaskProgress>,
     io_retry_times: usize,
     max_io_retry_times: usize,
@@ -86,21 +88,25 @@ impl SstableStreamIterator {
     /// Initialises a new [`SstableStreamIterator`] which iterates over the given [`BlockDataStream`].
     /// The iterator reads at most `max_block_count` from the stream.
     pub fn new(
-        block_metas: Vec<BlockMeta>,
+        sstable: TableHolder,
+        block_metas_range: Range<usize>,
         sstable_info: SstableInfo,
         stats: &StoreLocalStatistic,
         task_progress: Arc<TaskProgress>,
         sstable_store: SstableStoreRef,
         max_io_retry_times: usize,
     ) -> Self {
-        let sstable_table_ids = HashSet::from_iter(sstable_info.table_ids.iter().cloned());
-
-        // filter the block meta with key range
-        let block_metas = filter_block_metas(
-            &block_metas,
-            &sstable_table_ids,
-            sstable_info.key_range.clone(),
-        );
+        let read_table_ids = HashSet::from_iter(sstable_info.table_ids.iter().copied());
+        // Further filter the block_metas_range with sstable_info.key_range
+        // This is necessary when the SST is split into multiple SstableInfo with different key ranges
+        let block_metas_range = {
+            let block_metas = &sstable.meta.block_metas[block_metas_range.clone()];
+            let inner_range =
+                filter_block_metas(block_metas, &read_table_ids, sstable_info.key_range.clone());
+            // Adjust the range to be relative to the original block_metas
+            (block_metas_range.start + inner_range.start)
+                ..(block_metas_range.start + inner_range.end)
+        };
 
         let key_range_left = FullKey::decode(&sstable_info.key_range.left).to_vec();
         let key_range_right = FullKey::decode(&sstable_info.key_range.right).to_vec();
@@ -109,10 +115,11 @@ impl SstableStreamIterator {
         Self {
             block_stream: None,
             block_iter: None,
-            block_metas,
+            sstable,
+            block_metas_range,
             block_idx: 0,
             stats_ptr: stats.remote_io_time.clone(),
-            sstable_table_ids,
+            read_table_ids,
             sstable_info,
             sstable_store,
             task_progress,
@@ -124,12 +131,24 @@ impl SstableStreamIterator {
         }
     }
 
+    /// Returns the block metas slice for this iterator.
+    #[inline]
+    fn block_metas(&self) -> &[BlockMeta] {
+        &self.sstable.meta.block_metas[self.block_metas_range.clone()]
+    }
+
+    /// Returns the number of blocks in this iterator.
+    #[inline]
+    fn block_count(&self) -> usize {
+        self.block_metas_range.len()
+    }
+
     async fn create_stream(&mut self) -> HummockResult<()> {
         let block_stream = self
             .sstable_store
             .get_stream_for_blocks(
                 self.sstable_info.object_id,
-                &self.block_metas[self.block_idx..],
+                &self.block_metas()[self.block_idx..],
             )
             .instrument_await("stream_iter_get_stream".verbose())
             .await?;
@@ -139,10 +158,7 @@ impl SstableStreamIterator {
 
     async fn prune_from_valid_block_iter(&mut self) -> HummockResult<()> {
         while let Some(block_iter) = self.block_iter.as_mut() {
-            if self
-                .sstable_table_ids
-                .contains(&block_iter.table_id().table_id)
-            {
+            if self.read_table_ids.contains(&block_iter.table_id()) {
                 return Ok(());
             } else {
                 self.next_block().await?;
@@ -197,7 +213,7 @@ impl SstableStreamIterator {
             let add = (now.elapsed().as_secs_f64() * 1000.0).ceil();
             stats_ptr.fetch_add(add as u64, atomic::Ordering::Relaxed);
         });
-        if self.block_idx < self.block_metas.len() {
+        if self.block_idx < self.block_count() {
             loop {
                 let ret = match &mut self.block_stream {
                     Some(block_stream) => block_stream.next_block().await,
@@ -233,7 +249,7 @@ impl SstableStreamIterator {
                 }
             }
         }
-        self.block_idx = self.block_metas.len();
+        self.block_idx = self.block_count();
         self.block_iter = None;
 
         Ok(())
@@ -364,8 +380,6 @@ pub struct ConcatSstableIterator {
     /// All non-overlapping tables.
     sstables: Vec<SstableInfo>,
 
-    existing_table_ids: HashSet<StateTableId>,
-
     sstable_store: SstableStoreRef,
 
     stats: StoreLocalStatistic,
@@ -378,7 +392,6 @@ impl ConcatSstableIterator {
     /// arranged in ascending order when it serves as a forward iterator,
     /// and arranged in descending order when it serves as a backward iterator.
     pub fn new(
-        existing_table_ids: Vec<StateTableId>,
         sst_infos: Vec<SstableInfo>,
         key_range: KeyRange,
         sstable_store: SstableStoreRef,
@@ -390,7 +403,6 @@ impl ConcatSstableIterator {
             sstable_iter: None,
             cur_idx: 0,
             sstables: sst_infos,
-            existing_table_ids: HashSet::from_iter(existing_table_ids),
             sstable_store,
             task_progress,
             stats: StoreLocalStatistic::default(),
@@ -400,13 +412,11 @@ impl ConcatSstableIterator {
 
     #[cfg(test)]
     pub fn for_test(
-        existing_table_ids: Vec<StateTableId>,
         sst_infos: Vec<SstableInfo>,
         key_range: KeyRange,
         sstable_store: SstableStoreRef,
     ) -> Self {
         Self::new(
-            existing_table_ids,
             sst_infos,
             key_range,
             sstable_store,
@@ -436,11 +446,8 @@ impl ConcatSstableIterator {
         self.cur_idx = idx;
         while self.cur_idx < self.sstables.len() {
             let table_info = &self.sstables[self.cur_idx];
-            let mut found = table_info
-                .table_ids
-                .iter()
-                .any(|table_id| self.existing_table_ids.contains(table_id));
-            if !found {
+            let read_table_ids = HashSet::from_iter(table_info.table_ids.iter().copied());
+            if read_table_ids.is_empty() {
                 self.cur_idx += 1;
                 seek_key = None;
                 continue;
@@ -458,18 +465,17 @@ impl ConcatSstableIterator {
                 None => self.key_range.clone(),
             };
 
-            let block_metas = filter_block_metas(
-                &sstable.meta.block_metas,
-                &self.existing_table_ids,
-                filter_key_range,
-            );
+            let block_metas_range =
+                filter_block_metas(&sstable.meta.block_metas, &read_table_ids, filter_key_range);
 
-            if block_metas.is_empty() {
+            let mut found = true;
+            if block_metas_range.is_empty() {
                 found = false;
             } else {
                 self.task_progress.inc_num_pending_read_io();
                 let mut sstable_iter = SstableStreamIterator::new(
-                    block_metas,
+                    sstable,
+                    block_metas_range,
                     table_info.clone(),
                     &self.stats,
                     self.task_progress.clone(),
@@ -484,6 +490,7 @@ impl ConcatSstableIterator {
                     found = false;
                 }
             }
+
             if found {
                 return Ok(());
             } else {
@@ -561,9 +568,11 @@ impl HummockIterator for ConcatSstableIterator {
         // sstable_iter's block_idx must have advanced at least one.
         // See SstableStreamIterator::next_block.
         assert!(iter.block_idx >= 1);
+        // block_idx is relative to block_metas_range.start, so we need to add it back
+        let absolute_block_idx = iter.block_metas_range.start + iter.block_idx - 1;
         ValueMeta {
             object_id: Some(iter.sstable_info.object_id),
-            block_id: Some(iter.block_idx as u64 - 1),
+            block_id: Some(absolute_block_idx as u64),
         }
     }
 }
@@ -592,7 +601,7 @@ impl<I: HummockIterator<Direction = Forward>> HummockIterator for MonitoredCompa
         self.inner.next().await?;
         self.processed_key_num += 1;
 
-        if self.processed_key_num % PROGRESS_KEY_INTERVAL == 0 {
+        if self.processed_key_num.is_multiple_of(PROGRESS_KEY_INTERVAL) {
             self.task_progress
                 .inc_progress_key(PROGRESS_KEY_INTERVAL as _);
         }
@@ -634,12 +643,12 @@ impl<I: HummockIterator<Direction = Forward>> HummockIterator for MonitoredCompa
 }
 
 pub(crate) fn filter_block_metas(
-    block_metas: &Vec<BlockMeta>,
-    existing_table_ids: &HashSet<u32>,
+    block_metas: &[BlockMeta],
+    read_table_ids: &HashSet<TableId>,
     key_range: KeyRange,
-) -> Vec<BlockMeta> {
+) -> Range<usize> {
     if block_metas.is_empty() {
-        return vec![];
+        return 0..0;
     }
 
     let mut start_index = if key_range.left.is_empty() {
@@ -664,17 +673,17 @@ pub(crate) fn filter_block_metas(
 
         if ret == 0 {
             // not found
-            return vec![];
+            return 0..0;
         }
 
         ret
     }
     .saturating_sub(1);
 
-    // skip blocks that are not in existing_table_ids
+    // Skip blocks that are not in the SST read table ids.
     while start_index <= end_index {
-        let start_block_table_id = block_metas[start_index].table_id().table_id();
-        if existing_table_ids.contains(&start_block_table_id) {
+        let start_block_table_id = block_metas[start_index].table_id();
+        if read_table_ids.contains(&start_block_table_id) {
             break;
         }
 
@@ -683,7 +692,7 @@ pub(crate) fn filter_block_metas(
         let block_metas_to_search = &block_metas[start_index..=end_index];
 
         start_index += block_metas_to_search
-            .partition_point(|block_meta| block_meta.table_id().table_id() == start_block_table_id);
+            .partition_point(|block_meta| block_meta.table_id() == start_block_table_id);
 
         if old_start_index == start_index {
             // no more blocks with the same table_id
@@ -692,8 +701,8 @@ pub(crate) fn filter_block_metas(
     }
 
     while start_index <= end_index {
-        let end_block_table_id = block_metas[end_index].table_id().table_id();
-        if existing_table_ids.contains(&end_block_table_id) {
+        let end_block_table_id = block_metas[end_index].table_id();
+        if read_table_ids.contains(&end_block_table_id) {
             break;
         }
 
@@ -702,7 +711,7 @@ pub(crate) fn filter_block_metas(
 
         end_index = start_index
             + block_metas_to_search
-                .partition_point(|block_meta| block_meta.table_id().table_id() < end_block_table_id)
+                .partition_point(|block_meta| block_meta.table_id() < end_block_table_id)
                 .saturating_sub(1);
 
         if end_index == old_end_index {
@@ -712,10 +721,10 @@ pub(crate) fn filter_block_metas(
     }
 
     if start_index > end_index {
-        return vec![];
+        return 0..0;
     }
 
-    block_metas[start_index..=end_index].to_vec()
+    start_index..(end_index + 1)
 }
 
 #[cfg(test)]
@@ -724,6 +733,7 @@ mod tests {
     use std::collections::HashSet;
 
     use risingwave_common::catalog::TableId;
+    use risingwave_common::util::epoch::test_epoch;
     use risingwave_hummock_sdk::key::{FullKey, FullKeyTracker, next_full_key, prev_full_key};
     use risingwave_hummock_sdk::key_range::KeyRange;
     use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
@@ -733,8 +743,8 @@ mod tests {
     use crate::hummock::iterator::test_utils::mock_sstable_store;
     use crate::hummock::iterator::{HummockIterator, MergeIterator};
     use crate::hummock::test_utils::{
-        TEST_KEYS_COUNT, default_builder_opt_for_test, gen_test_sstable_info, test_key_of,
-        test_value_of,
+        TEST_KEYS_COUNT, default_builder_opt_for_test, gen_test_sstable_info,
+        gen_test_sstable_with_table_ids, test_key_of, test_value_of,
     };
     use crate::hummock::value::HummockValue;
 
@@ -762,12 +772,8 @@ mod tests {
             test_key_of(start_index).encode().into(),
             test_key_of(end_index).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         iter.seek(FullKey::decode(&kr.left)).await.unwrap();
 
         for idx in start_index..end_index {
@@ -786,24 +792,16 @@ mod tests {
             test_key_of(30000).encode().into(),
             test_key_of(40000).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         iter.seek(FullKey::decode(&kr.left)).await.unwrap();
         assert!(!iter.is_valid());
         let kr = KeyRange::new(
             test_key_of(start_index).encode().into(),
             test_key_of(40000).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         iter.seek(FullKey::decode(&kr.left)).await.unwrap();
         for idx in start_index..30000 {
             let key = iter.key();
@@ -822,12 +820,8 @@ mod tests {
             test_key_of(0).encode().into(),
             test_key_of(40000).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         iter.seek(test_key_of(10000).to_ref()).await.unwrap();
         assert!(iter.is_valid() && iter.cur_idx == 1 && iter.key() == test_key_of(10000).to_ref());
         iter.seek(test_key_of(10001).to_ref()).await.unwrap();
@@ -846,12 +840,8 @@ mod tests {
             test_key_of(6000).encode().into(),
             test_key_of(16000).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         iter.seek(test_key_of(17000).to_ref()).await.unwrap();
         assert!(!iter.is_valid());
         iter.seek(test_key_of(1).to_ref()).await.unwrap();
@@ -881,12 +871,8 @@ mod tests {
             test_key_of(0).encode().into(),
             test_key_of(40000).encode().into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         let sst = sstable_store
             .sstable(&iter.sstables[0], &mut iter.stats)
             .await
@@ -921,12 +907,8 @@ mod tests {
             next_full_key(&block_1_smallest_key).into(),
             prev_full_key(&block_2_smallest_key).into(),
         );
-        let mut iter = ConcatSstableIterator::for_test(
-            vec![0],
-            table_infos.clone(),
-            kr.clone(),
-            sstable_store.clone(),
-        );
+        let mut iter =
+            ConcatSstableIterator::for_test(table_infos.clone(), kr.clone(), sstable_store.clone());
         // Use block_2_smallest_key as seek key and result in invalid iterator.
         let seek_key = FullKey::decode(&block_2_smallest_key);
         assert!(seek_key.cmp(&FullKey::decode(&kr.right)) == Ordering::Greater);
@@ -976,9 +958,10 @@ mod tests {
 
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![1_u32, 2, 3].into_iter()),
+                &HashSet::from_iter(vec![1_u32.into(), 2.into(), 3.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(3, ret.len());
             assert_eq!(
@@ -986,14 +969,14 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
             assert_eq!(
                 3,
                 FullKey::decode(&ret[2].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
         }
 
@@ -1015,9 +998,10 @@ mod tests {
 
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![2_u32, 3].into_iter()),
+                &HashSet::from_iter(vec![2_u32.into(), 3.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(2, ret.len());
             assert_eq!(
@@ -1025,14 +1009,14 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
             assert_eq!(
                 3,
                 FullKey::decode(&ret[1].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
         }
 
@@ -1054,9 +1038,10 @@ mod tests {
 
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![1_u32, 2_u32].into_iter()),
+                &HashSet::from_iter(vec![1_u32.into(), 2_u32.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(2, ret.len());
             assert_eq!(
@@ -1064,14 +1049,14 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
             assert_eq!(
                 2,
                 FullKey::decode(&ret[1].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
         }
 
@@ -1092,9 +1077,10 @@ mod tests {
             ];
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![2_u32].into_iter()),
+                &HashSet::from_iter(vec![2_u32.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(1, ret.len());
             assert_eq!(
@@ -1102,7 +1088,7 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
         }
 
@@ -1131,9 +1117,10 @@ mod tests {
             ];
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![2_u32].into_iter()),
+                &HashSet::from_iter(vec![2_u32.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(1, ret.len());
             assert_eq!(
@@ -1141,7 +1128,7 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
             );
         }
 
@@ -1171,9 +1158,10 @@ mod tests {
 
             let ret = filter_block_metas(
                 &block_metas,
-                &HashSet::from_iter(vec![2_u32].into_iter()),
+                &HashSet::from_iter(vec![2_u32.into()].into_iter()),
                 KeyRange::default(),
             );
+            let ret = &block_metas[ret];
 
             assert_eq!(1, ret.len());
             assert_eq!(
@@ -1181,7 +1169,54 @@ mod tests {
                 FullKey::decode(&ret[0].smallest_key)
                     .user_key
                     .table_id
-                    .table_id()
+                    .as_raw_id()
+            );
+        }
+
+        {
+            let block_metas = vec![
+                BlockMeta {
+                    smallest_key: FullKey::for_test(TableId::new(1), Vec::default(), 0).encode(),
+                    ..Default::default()
+                },
+                BlockMeta {
+                    smallest_key: FullKey::for_test(TableId::new(2), Vec::default(), 0).encode(),
+                    ..Default::default()
+                },
+                BlockMeta {
+                    smallest_key: FullKey::for_test(TableId::new(3), Vec::default(), 0).encode(),
+                    ..Default::default()
+                },
+            ];
+
+            let ret = filter_block_metas(
+                &block_metas,
+                &HashSet::from_iter(vec![1_u32.into(), 3_u32.into()].into_iter()),
+                KeyRange::default(),
+            );
+            let ret = &block_metas[ret];
+
+            assert_eq!(3, ret.len());
+            assert_eq!(
+                1,
+                FullKey::decode(&ret[0].smallest_key)
+                    .user_key
+                    .table_id
+                    .as_raw_id()
+            );
+            assert_eq!(
+                2,
+                FullKey::decode(&ret[1].smallest_key)
+                    .user_key
+                    .table_id
+                    .as_raw_id()
+            );
+            assert_eq!(
+                3,
+                FullKey::decode(&ret[2].smallest_key)
+                    .user_key
+                    .table_id
+                    .as_raw_id()
             );
         }
     }
@@ -1226,7 +1261,6 @@ mod tests {
             let mut full_key_tracker = FullKeyTracker::<Vec<u8>>::new(FullKey::default());
 
             let mut iter = ConcatSstableIterator::for_test(
-                vec![0],
                 vec![sst_1.clone(), sst_2.clone()],
                 KeyRange::default(),
                 sstable_store.clone(),
@@ -1248,14 +1282,12 @@ mod tests {
         {
             let mut full_key_tracker = FullKeyTracker::<Vec<u8>>::new(FullKey::default());
             let concat_1 = ConcatSstableIterator::for_test(
-                vec![0],
                 vec![sst_1.clone()],
                 KeyRange::default(),
                 sstable_store.clone(),
             );
 
             let concat_2 = ConcatSstableIterator::for_test(
-                vec![0],
                 vec![sst_2.clone()],
                 KeyRange::default(),
                 sstable_store.clone(),
@@ -1271,5 +1303,56 @@ mod tests {
             }
             assert_eq!(total_key_count, key_count);
         }
+    }
+
+    #[tokio::test]
+    async fn test_concat_iterator_skips_hole_table_blocks() {
+        let sstable_store = mock_sstable_store().await;
+
+        let key_1 = FullKey::for_test(TableId::new(1), b"a".to_vec(), test_epoch(1));
+        let key_2 = FullKey::for_test(TableId::new(2), b"b".to_vec(), test_epoch(1));
+        let key_3 = FullKey::for_test(TableId::new(3), b"c".to_vec(), test_epoch(1));
+        let kv_pairs = vec![
+            (key_1.clone(), HummockValue::put(b"value-1".to_vec())),
+            (key_2.clone(), HummockValue::put(b"value-2".to_vec())),
+            (key_3.clone(), HummockValue::put(b"value-3".to_vec())),
+        ];
+
+        let (_sstable, table_info) = gen_test_sstable_with_table_ids(
+            default_builder_opt_for_test(),
+            10,
+            kv_pairs.into_iter(),
+            sstable_store.clone(),
+            vec![1, 2, 3],
+        )
+        .await;
+
+        let table_info: SstableInfo = SstableInfoInner {
+            table_ids: vec![1.into(), 3.into()],
+            ..table_info.get_inner()
+        }
+        .into();
+
+        let mut iter = ConcatSstableIterator::for_test(
+            vec![table_info.clone()],
+            KeyRange::default(),
+            sstable_store.clone(),
+        );
+        iter.rewind().await.unwrap();
+        assert!(iter.is_valid());
+        assert_eq!(iter.key(), key_1.to_ref());
+
+        iter.next().await.unwrap();
+        assert!(iter.is_valid());
+        assert_eq!(iter.key(), key_3.to_ref());
+
+        iter.next().await.unwrap();
+        assert!(!iter.is_valid());
+
+        let mut iter =
+            ConcatSstableIterator::for_test(vec![table_info], KeyRange::default(), sstable_store);
+        iter.seek(key_2.to_ref()).await.unwrap();
+        assert!(iter.is_valid());
+        assert_eq!(iter.key(), key_3.to_ref());
     }
 }

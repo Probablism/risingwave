@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,11 +29,13 @@ use risingwave_common::array::arrow::IcebergArrowConvert;
 use risingwave_common::array::arrow::arrow_schema_iceberg::{self, SchemaRef};
 use risingwave_common::array::{Op, StreamChunk};
 use risingwave_common::catalog::Schema;
+use risingwave_pb::id::ExecutorId;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{DisplayFromStr, serde_as};
 use strum_macros::{Display, EnumString};
 use tokio_util::compat::{Compat, FuturesAsyncWriteCompatExt};
+use uuid::Uuid;
 use with_options::WithOptions;
 
 use crate::enforce_secret::EnforceSecret;
@@ -174,9 +176,9 @@ impl<S: OpendalSinkBackend> TryFrom<SinkParam> for FileSink<S> {
     fn try_from(param: SinkParam) -> std::result::Result<Self, Self::Error> {
         let schema = param.schema();
         let config = S::from_btreemap(param.properties)?;
-        let path = S::get_path(config.clone()).clone();
+        let path = S::get_path(config.clone());
         let op = S::new_operator(config.clone())?;
-        let batching_strategy = S::get_batching_strategy(config.clone());
+        let batching_strategy = S::get_batching_strategy(config);
         let engine_type = S::get_engine_type();
         let format_desc = match param.format_desc {
             Some(desc) => desc,
@@ -206,13 +208,15 @@ pub struct OpenDalSinkWriter {
     operator: Operator,
     sink_writer: Option<FileWriterEnum>,
     write_path: String,
-    executor_id: u64,
+    executor_id: ExecutorId,
+    unique_writer_id: Uuid,
     encode_type: SinkEncode,
     row_encoder: JsonEncoder,
     engine_type: EngineType,
     pub(crate) batching_strategy: BatchingStrategy,
     current_bached_row_num: usize,
     created_time: SystemTime,
+    file_seq: u64,
 }
 
 /// The `FileWriterEnum` enum represents different types of file writers used for various sink
@@ -248,16 +252,18 @@ impl OpenDalSinkWriter {
         if let Some(sink_writer) = self.sink_writer.take() {
             match sink_writer {
                 FileWriterEnum::ParquetFileWriter(w) => {
-                    if w.bytes_written() > 0 {
-                        let metadata = w.close().await?;
-                        tracing::info!(
-                            "writer {:?}_{:?}finish write file, metadata: {:?}",
+                    let bytes_written = w.bytes_written();
+                    if bytes_written > 0 {
+                        w.close().await?;
+                        tracing::debug!(
+                            "writer {} (executor_id: {}, created_time: {}) finish write file, bytes_written: {}",
+                            self.unique_writer_id,
                             self.executor_id,
                             self.created_time
                                 .duration_since(UNIX_EPOCH)
                                 .expect("Time went backwards")
                                 .as_secs(),
-                            metadata
+                            bytes_written
                         );
                     }
                 }
@@ -271,6 +277,11 @@ impl OpenDalSinkWriter {
         Ok(false)
     }
 
+    /// Returns whether there is pending data (i.e., an active writer that has not been committed yet).
+    pub fn has_pending_data(&self) -> bool {
+        self.sink_writer.is_some()
+    }
+
     // Try commit if the batching condition is met.
     pub async fn try_commit(&mut self) -> Result<bool> {
         if self.can_commit() {
@@ -282,7 +293,7 @@ impl OpenDalSinkWriter {
 
 /// Private methods related to batching.
 impl OpenDalSinkWriter {
-    /// Method for judging whether batch condiction is met.
+    /// Method for judging whether batch condition is met.
     fn can_commit(&self) -> bool {
         self.duration_seconds_since_writer_created() >= self.batching_strategy.rollover_seconds
             || self.current_bached_row_num >= self.batching_strategy.max_row_count
@@ -357,7 +368,7 @@ impl OpenDalSinkWriter {
         operator: Operator,
         write_path: &str,
         rw_schema: Schema,
-        executor_id: u64,
+        executor_id: ExecutorId,
         format_desc: &SinkFormatDesc,
         engine_type: EngineType,
         batching_strategy: BatchingStrategy,
@@ -379,12 +390,14 @@ impl OpenDalSinkWriter {
             operator,
             sink_writer: None,
             executor_id,
+            unique_writer_id: Uuid::now_v7(),
             encode_type: format_desc.encode.clone(),
             row_encoder,
             engine_type,
             batching_strategy,
             current_bached_row_num: 0,
             created_time: SystemTime::now(),
+            file_seq: 0,
         })
     }
 
@@ -404,7 +417,7 @@ impl OpenDalSinkWriter {
         // With batching in place, the file writing process is decoupled from checkpoints.
         // The current file naming convention is as follows:
         // 1. A subdirectory is defined based on `path_partition_prefix` (e.g., by day、hour or month or none.).
-        // 2. The file name includes the `executor_id` and the creation time in seconds since the UNIX epoch.
+        // 2. The file name includes a unique UUID (v7, which contains timestamp) and the creation time in seconds since the UNIX epoch.
         // If the engine type is `Fs`, the path is automatically handled, and the filename does not include a path prefix.
         // 3. For the Snowflake Sink, the `write_path` parameter can be empty.
         // When the `write_path` is not specified, the data will be written to the root of the specified bucket.
@@ -414,13 +427,16 @@ impl OpenDalSinkWriter {
                 EngineType::Snowflake if self.write_path.is_empty() => "".to_owned(),
                 _ => format!("{}/", self.write_path),
             };
+            let current_file_seq = self.file_seq;
+            self.file_seq = self.file_seq.checked_add(1).expect("file seq overflow");
 
             format!(
-                "{}{}{}_{}.{}",
+                "{}{}{}_{}_{}.{}",
                 base_path,
                 self.path_partition_prefix(&create_time),
-                self.executor_id,
+                self.unique_writer_id,
                 create_time.as_secs(),
+                current_file_seq,
                 suffix,
             )
         };
@@ -432,6 +448,9 @@ impl OpenDalSinkWriter {
     }
 
     async fn create_sink_writer(&mut self) -> Result<()> {
+        // Update the `created_time` to the current time when creating a new writer.
+        self.created_time = SystemTime::now();
+
         let object_writer = self.create_object_writer().await?;
         match self.encode_type {
             SinkEncode::Parquet => {
@@ -451,8 +470,6 @@ impl OpenDalSinkWriter {
             }
         }
         self.current_bached_row_num = 0;
-
-        self.created_time = SystemTime::now();
 
         Ok(())
     }

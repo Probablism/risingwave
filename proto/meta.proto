@@ -27,6 +27,7 @@ service TelemetryInfoService {
 
 message HeartbeatRequest {
   uint32 node_id = 1;
+  common.WorkerNode.Resource resource = 2;
 }
 
 message HeartbeatResponse {
@@ -53,18 +54,11 @@ message TableFragments {
   }
   // Runtime information of an actor
   message ActorStatus {
-    // Current state of actor
-    enum ActorState {
-      UNSPECIFIED = 0;
-      // Initial state after creation
-      INACTIVE = 1;
-      // Running normally
-      RUNNING = 2;
-    }
     // Current on which worker
     common.ActorLocation location = 1;
-    // Current state
-    ActorState state = 2;
+    // Field 2 for actor state has been reserved for backward compatibility.
+    reserved 2;
+    reserved "state";
   }
   message Fragment {
     enum FragmentDistributionType {
@@ -106,12 +100,14 @@ message TableFragments {
   State state = 2;
   map<uint32, Fragment> fragments = 3;
   map<uint32, ActorStatus> actor_status = 4;
-  // `Source` and `SourceBackfill` are handled together here.
-  map<uint32, source.ConnectorSplits> actor_splits = 5;
+
+  reserved 5;
+  reserved "actor_splits";
 
   stream_plan.StreamContext ctx = 6;
 
-  TableParallelism parallelism = 7;
+  reserved 7;
+  reserved "parallelism";
   // The max parallelism specified when the streaming job was created, i.e., expected vnode count.
   //
   // The reason for persisting this value is mainly to check if a parallelism change (via `ALTER
@@ -242,6 +238,26 @@ message GetFragmentByIdResponse {
   FragmentDistribution distribution = 1;
 }
 
+message GetFragmentVnodesRequest {
+  uint32 fragment_id = 1;
+}
+
+message GetFragmentVnodesResponse {
+  message ActorVnodes {
+    uint32 actor_id = 1;
+    repeated uint32 vnode_indices = 2;
+  }
+  repeated ActorVnodes actor_vnodes = 1;
+}
+
+message GetActorVnodesRequest {
+  uint32 actor_id = 1;
+}
+
+message GetActorVnodesResponse {
+  repeated uint32 vnode_indices = 1;
+}
+
 message ListStreamingJobStatesRequest {}
 
 message ListStreamingJobStatesResponse {
@@ -252,13 +268,17 @@ message ListStreamingJobStatesResponse {
     uint32 max_parallelism = 4;
     string name = 5;
     string resource_group = 6;
+    string config_override = 9;
     uint32 database_id = 7;
     uint32 schema_id = 8;
+    optional string adaptive_parallelism_strategy = 10;
   }
   repeated StreamingJobState states = 1;
 }
 
-message ListFragmentDistributionRequest {}
+message ListFragmentDistributionRequest {
+  optional bool include_node = 1;
+}
 
 message FragmentDistribution {
   uint32 fragment_id = 1;
@@ -270,6 +290,7 @@ message FragmentDistribution {
   uint32 parallelism = 7;
   uint32 vnode_count = 8;
   stream_plan.StreamNode node = 9;
+  string parallelism_policy = 10;
 }
 
 message ListFragmentDistributionResponse {
@@ -278,12 +299,24 @@ message ListFragmentDistributionResponse {
 
 // List fragments containing stream scans, and corresponding
 // to a streaming job in creation.
-message ListCreatingFragmentDistributionRequest {}
+message ListCreatingFragmentDistributionRequest {
+  optional bool include_node = 1;
+}
 
 // List fragments containing stream scans, and corresponding
 // to a streaming job in creation.
 message ListCreatingFragmentDistributionResponse {
   repeated FragmentDistribution distributions = 1;
+}
+
+message ListSinkLogStoreTablesRequest {}
+
+message ListSinkLogStoreTablesResponse {
+  message SinkLogStoreTable {
+    uint32 sink_id = 1;
+    uint32 internal_table_id = 2;
+  }
+  repeated SinkLogStoreTable tables = 1;
 }
 
 message ListActorStatesRequest {}
@@ -294,7 +327,8 @@ message ListActorStatesResponse {
     uint32 fragment_id = 2;
     reserved 3;
     reserved "parallel_unit_id";
-    TableFragments.ActorStatus.ActorState state = 4;
+    reserved 4;
+    reserved "state";
     uint32 worker_id = 5;
   }
   repeated ActorState states = 1;
@@ -319,31 +353,26 @@ message ListActorSplitsResponse {
   repeated ActorSplit actor_splits = 1;
 }
 
-message ListObjectDependenciesRequest {}
-
-message ListObjectDependenciesResponse {
-  message ObjectDependencies {
-    uint32 object_id = 1;
-    uint32 referenced_object_id = 2;
-  }
-  repeated ObjectDependencies dependencies = 1;
+message ObjectDependency {
+  uint32 object_id = 1;
+  uint32 referenced_object_id = 2;
+  common.ObjectType referenced_object_type = 3;
 }
 
 enum ThrottleTarget {
   THROTTLE_TARGET_UNSPECIFIED = 0;
   SOURCE = 1;
   MV = 2;
-  TABLE_WITH_SOURCE = 3;
-  CDC_TABLE = 4;
-  TABLE_DML = 5;
-  SINK = 6;
-  FRAGMENT = 7;
+  TABLE = 3;
+  SINK = 4;
+  FRAGMENT = 5;
 }
 
 message ApplyThrottleRequest {
-  ThrottleTarget kind = 1;
-  uint32 id = 2;
-  optional uint32 rate = 3;
+  ThrottleTarget throttle_target = 1;
+  common.ThrottleType throttle_type = 2;
+  uint32 id = 3;
+  optional uint32 rate = 4;
 }
 
 message ApplyThrottleResponse {
@@ -355,11 +384,16 @@ message RecoverRequest {}
 message RecoverResponse {}
 
 message AlterConnectorPropsRequest {
+  message AlterIcebergTableIds {
+    uint32 source_id = 1;
+    uint32 sink_id = 2;
+  }
   enum AlterConnectorPropsObject {
     UNSPECIFIED = 0;
     SOURCE = 1;
     SINK = 2;
     CONNECTION = 3;
+    ICEBERG_TABLE = 4;
   }
 
   uint32 object_id = 1;
@@ -367,9 +401,88 @@ message AlterConnectorPropsRequest {
   map<string, secret.SecretRef> changed_secret_refs = 3;
   optional uint32 connector_conn_ref = 4;
   AlterConnectorPropsObject object_type = 5;
+  oneof extra_options {
+    AlterIcebergTableIds alter_iceberg_table_ids = 6;
+  }
 }
 
 message AlterConnectorPropsResponse {}
+
+// Options for controlling the safe property update workflow
+message PropertyUpdateOptions {
+  // If true, reset split assignments after updating properties
+  // This causes splits to be re-discovered from upstream
+  bool reset_splits = 1;
+}
+
+// Request for orchestrated source property update with pause/resume
+message AlterSourcePropertiesSafeRequest {
+  uint32 source_id = 1;
+  map<string, string> changed_props = 2;
+  map<string, secret.SecretRef> changed_secret_refs = 3;
+  PropertyUpdateOptions options = 4;
+}
+
+message AlterSourcePropertiesSafeResponse {}
+
+// Request to reset source split assignments (UNSAFE - admin only)
+message ResetSourceSplitsRequest {
+  uint32 source_id = 1;
+}
+
+message ResetSourceSplitsResponse {}
+
+// Request to inject specific offsets into source splits (UNSAFE - admin only)
+message InjectSourceOffsetsRequest {
+  uint32 source_id = 1;
+  // Split ID -> offset (JSON-encoded based on connector type)
+  map<string, string> split_offsets = 2;
+}
+
+message InjectSourceOffsetsResponse {
+  repeated string applied_split_ids = 1;
+}
+
+message ListCdcProgressRequest {}
+
+message ListCdcProgressResponse {
+  message CdcProgress {
+    uint64 split_total_count = 1;
+    uint64 split_backfilled_count = 2;
+    uint64 split_completed_count = 3;
+  }
+  map<uint32, CdcProgress> cdc_progress = 1;
+}
+
+message ListRefreshTableStatesRequest {}
+
+message ListRefreshTableStatesResponse {
+  message RefreshTableState {
+    uint32 table_id = 1;
+    string current_status = 2;
+    optional string last_trigger_time = 3;
+    optional int64 trigger_interval_secs = 4;
+    optional string last_success_time = 5;
+  }
+  repeated RefreshTableState states = 1;
+}
+
+message ListIcebergCompactionStatusRequest {}
+
+message ListIcebergCompactionStatusResponse {
+  message IcebergCompactionStatus {
+    uint32 sink_id = 1;
+    string task_type = 2;
+    uint64 trigger_interval_sec = 3;
+    uint64 trigger_snapshot_count = 4;
+    string schedule_state = 5;
+    optional uint64 next_compaction_after_sec = 6;
+    // V1 approximates pending snapshot backlog with in-memory sink commit backlog.
+    optional uint64 pending_snapshot_count = 7;
+    bool is_triggerable = 8;
+  }
+  repeated IcebergCompactionStatus statuses = 1;
+}
 
 service StreamManagerService {
   rpc Flush(FlushRequest) returns (FlushResponse);
@@ -381,15 +494,24 @@ service StreamManagerService {
   rpc ListStreamingJobStates(ListStreamingJobStatesRequest) returns (ListStreamingJobStatesResponse);
   rpc ListFragmentDistribution(ListFragmentDistributionRequest) returns (ListFragmentDistributionResponse);
   rpc ListCreatingFragmentDistribution(ListCreatingFragmentDistributionRequest) returns (ListCreatingFragmentDistributionResponse);
+  rpc ListSinkLogStoreTables(ListSinkLogStoreTablesRequest) returns (ListSinkLogStoreTablesResponse);
   rpc ListActorStates(ListActorStatesRequest) returns (ListActorStatesResponse);
   rpc ListActorSplits(ListActorSplitsRequest) returns (ListActorSplitsResponse);
-  rpc ListObjectDependencies(ListObjectDependenciesRequest) returns (ListObjectDependenciesResponse);
   rpc ApplyThrottle(ApplyThrottleRequest) returns (ApplyThrottleResponse);
   rpc Recover(RecoverRequest) returns (RecoverResponse);
   rpc ListRateLimits(ListRateLimitsRequest) returns (ListRateLimitsResponse);
   rpc AlterConnectorProps(AlterConnectorPropsRequest) returns (AlterConnectorPropsResponse);
+  rpc AlterSourcePropertiesSafe(AlterSourcePropertiesSafeRequest) returns (AlterSourcePropertiesSafeResponse);
+  rpc ResetSourceSplits(ResetSourceSplitsRequest) returns (ResetSourceSplitsResponse);
+  rpc InjectSourceOffsets(InjectSourceOffsetsRequest) returns (InjectSourceOffsetsResponse);
   rpc GetFragmentById(GetFragmentByIdRequest) returns (GetFragmentByIdResponse);
+  rpc GetFragmentVnodes(GetFragmentVnodesRequest) returns (GetFragmentVnodesResponse);
+  rpc GetActorVnodes(GetActorVnodesRequest) returns (GetActorVnodesResponse);
   rpc SetSyncLogStoreAligned(SetSyncLogStoreAlignedRequest) returns (SetSyncLogStoreAlignedResponse);
+  rpc ListCdcProgress(ListCdcProgressRequest) returns (ListCdcProgressResponse);
+  rpc ListUnmigratedTables(ListUnmigratedTablesRequest) returns (ListUnmigratedTablesResponse);
+  rpc ListRefreshTableStates(ListRefreshTableStatesRequest) returns (ListRefreshTableStatesResponse);
+  rpc ListIcebergCompactionStatus(ListIcebergCompactionStatusRequest) returns (ListIcebergCompactionStatusResponse);
 }
 
 // Below for cluster service.
@@ -421,22 +543,6 @@ message DeleteWorkerNodeRequest {
 }
 
 message DeleteWorkerNodeResponse {
-  common.Status status = 1;
-}
-
-// Mark CN as schedulable or as unschedulable
-message UpdateWorkerNodeSchedulabilityRequest {
-  enum Schedulability {
-    UNSPECIFIED = 0;
-    SCHEDULABLE = 1;
-    UNSCHEDULABLE = 2;
-  }
-
-  repeated uint32 worker_ids = 1;
-  Schedulability schedulability = 2;
-}
-
-message UpdateWorkerNodeSchedulabilityResponse {
   common.Status status = 1;
 }
 
@@ -474,7 +580,6 @@ service ClusterService {
   rpc AddWorkerNode(AddWorkerNodeRequest) returns (AddWorkerNodeResponse);
   rpc ActivateWorkerNode(ActivateWorkerNodeRequest) returns (ActivateWorkerNodeResponse);
   rpc DeleteWorkerNode(DeleteWorkerNodeRequest) returns (DeleteWorkerNodeResponse);
-  rpc UpdateWorkerNodeSchedulability(UpdateWorkerNodeSchedulabilityRequest) returns (UpdateWorkerNodeSchedulabilityResponse);
   rpc ListAllNodes(ListAllNodesRequest) returns (ListAllNodesResponse);
   rpc GetClusterRecoveryStatus(GetClusterRecoveryStatusRequest) returns (GetClusterRecoveryStatusResponse);
   rpc GetMetaStoreInfo(GetMetaStoreInfoRequest) returns (GetMetaStoreInfoResponse);
@@ -518,7 +623,9 @@ message MetaSnapshot {
   reserved "parallel_unit_mappings";
   GetSessionParamsResponse session_params = 20;
   repeated catalog.Secret secrets = 23;
-  uint64 compute_node_total_cpu_count = 24;
+  reserved 24;
+  reserved "compute_node_total_cpu_count";
+  common.ClusterResource cluster_resource = 25;
   repeated common.WorkerNode nodes = 10;
   hummock.HummockVersion hummock_version = 12;
   backup_service.MetaBackupManifestId meta_backup_manifest_id = 14;
@@ -529,6 +636,7 @@ message MetaSnapshot {
   // for streaming
   repeated FragmentWorkerSlotMapping streaming_worker_slot_mappings = 21;
   repeated FragmentWorkerSlotMapping serving_worker_slot_mappings = 22;
+  repeated ObjectDependency object_dependencies = 26;
 
   SnapshotVersion version = 13;
 }
@@ -551,6 +659,7 @@ message Object {
 
 message ObjectGroup {
   repeated Object objects = 1;
+  repeated ObjectDependency dependencies = 2;
 }
 
 message Recovery {}
@@ -588,12 +697,14 @@ message SubscribeResponse {
     FragmentWorkerSlotMapping streaming_worker_slot_mapping = 27;
     FragmentWorkerSlotMappings serving_worker_slot_mappings = 28;
     catalog.Secret secret = 29;
-    uint64 compute_node_total_cpu_count = 30;
+    common.ClusterResource cluster_resource = 31;
   }
   reserved 12;
   reserved "parallel_unit_mapping";
   reserved 23;
   reserved "serving_parallel_unit_mappings";
+  reserved 30;
+  reserved "compute_node_total_cpu_count";
 }
 
 service NotificationService {
@@ -710,7 +821,9 @@ message SystemParams {
   optional uint64 checkpoint_frequency = 2;
   optional uint32 sstable_size_mb = 3;
   optional uint32 block_size_kb = 4;
-  optional double bloom_false_positive = 5;
+  // Deprecated. Bloom filter is no longer a supported SST filter implementation; the field is
+  // kept for backward compatibility and no longer controls whether SST filters are emitted.
+  optional double bloom_false_positive = 5 [deprecated = true];
   optional string state_store = 6;
   optional string data_directory = 7;
   optional string backup_storage_url = 8;
@@ -810,6 +923,7 @@ message EventLog {
     double duration_sec = 3;
     string command = 4;
     string barrier_kind = 5;
+    uint32 database_id = 6;
   }
   message EventInjectBarrierFail {
     uint64 prev_epoch = 1;
@@ -832,6 +946,7 @@ message EventLog {
     string table_name = 2;
     string cdc_table_id = 3;
     string upstream_ddl = 4;
+    string fail_info = 5;
   }
   message EventSinkFail {
     uint32 sink_id = 1;
@@ -900,6 +1015,7 @@ message AddEventLogRequest {
   oneof event {
     EventLog.EventWorkerNodePanic worker_node_panic = 1;
     EventLog.EventSinkFail sink_fail = 2;
+    EventLog.EventAutoSchemaChangeFail auto_schema_change_fail = 3;
   }
 }
 
@@ -928,10 +1044,8 @@ message RelationIdInfos {
 }
 
 message FragmentToRelationMap {
-  /// fragment_id -> relation_id of all in-bound fragments e.g. the ones with StreamScan
-  map<uint32, uint32> in_map = 1;
-  /// fragment_id -> relation_id of all out-bound fragments e.g. the ones with MaterializeExecutor
-  map<uint32, uint32> out_map = 2;
+  /// fragment_id -> relation_id mapping for all fragments
+  map<uint32, uint32> fragment_to_relation_map = 1;
 }
 
 message ActorCountPerParallelism {
@@ -998,3 +1112,13 @@ message SetSyncLogStoreAlignedRequest {
 }
 
 message SetSyncLogStoreAlignedResponse {}
+
+message ListUnmigratedTablesRequest {}
+
+message ListUnmigratedTablesResponse {
+  message UnmigratedTable {
+    uint32 table_id = 1;
+    string table_name = 2;
+  }
+  repeated UnmigratedTable tables = 1;
+}

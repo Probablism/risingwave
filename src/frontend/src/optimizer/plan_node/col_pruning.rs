@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -107,7 +107,7 @@ impl ColumnPruningContext {
         !self.share_cache.is_empty()
     }
 
-    pub fn visit_share_at_second_round(&mut self, plan_node_id: PlanNodeId) -> bool {
+    pub fn visit_share_at_first_round(&mut self, plan_node_id: PlanNodeId) -> bool {
         self.share_visited.insert(plan_node_id)
     }
 }

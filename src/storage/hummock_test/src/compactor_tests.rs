@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@ pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
     use std::ops::Bound;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use bytes::{BufMut, Bytes, BytesMut};
     use foyer::Hint;
@@ -62,8 +63,7 @@ pub(crate) mod tests {
     };
     use risingwave_storage::hummock::compactor::fast_compactor_runner::CompactorRunner as FastCompactorRunner;
     use risingwave_storage::hummock::compactor::{
-        CompactionExecutor, CompactorContext, DummyCompactionFilter, StateCleanUpCompactionFilter,
-        TaskProgress,
+        CompactionExecutor, CompactorContext, DummyCompactionFilter, TaskProgress,
     };
     use risingwave_storage::hummock::iterator::test_utils::mock_sstable_store;
     use risingwave_storage::hummock::iterator::{
@@ -74,7 +74,7 @@ pub(crate) mod tests {
     use risingwave_storage::hummock::test_utils::{ReadOptions, *};
     use risingwave_storage::hummock::value::HummockValue;
     use risingwave_storage::hummock::{
-        BlockedXor16FilterBuilder, CachePolicy, CompressionAlgorithm, FilterBuilder, GetObjectId,
+        BlockedXor16FilterBuilder, CachePolicy, CompressionAlgorithm, FilterBuilder,
         HummockStorage as GlobalHummockStorage, HummockStorage, LocalHummockStorage, MemoryLimiter,
         ObjectIdManager, SharedComapctorObjectIdManager, Sstable, SstableBuilder,
         SstableBuilderOptions, SstableIteratorReadOptions, SstableWriterOptions,
@@ -95,7 +95,7 @@ pub(crate) mod tests {
         hummock_meta_client: Arc<dyn HummockMetaClient>,
         notification_client: impl NotificationClient,
         hummock_manager_ref: &HummockManagerRef,
-        table_ids: &[u32],
+        table_ids: &[TableId],
     ) -> HummockStorage {
         let remote_dir = "hummock_001_test".to_owned();
         let options = Arc::new(StorageOpts {
@@ -223,7 +223,7 @@ pub(crate) mod tests {
             worker_id as _,
         ));
 
-        let table_id = 0;
+        let table_id = 0.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -273,8 +273,9 @@ pub(crate) mod tests {
         // 2. get compact task
         let compaction_group_id =
             get_compaction_group_id_by_table_id(hummock_manager_ref.clone(), table_id).await;
+        let mut selector = default_compaction_selector();
         while let Some(compact_task) = hummock_manager_ref
-            .get_compact_task(compaction_group_id, &mut default_compaction_selector())
+            .get_compact_task(compaction_group_id, selector.as_mut())
             .await
             .unwrap()
         {
@@ -358,10 +359,10 @@ pub(crate) mod tests {
     async fn prepare_data(
         hummock_meta_client: Arc<dyn HummockMetaClient>,
         storage: &HummockStorage,
-        existing_table_id: u32,
+        existing_table_id: TableId,
         keys_per_epoch: usize,
     ) {
-        let table_id = existing_table_id.into();
+        let table_id = existing_table_id;
         let kv_count: u16 = 128;
         let mut epoch = test_epoch(1);
         let mut local = storage.new_local(NewLocalOptions::for_test(table_id)).await;
@@ -378,8 +379,8 @@ pub(crate) mod tests {
 
             for _ in 0..keys_per_epoch {
                 let mut key = idx.to_be_bytes().to_vec();
-                let ramdom_key = rand::rng().random::<[u8; 32]>();
-                key.extend_from_slice(&ramdom_key);
+                let random_key = rand::rng().random::<[u8; 32]>();
+                key.extend_from_slice(&random_key);
                 local
                     .insert(TableKey(Bytes::from(key)), val.clone(), None)
                     .unwrap();
@@ -410,7 +411,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        let existing_table_id: u32 = 1;
+        let existing_table_id = 1.into();
         let storage_existing_table_id = get_hummock_storage(
             hummock_meta_client.clone(),
             notification_client,
@@ -490,12 +491,12 @@ pub(crate) mod tests {
 
         update_filter_key_extractor_for_table_ids(
             global_storage.compaction_catalog_manager_ref(),
-            &[table_id_1.table_id(), table_id_2.table_id()],
+            &[table_id_1, table_id_2],
         );
 
         let compaction_catalog_agent_ref = global_storage
             .compaction_catalog_manager_ref()
-            .acquire(vec![table_id_1.table_id(), table_id_2.table_id()])
+            .acquire(vec![table_id_1, table_id_2])
             .await
             .unwrap();
 
@@ -513,14 +514,14 @@ pub(crate) mod tests {
         // 1. add sstables
         let val = Bytes::from(b"0"[..].repeat(1 << 10)); // 1024 Byte value
 
-        let drop_table_id = table_id_1.table_id();
-        let existing_table_id = table_id_2.table_id();
+        let drop_table_id = table_id_1;
+        let existing_table_id = table_id_2;
         let kv_count: usize = 128;
         let mut epoch = test_epoch(1);
         register_table_ids_to_compaction_group(
             &hummock_manager_ref,
             &[drop_table_id, existing_table_id],
-            StaticCompactionGroupId::StateDefault.into(),
+            StaticCompactionGroupId::StateDefault,
         )
         .await;
 
@@ -583,15 +584,18 @@ pub(crate) mod tests {
         let compaction_filter_flag = CompactionFilterFlag::STATE_CLEAN | CompactionFilterFlag::TTL;
         compact_task.compaction_filter_mask = compaction_filter_flag.bits();
 
-        // assert compact_task
-        assert_eq!(
-            compact_task
-                .input_ssts
+        // The dropped table has already been pruned from version SST metadata before task picking.
+        let compact_input_ssts = compact_task
+            .input_ssts
+            .iter()
+            .filter(|level| level.level_idx != compact_task.target_level)
+            .flat_map(|level| level.table_infos.iter())
+            .collect_vec();
+        assert_eq!(compact_input_ssts.len(), kv_count / 2);
+        assert!(
+            compact_input_ssts
                 .iter()
-                .filter(|level| level.level_idx != compact_task.target_level)
-                .map(|level| level.table_infos.len())
-                .sum::<usize>(),
-            kv_count
+                .all(|sst| sst.table_ids == vec![existing_table_id])
         );
 
         // 4. compact
@@ -636,8 +640,9 @@ pub(crate) mod tests {
         assert_eq!((kv_count / 2) as u32, key_count);
 
         // 6. get compact task and there should be none
+        let mut selector = default_compaction_selector();
         let compact_task = hummock_manager_ref
-            .get_compact_task(compaction_group_id, &mut default_compaction_selector())
+            .get_compact_task(compaction_group_id, selector.as_mut())
             .await
             .unwrap();
         assert!(compact_task.is_none());
@@ -655,7 +660,7 @@ pub(crate) mod tests {
                 epoch,
                 None,
                 ReadOptions {
-                    table_id: TableId::from(existing_table_id),
+                    table_id: existing_table_id,
                     prefetch_options: PrefetchOptions::default(),
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
@@ -665,7 +670,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut scan_count = 0;
         for (k, _) in scan_result {
-            let table_id = k.user_key.table_id.table_id();
+            let table_id = k.user_key.table_id;
             assert_eq!(table_id, existing_table_id);
             scan_count += 1;
         }
@@ -680,7 +685,7 @@ pub(crate) mod tests {
             worker_id as _,
         ));
 
-        let existing_table_id = 2;
+        let existing_table_id = 2.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -716,7 +721,7 @@ pub(crate) mod tests {
         let prev_epoch: u64 = hummock_manager_ref
             .get_current_version()
             .await
-            .table_committed_epoch(existing_table_id.into())
+            .table_committed_epoch(existing_table_id)
             .unwrap();
         let base_epoch = Epoch::now();
         let mut epoch: u64 = base_epoch.0;
@@ -724,11 +729,11 @@ pub(crate) mod tests {
         let vnode = VirtualNode::from_index(1);
         let mut epoch_set = BTreeSet::new();
 
-        let table_id_set = HashSet::from_iter([existing_table_id.into()]);
+        let table_id_set = HashSet::from_iter([existing_table_id]);
         storage.start_epoch(epoch, table_id_set.clone());
 
         let mut local = storage
-            .new_local(NewLocalOptions::for_test(existing_table_id.into()))
+            .new_local(NewLocalOptions::for_test(existing_table_id))
             .await;
         for i in 0..kv_count {
             let next_epoch = epoch + millisec_interval_epoch;
@@ -838,8 +843,9 @@ pub(crate) mod tests {
         assert_eq!(expect_count, key_count); // retention_seconds will clean the key (which epoch < epoch - retention_seconds)
 
         // 5. get compact task and there should be none
+        let mut selector = default_compaction_selector();
         let compact_task = hummock_manager_ref
-            .get_compact_task(compaction_group_id, &mut default_compaction_selector())
+            .get_compact_task(compaction_group_id, selector.as_mut())
             .await
             .unwrap();
         assert!(compact_task.is_none());
@@ -858,7 +864,7 @@ pub(crate) mod tests {
                 epoch,
                 None,
                 ReadOptions {
-                    table_id: TableId::from(existing_table_id),
+                    table_id: existing_table_id,
                     prefetch_options: PrefetchOptions::default(),
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
@@ -868,7 +874,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut scan_count = 0;
         for (k, _) in scan_result {
-            let table_id = k.user_key.table_id.table_id();
+            let table_id = k.user_key.table_id;
             assert_eq!(table_id, existing_table_id);
             scan_count += 1;
         }
@@ -883,7 +889,7 @@ pub(crate) mod tests {
             worker_id as _,
         ));
 
-        let existing_table_id = 2;
+        let existing_table_id = 2.into();
         let mut key = BytesMut::default();
         key.put_u16(1);
         key.put_slice(b"key_prefix");
@@ -912,11 +918,12 @@ pub(crate) mod tests {
 
         let table_id_to_vnode =
             HashMap::from_iter([(existing_table_id, VirtualNode::COUNT_FOR_TEST)]);
-        let table_id_to_watermark_serde = HashMap::from_iter(vec![(0, None)]);
+        let table_id_to_watermark_serde = HashMap::from_iter(vec![(0.into(), None)]);
         let compaction_catalog_agent_ref = Arc::new(CompactionCatalogAgent::new(
             FilterKeyExtractorImpl::Multi(multi_filter_key_extractor),
             table_id_to_vnode,
             table_id_to_watermark_serde,
+            HashMap::default(),
         ));
 
         let compact_ctx = get_compactor_context(&storage);
@@ -933,7 +940,7 @@ pub(crate) mod tests {
         let prev_epoch: u64 = hummock_manager_ref
             .get_current_version()
             .await
-            .table_committed_epoch(existing_table_id.into())
+            .table_committed_epoch(existing_table_id)
             .unwrap();
         // let base_epoch = Epoch(0);
         let base_epoch = Epoch::now();
@@ -942,9 +949,9 @@ pub(crate) mod tests {
         let mut epoch_set = BTreeSet::new();
 
         let mut local = storage
-            .new_local(NewLocalOptions::for_test(existing_table_id.into()))
+            .new_local(NewLocalOptions::for_test(existing_table_id))
             .await;
-        let table_id_set = HashSet::from_iter([existing_table_id.into()]);
+        let table_id_set = HashSet::from_iter([existing_table_id]);
         storage.start_epoch(epoch, table_id_set.clone());
         for i in 0..kv_count {
             if i == 0 {
@@ -957,9 +964,9 @@ pub(crate) mod tests {
             storage.start_epoch(next_epoch, table_id_set.clone());
             epoch_set.insert(epoch);
 
-            let ramdom_key = [key_prefix.as_ref(), &rand::rng().random::<[u8; 32]>()].concat();
+            let random_key = [key_prefix.as_ref(), &rand::rng().random::<[u8; 32]>()].concat();
             local
-                .insert(TableKey(Bytes::from(ramdom_key)), val.clone(), None)
+                .insert(TableKey(Bytes::from(random_key)), val.clone(), None)
                 .unwrap();
             local.flush().await.unwrap();
             local.seal_current_epoch(next_epoch, SealCurrentEpochOptions::for_test());
@@ -1043,8 +1050,9 @@ pub(crate) mod tests {
         assert_eq!(expect_count, key_count); // ttl will clean the key (which epoch < epoch - ttl)
 
         // 5. get compact task and there should be none
+        let mut selector = default_compaction_selector();
         let compact_task = hummock_manager_ref
-            .get_compact_task(compaction_group_id, &mut default_compaction_selector())
+            .get_compact_task(compaction_group_id, selector.as_mut())
             .await
             .unwrap();
         assert!(compact_task.is_none());
@@ -1055,7 +1063,7 @@ pub(crate) mod tests {
 
         // 6. scan kv to check key table_id
         let bloom_filter_key = [
-            existing_table_id.to_be_bytes().to_vec(),
+            existing_table_id.as_raw_id().to_be_bytes().to_vec(),
             key_prefix.to_vec(),
         ]
         .concat();
@@ -1071,7 +1079,7 @@ pub(crate) mod tests {
                 None,
                 ReadOptions {
                     prefix_hint: Some(Bytes::from(bloom_filter_key)),
-                    table_id: TableId::from(existing_table_id),
+                    table_id: existing_table_id,
                     prefetch_options: PrefetchOptions::default(),
                     cache_policy: CachePolicy::Fill(Hint::Normal),
                     ..Default::default()
@@ -1082,7 +1090,7 @@ pub(crate) mod tests {
 
         let mut scan_count = 0;
         for (k, _) in scan_result {
-            let table_id = k.user_key.table_id.table_id();
+            let table_id = k.user_key.table_id;
             assert_eq!(table_id, existing_table_id);
             scan_count += 1;
         }
@@ -1099,7 +1107,7 @@ pub(crate) mod tests {
             hummock_manager_ref.clone(),
             worker_id as _,
         ));
-        let existing_table_id: u32 = 1;
+        let existing_table_id = 1.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -1123,7 +1131,7 @@ pub(crate) mod tests {
         ));
         prepare_data(hummock_meta_client.clone(), &storage, existing_table_id, 2).await;
         let mut local = storage
-            .new_local(NewLocalOptions::for_test(existing_table_id.into()))
+            .new_local(NewLocalOptions::for_test(existing_table_id))
             .await;
         let epoch = test_epoch(130);
         local.init_for_test(epoch).await.unwrap();
@@ -1143,13 +1151,7 @@ pub(crate) mod tests {
         //     .unwrap();
         local.seal_current_epoch(u64::MAX, SealCurrentEpochOptions::for_test());
 
-        flush_and_commit(
-            &hummock_meta_client,
-            &storage,
-            epoch,
-            existing_table_id.into(),
-        )
-        .await;
+        flush_and_commit(&hummock_meta_client, &storage, epoch, existing_table_id).await;
 
         let manual_compcation_option = ManualCompactionOption {
             level: 0,
@@ -1251,6 +1253,11 @@ pub(crate) mod tests {
         fast_iter.rewind().await.unwrap();
         let mut count = 0;
         while normal_iter.is_valid() {
+            assert!(
+                fast_iter.is_valid(),
+                "fast output exhausted early at {}",
+                count
+            );
             assert_eq!(
                 normal_iter.key(),
                 fast_iter.key(),
@@ -1268,9 +1275,9 @@ pub(crate) mod tests {
                         .unwrap()
                 ),
             );
-            let hash = Sstable::hash_for_bloom_filter(
+            let hash = Sstable::hash_for_filter(
                 fast_iter.key().user_key.encode().as_slice(),
-                fast_iter.key().user_key.table_id.table_id,
+                fast_iter.key().user_key.table_id.as_raw_id(),
             );
             assert_eq!(normal_iter.value(), fast_iter.value());
             let key = fast_iter.key();
@@ -1285,6 +1292,11 @@ pub(crate) mod tests {
             fast_iter.next().await.unwrap();
             count += 1;
         }
+        assert!(
+            !fast_iter.is_valid(),
+            "fast output has extra rows after matching {} rows",
+            count
+        );
     }
 
     async fn run_fast_and_normal_runner(
@@ -1292,6 +1304,12 @@ pub(crate) mod tests {
         task: CompactTask,
         compaction_catalog_agent_ref: CompactionCatalogAgentRef,
     ) -> (Vec<SstableInfo>, Vec<SstableInfo>) {
+        let mut task = task;
+        // These tests use blocked xor16 filters for both normal and fast compaction outputs.
+        task.sstable_filter_type = risingwave_pb::hummock::PbSstableFilterType::SstableFilterXor16;
+        task.sstable_filter_layout = risingwave_pb::hummock::PbSstableFilterLayout::Auto;
+        task.blocked_xor_filter_kv_count_threshold = Some(0);
+
         let compaction_filter = DummyCompactionFilter {};
         let slow_compact_runner = CompactorRunner::new(
             0,
@@ -1302,7 +1320,7 @@ pub(crate) mod tests {
             ])),
         );
 
-        let fast_compact_runner = FastCompactorRunner::new(
+        let fast_compact_runner = FastCompactorRunner::<BlockedXor16FilterBuilder, _>::new(
             compact_ctx.clone(),
             task.clone(),
             compaction_catalog_agent_ref.clone(),
@@ -1326,13 +1344,53 @@ pub(crate) mod tests {
         (ret, fast_ret)
     }
 
+    async fn build_test_sstable_with_blocks(
+        object_id: u64,
+        blocks: Vec<Vec<KeyValue>>,
+        opts: SstableBuilderOptions,
+        sstable_store: SstableStoreRef,
+        compaction_catalog_agent_ref: CompactionCatalogAgentRef,
+    ) -> SstableInfo {
+        let mut builder = SstableBuilder::<_, BlockedXor16FilterBuilder>::new(
+            object_id,
+            sstable_store
+                .clone()
+                .create_sst_writer(object_id, SstableWriterOptions::default()),
+            BlockedXor16FilterBuilder::create(opts.filter_builder_options()),
+            opts,
+            compaction_catalog_agent_ref,
+            None,
+        );
+
+        let block_count = blocks.len();
+        for (idx, block) in blocks.into_iter().enumerate() {
+            for (key, value) in block {
+                builder.add(key.to_ref(), value.as_slice()).await.unwrap();
+            }
+            if idx + 1 != block_count {
+                builder.build_block().await.unwrap();
+            }
+        }
+
+        let output = builder.finish().await.unwrap();
+        output.writer_output.await.unwrap().unwrap();
+        output.sst_info.sst_info
+    }
+
+    fn with_table_ids(mut sst: SstableInfo, table_ids: Vec<TableId>) -> SstableInfo {
+        let mut inner = sst.get_inner();
+        inner.table_ids = table_ids;
+        sst.set_inner(inner);
+        sst
+    }
+
     async fn test_fast_compact_impl(data: Vec<Vec<KeyValue>>) {
         let (env, hummock_manager_ref, cluster_ctl_ref, worker_id) = setup_compute_env(8080).await;
         let hummock_meta_client: Arc<dyn HummockMetaClient> = Arc::new(MockHummockMetaClient::new(
             hummock_manager_ref.clone(),
             worker_id as _,
         ));
-        let existing_table_id: u32 = 1;
+        let existing_table_id: TableId = 1.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -1388,13 +1446,18 @@ pub(crate) mod tests {
                     table_infos: ssts,
                 },
             ],
-            existing_table_ids: vec![1],
+            existing_table_ids: vec![1.into()],
             task_id: 1,
             splits: vec![KeyRange::inf()],
             target_level: 6,
             base_level: 4,
             target_file_size: capacity,
             compression_algorithm: 1,
+            // This test uses blocked xor16 output for the fast compaction path.
+            sstable_filter_type: risingwave_pb::hummock::PbSstableFilterType::SstableFilterXor16,
+            // Force blocked output regardless of input size (the fast compaction path only
+            // preserves blocked filters today).
+            blocked_xor_filter_kv_count_threshold: Some(0),
             gc_delete_keys: true,
             ..Default::default()
         };
@@ -1515,7 +1578,7 @@ pub(crate) mod tests {
             hummock_manager_ref.clone(),
             worker_id as _,
         ));
-        let existing_table_id: u32 = 1;
+        let existing_table_id = 1.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -1560,7 +1623,7 @@ pub(crate) mod tests {
                 sstable_store
                     .clone()
                     .create_sst_writer(object_id, SstableWriterOptions::default()),
-                BlockedXor16FilterBuilder::create(opts.bloom_false_positive, opts.capacity / 16),
+                BlockedXor16FilterBuilder::create(opts.filter_builder_options()),
                 opts.clone(),
                 compaction_catalog_agent_ref.clone(),
                 None,
@@ -1617,7 +1680,7 @@ pub(crate) mod tests {
                     table_infos: sst_infos,
                 },
             ],
-            existing_table_ids: vec![1],
+            existing_table_ids: vec![1.into()],
             task_id: 1,
             splits: vec![KeyRange::inf()],
             target_level: 6,
@@ -1643,7 +1706,7 @@ pub(crate) mod tests {
             hummock_manager_ref.clone(),
             worker_id as _,
         ));
-        let existing_table_id: u32 = 1;
+        let existing_table_id = 1.into();
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
             get_notification_client_for_test(
@@ -1688,7 +1751,7 @@ pub(crate) mod tests {
                 sstable_store
                     .clone()
                     .create_sst_writer(object_id, SstableWriterOptions::default()),
-                BlockedXor16FilterBuilder::create(opts.bloom_false_positive, opts.capacity / 16),
+                BlockedXor16FilterBuilder::create(opts.filter_builder_options()),
                 opts.clone(),
                 compaction_catalog_agent_ref.clone(),
                 None,
@@ -1750,7 +1813,7 @@ pub(crate) mod tests {
         let watermark_idx = key_count * 20;
         let watermark_key = Bytes::from(watermark_idx.to_be_bytes().to_vec());
         table_watermarks.insert(
-            1,
+            1.into(),
             TableWatermarks {
                 watermarks: vec![(
                     test_epoch(500),
@@ -1885,7 +1948,7 @@ pub(crate) mod tests {
             )
             .await,
             &hummock_manager_ref,
-            &[table_id_1.table_id(), table_id_2.table_id()],
+            &[table_id_1, table_id_2],
         )
         .await;
 
@@ -1896,7 +1959,7 @@ pub(crate) mod tests {
         let key_prefix = key.freeze();
 
         let compaction_catalog_agent_ref =
-            CompactionCatalogAgent::for_test(vec![table_id_1.table_id(), table_id_2.table_id()]);
+            CompactionCatalogAgent::for_test(vec![table_id_1, table_id_2]);
 
         let compact_ctx = get_compactor_context(&storage);
         let object_id_manager = Arc::new(ObjectIdManager::new(
@@ -1958,12 +2021,12 @@ pub(crate) mod tests {
                 let next_epoch = *epoch + millisec_interval_epoch;
                 storage.start_epoch(next_epoch, table_id_set.clone());
 
-                let ramdom_key = [key_prefix.as_ref(), &rand::rng().random::<[u8; 32]>()].concat();
+                let random_key = [key_prefix.as_ref(), &rand::rng().random::<[u8; 32]>()].concat();
 
                 if local_1.1 {
                     local_1
                         .0
-                        .insert(TableKey(Bytes::from(ramdom_key.clone())), val.clone(), None)
+                        .insert(TableKey(Bytes::from(random_key.clone())), val.clone(), None)
                         .unwrap();
                 }
                 local_1.0.flush().await.unwrap();
@@ -1974,7 +2037,7 @@ pub(crate) mod tests {
                 if local_2.1 {
                     local_2
                         .0
-                        .insert(TableKey(Bytes::from(ramdom_key.clone())), val.clone(), None)
+                        .insert(TableKey(Bytes::from(random_key.clone())), val.clone(), None)
                         .unwrap();
                 }
                 local_2.0.flush().await.unwrap();
@@ -2007,8 +2070,8 @@ pub(crate) mod tests {
         .await;
         epoch += millisec_interval_epoch;
 
-        let parent_group_id = 2;
-        let split_table_ids = vec![table_id_2.table_id()];
+        let parent_group_id = 2.into();
+        let split_table_ids = vec![table_id_2];
 
         async fn compact_once(
             group_id: CompactionGroupId,
@@ -2108,7 +2171,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        let created_tables = HashSet::from_iter(vec![table_id_1.table_id(), table_id_2.table_id()]);
+        let created_tables = HashSet::from_iter(vec![table_id_1, table_id_2]);
 
         // try merge
         hummock_manager_ref
@@ -2321,7 +2384,7 @@ pub(crate) mod tests {
             (&mut local_2, true),
             &mut epoch,
             val.clone(),
-            200,
+            120,
             millisec_interval_epoch,
             key_prefix.clone(),
             hummock_meta_client.clone(),
@@ -2357,16 +2420,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_fast_compactor_existing_table_ids_filter() {
+    async fn test_fast_compactor_input_table_ids_filter_in_rest_stage() {
         let (env, hummock_manager_ref, cluster_ctl_ref, worker_id) = setup_compute_env(8080).await;
         let hummock_meta_client: Arc<dyn HummockMetaClient> = Arc::new(MockHummockMetaClient::new(
             hummock_manager_ref.clone(),
-            worker_id as u32,
+            worker_id,
         ));
 
-        // Set up two table IDs, but only one will be in existing_table_ids
-        let existing_table_id: u32 = 1;
-        let filtered_table_id: u32 = 2;
+        let read_table_id = TableId::new(1);
+        let dropped_table_id = TableId::new(2);
 
         let storage = get_hummock_storage(
             hummock_meta_client.clone(),
@@ -2378,150 +2440,251 @@ pub(crate) mod tests {
             )
             .await,
             &hummock_manager_ref,
-            &[existing_table_id, filtered_table_id],
+            &[read_table_id, dropped_table_id],
         )
         .await;
 
         hummock_manager_ref.get_new_object_ids(10).await.unwrap();
         let compact_ctx = get_compactor_context(&storage);
-        let compaction_catalog_agent_ref =
-            CompactionCatalogAgent::for_test(vec![existing_table_id, filtered_table_id]);
+        let build_catalog_agent_ref =
+            CompactionCatalogAgent::for_test(vec![read_table_id, dropped_table_id]);
+        let compaction_catalog_agent_ref = CompactionCatalogAgent::for_test(vec![read_table_id]);
 
         let sstable_store = compact_ctx.sstable_store.clone();
-        let capacity = 256 * 1024;
         let options = SstableBuilderOptions {
-            capacity,
+            capacity: 256 * 1024,
             block_capacity: 2048,
             restart_interval: 16,
             bloom_false_positive: 0.1,
             compression_algorithm: CompressionAlgorithm::Lz4,
             ..Default::default()
         };
+        let capacity = options.capacity as u64;
 
-        // Create test data: mix keys from both tables
-        let mut sst_input = vec![];
-        let epoch = test_epoch(100);
+        let sst = build_test_sstable_with_blocks(
+            1,
+            vec![
+                vec![
+                    (
+                        FullKey::new(read_table_id, TableKey(b"a-left".to_vec()), test_epoch(100)),
+                        HummockValue::put(b"a-left-value".to_vec()),
+                    ),
+                    (
+                        FullKey::new(read_table_id, TableKey(b"c-left".to_vec()), test_epoch(100)),
+                        HummockValue::put(b"c-left-value".to_vec()),
+                    ),
+                ],
+                vec![(
+                    FullKey::new(
+                        dropped_table_id,
+                        TableKey(b"skip-me".to_vec()),
+                        test_epoch(100),
+                    ),
+                    HummockValue::put(b"skip-me-value".to_vec()),
+                )],
+            ],
+            options.clone(),
+            sstable_store.clone(),
+            build_catalog_agent_ref.clone(),
+        )
+        .await;
+        // Simulate meta-side task normalization: physical blocks still include the dropped table,
+        // while task input metadata exposes only readable table ids.
+        let sst = with_table_ids(sst, vec![read_table_id]);
+        let right_sst = build_test_sstable_with_blocks(
+            2,
+            vec![vec![(
+                FullKey::new(
+                    read_table_id,
+                    TableKey(b"b-right".to_vec()),
+                    test_epoch(100),
+                ),
+                HummockValue::put(b"b-right-value".to_vec()),
+            )]],
+            options,
+            sstable_store.clone(),
+            build_catalog_agent_ref.clone(),
+        )
+        .await;
 
-        // Add keys for existing_table_id (should be kept)
-        for i in 0..50 {
-            let key = FullKey::new(
-                TableId::new(existing_table_id),
-                TableKey(format!("existing_key_{:03}", i).into_bytes()),
-                epoch,
-            );
-            let value = HummockValue::put(format!("value_{}", i).into_bytes());
-            sst_input.push((key, value));
-        }
-
-        // Add keys for filtered_table_id (should be filtered out)
-        for i in 0..50 {
-            let key = FullKey::new(
-                TableId::new(filtered_table_id),
-                TableKey(format!("filtered_key_{:03}", i).into_bytes()),
-                epoch,
-            );
-            let value = HummockValue::put(format!("value_{}", i).into_bytes());
-            sst_input.push((key, value));
-        }
-
-        // Sort by key to simulate real SST ordering
-        sst_input.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let sst = gen_test_sstable_info(options.clone(), 1, sst_input, sstable_store.clone()).await;
-
-        // Create compaction task with only existing_table_id in existing_table_ids
         let task = CompactTask {
             input_ssts: vec![
                 InputLevel {
-                    level_idx: 0,
+                    level_idx: 5,
                     level_type: risingwave_pb::hummock::LevelType::Nonoverlapping,
-                    table_infos: vec![sst.clone()],
+                    table_infos: vec![sst],
                 },
                 InputLevel {
-                    level_idx: 1,
+                    level_idx: 6,
                     level_type: risingwave_pb::hummock::LevelType::Nonoverlapping,
-                    table_infos: vec![],
+                    table_infos: vec![right_sst],
                 },
             ],
-            existing_table_ids: vec![existing_table_id], // Only include existing_table_id
+            existing_table_ids: vec![read_table_id],
             task_id: 1,
             splits: vec![KeyRange::inf()],
             target_level: 6,
             base_level: 4,
-            target_file_size: capacity as u64,
+            target_file_size: capacity,
             compression_algorithm: 1,
+            // This test uses blocked xor16 output for the fast compaction path.
+            sstable_filter_type: risingwave_pb::hummock::PbSstableFilterType::SstableFilterXor16,
+            sstable_filter_layout: risingwave_pb::hummock::PbSstableFilterLayout::Auto,
+            blocked_xor_filter_kv_count_threshold: Some(0),
             gc_delete_keys: true,
             ..Default::default()
         };
 
-        let object_id_manager = Arc::new(ObjectIdManager::new(
-            hummock_meta_client.clone(),
-            storage
-                .storage_opts()
-                .clone()
-                .sstable_id_remote_fetch_number,
+        let (normal_ret, fast_ret) =
+            run_fast_and_normal_runner(compact_ctx, task, compaction_catalog_agent_ref).await;
+        check_compaction_result(sstable_store, normal_ret, fast_ret, capacity).await;
+    }
+
+    #[tokio::test]
+    async fn test_fast_compactor_input_table_ids_filter_in_merge_raw_copy_stage() {
+        let (env, hummock_manager_ref, cluster_ctl_ref, worker_id) = setup_compute_env(8080).await;
+        let hummock_meta_client: Arc<dyn HummockMetaClient> = Arc::new(MockHummockMetaClient::new(
+            hummock_manager_ref.clone(),
+            worker_id,
         ));
 
-        // Run with StateCleanUpCompactionFilter (should filter out filtered_table_id)
-        let state_cleanup_filter =
-            StateCleanUpCompactionFilter::new(HashSet::from_iter([existing_table_id]));
-        let fast_compact_runner = FastCompactorRunner::new(
+        let dropped_table_id = TableId::new(1);
+        let read_table_id = TableId::new(2);
+        let storage = get_hummock_storage(
+            hummock_meta_client.clone(),
+            get_notification_client_for_test(
+                env,
+                hummock_manager_ref.clone(),
+                cluster_ctl_ref,
+                worker_id,
+            )
+            .await,
+            &hummock_manager_ref,
+            &[dropped_table_id, read_table_id],
+        )
+        .await;
+
+        hummock_manager_ref.get_new_object_ids(10).await.unwrap();
+        let compact_ctx = get_compactor_context(&storage);
+        let build_catalog_agent_ref =
+            CompactionCatalogAgent::for_test(vec![dropped_table_id, read_table_id]);
+        let compaction_catalog_agent_ref = CompactionCatalogAgent::for_test(vec![read_table_id]);
+
+        let sstable_store = compact_ctx.sstable_store.clone();
+        let options = SstableBuilderOptions {
+            capacity: 256 * 1024,
+            block_capacity: 2048,
+            restart_interval: 16,
+            bloom_false_positive: 0.1,
+            compression_algorithm: CompressionAlgorithm::Lz4,
+            ..Default::default()
+        };
+        let capacity = options.capacity as u64;
+
+        let left_sst = build_test_sstable_with_blocks(
+            1,
+            vec![
+                vec![(
+                    FullKey::new(
+                        dropped_table_id,
+                        TableKey(b"filtered".to_vec()),
+                        test_epoch(200),
+                    ),
+                    HummockValue::put(b"filtered-value".to_vec()),
+                )],
+                vec![(
+                    FullKey::new(read_table_id, TableKey(b"left".to_vec()), test_epoch(200)),
+                    HummockValue::put(b"left-value".to_vec()),
+                )],
+            ],
+            options.clone(),
+            sstable_store.clone(),
+            build_catalog_agent_ref.clone(),
+        )
+        .await;
+        // Simulate meta-side task normalization: physical blocks still include the dropped table,
+        // while task input metadata exposes only readable table ids.
+        let left_sst = with_table_ids(left_sst, vec![read_table_id]);
+        let right_sst = build_test_sstable_with_blocks(
+            2,
+            vec![vec![(
+                FullKey::new(read_table_id, TableKey(b"right".to_vec()), test_epoch(100)),
+                HummockValue::put(b"right-value".to_vec()),
+            )]],
+            options,
+            sstable_store.clone(),
+            build_catalog_agent_ref.clone(),
+        )
+        .await;
+
+        let task = CompactTask {
+            input_ssts: vec![
+                InputLevel {
+                    level_idx: 5,
+                    level_type: risingwave_pb::hummock::LevelType::Nonoverlapping,
+                    table_infos: vec![left_sst],
+                },
+                InputLevel {
+                    level_idx: 6,
+                    level_type: risingwave_pb::hummock::LevelType::Nonoverlapping,
+                    table_infos: vec![right_sst],
+                },
+            ],
+            existing_table_ids: vec![read_table_id],
+            task_id: 1,
+            splits: vec![KeyRange::inf()],
+            target_level: 6,
+            base_level: 4,
+            target_file_size: capacity,
+            compression_algorithm: 1,
+            // This test uses blocked xor16 output for the fast compaction path.
+            sstable_filter_type: risingwave_pb::hummock::PbSstableFilterType::SstableFilterXor16,
+            sstable_filter_layout: risingwave_pb::hummock::PbSstableFilterLayout::Auto,
+            blocked_xor_filter_kv_count_threshold: Some(0),
+            gc_delete_keys: true,
+            ..Default::default()
+        };
+
+        let compaction_filter = DummyCompactionFilter {};
+        let slow_compact_runner = CompactorRunner::new(
+            0,
             compact_ctx.clone(),
             task.clone(),
+            SharedComapctorObjectIdManager::for_test(VecDeque::from_iter([11, 12, 13, 14, 15, 16])),
+        );
+        let fast_compact_runner = FastCompactorRunner::<BlockedXor16FilterBuilder, _>::new(
+            compact_ctx.clone(),
+            task,
             compaction_catalog_agent_ref.clone(),
-            object_id_manager.clone() as Arc<dyn GetObjectId>,
+            SharedComapctorObjectIdManager::for_test(VecDeque::from_iter([21, 22, 23, 24, 25, 26])),
             Arc::new(TaskProgress::default()),
-            state_cleanup_filter,
-        );
-        let (ssts_with_filter, _) = fast_compact_runner.run().await.unwrap();
-
-        // Verify filtered result: only keys from existing_table_id should be kept
-        let mut filtered_key_count = 0;
-        for sst_info in &ssts_with_filter {
-            filtered_key_count += sst_info.sst_info.total_key_count;
-        }
-
-        // Verify that filtering worked correctly - only existing_table_id keys should remain
-        assert_eq!(
-            filtered_key_count, 50,
-            "Expected 50 keys from existing_table_id, got {}",
-            filtered_key_count
+            compaction_filter.clone(),
         );
 
-        // Additional verification: iterate through the filtered output to double-check
-        let read_options = Arc::new(SstableIteratorReadOptions::default());
-        let sst_infos: Vec<SstableInfo> = ssts_with_filter
-            .iter()
-            .map(|s| s.sst_info.clone())
-            .collect();
+        let (_, normal_ssts, _) = slow_compact_runner
+            .run(
+                compaction_filter,
+                compaction_catalog_agent_ref,
+                Arc::new(TaskProgress::default()),
+            )
+            .await
+            .unwrap();
+        let normal_ret = normal_ssts
+            .into_iter()
+            .map(|sst| sst.sst_info)
+            .collect_vec();
 
-        let mut iter = UserIterator::for_test(
-            ConcatIterator::new(sst_infos, sstable_store.clone(), read_options),
-            (Bound::Unbounded, Bound::Unbounded),
-        );
-
-        iter.rewind().await.unwrap();
-        let mut verified_keys = 0;
-
-        while iter.is_valid() {
-            let key = iter.key();
-            let table_id = key.user_key.table_id.table_id();
-
-            // Verify that only existing_table_id keys are present
-            assert_eq!(
-                table_id, existing_table_id,
-                "Found unexpected table_id {} in output, expected only {}",
-                table_id, existing_table_id
-            );
-
-            verified_keys += 1;
-            iter.next().await.unwrap();
-        }
+        let (fast_ssts, fast_stats) =
+            tokio::time::timeout(Duration::from_secs(5), fast_compact_runner.run())
+                .await
+                .expect("fast compactor should skip filtered blocks in the merge/raw-copy stage")
+                .unwrap();
+        let fast_ret = fast_ssts.into_iter().map(|sst| sst.sst_info).collect_vec();
 
         assert_eq!(
-            verified_keys, 50,
-            "Expected to verify 50 keys by iteration, got {}",
-            verified_keys
+            fast_stats.iter_total_key_counts, 0,
+            "merge/raw-copy regression should stay on skip/raw-copy paths instead of row-wise iteration",
         );
+        check_compaction_result(sstable_store, normal_ret, fast_ret, capacity).await;
     }
 }

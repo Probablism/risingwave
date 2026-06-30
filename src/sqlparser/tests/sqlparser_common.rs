@@ -873,7 +873,7 @@ fn parse_bitwise_ops() {
     ];
 
     for (str_op, op) in bitwise_ops {
-        let select = verified_only_select(&format!("SELECT a {} b", &str_op));
+        let select = verified_only_select(&format!("SELECT a {} b", str_op));
         assert_eq!(
             SelectItem::UnnamedExpr(Expr::BinaryOp {
                 left: Box::new(Expr::Identifier(Ident::new_unchecked("a"))),
@@ -1371,7 +1371,7 @@ fn parse_create_table() {
                         ],
                     ),
                     ColumnDef::new(
-                        "ref".into(),
+                        Ident::new_unchecked("ref"),
                         DataType::Int,
                         None,
                         vec![ColumnOptionDef {
@@ -1685,6 +1685,57 @@ fn parse_alter_table_drop_column() {
 }
 
 #[test]
+fn parse_alter_table_alter_watermark() {
+    match verified_stmt("ALTER TABLE tab ALTER WATERMARK FOR ts AS ts - INTERVAL '1' MINUTE") {
+        Statement::AlterTable {
+            name,
+            operation:
+                AlterTableOperation::AlterWatermark {
+                    column_name,
+                    expr: _,
+                    with_ttl,
+                },
+        } => {
+            assert_eq!("tab", name.to_string());
+            assert_eq!("ts", column_name.to_string());
+            assert!(!with_ttl);
+        }
+        _ => unreachable!(),
+    }
+
+    match verified_stmt("ALTER TABLE tab ALTER WATERMARK FOR ts AS ts - 10 WITH TTL") {
+        Statement::AlterTable {
+            operation:
+                AlterTableOperation::AlterWatermark {
+                    column_name,
+                    with_ttl,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!("ts", column_name.to_string());
+            assert!(with_ttl);
+        }
+        _ => unreachable!(),
+    }
+
+    // `WATERMARK` is non-reserved; the new branch must not steal `ALTER <col>`
+    // when `<col>` happens to be named `watermark` (only commit on `WATERMARK FOR`).
+    match one_statement_parses_to(
+        "ALTER TABLE tab ALTER watermark TYPE BIGINT",
+        "ALTER TABLE tab ALTER COLUMN watermark SET DATA TYPE BIGINT",
+    ) {
+        Statement::AlterTable {
+            operation: AlterTableOperation::AlterColumn { column_name, .. },
+            ..
+        } => {
+            assert_eq!("watermark", column_name.to_string());
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
 fn parse_alter_table_alter_column() {
     let alter_stmt = "ALTER TABLE tab";
     match verified_stmt(&format!(
@@ -1925,7 +1976,7 @@ fn parse_explain_with_invalid_options() {
 
     let res = parse_sql_statements("EXPLAIN (VERBOSE, ) SELECT sqrt(id) FROM foo");
 
-    let expected = "sql parser error: expected one of BACKFILL or VERBOSE or TRACE or TYPE or LOGICAL or PHYSICAL or DISTSQL or FORMAT or DURATION_SECS, found: )";
+    let expected = "sql parser error: expected identifier, found: )";
     let actual = res.unwrap_err().to_string();
     assert!(
         actual.contains(expected),
@@ -2243,6 +2294,53 @@ fn parse_literal_date() {
         },
         expr_from_projection(only(&select.projection)),
     );
+}
+
+#[test]
+fn parse_literal_string_with_dollar_quoted_string() {
+    let stmts = parse_sql_statements("SELECT DATE $$1999-01-01$$").unwrap();
+
+    let projection = match &stmts[0] {
+        Statement::Query(query) => match &query.body {
+            SetExpr::Select(select) => &select.projection,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+
+    assert_eq!(
+        &Expr::TypedString {
+            data_type: DataType::Date,
+            value: "1999-01-01".into()
+        },
+        expr_from_projection(only(projection)),
+    );
+}
+
+#[test]
+fn parse_escaped_double_quote_in_delimited_identifier() {
+    {
+        let select = verified_only_select(r#"SELECT 'STRI"NG' AS "'STRI""NG""#);
+
+        match only(&select.projection) {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                assert_eq!(
+                    &Expr::Value(Value::SingleQuotedString("STRI\"NG".to_owned())),
+                    expr
+                );
+                assert_eq!(&Ident::with_quote_unchecked('"', "'STRI\"NG"), alias);
+            }
+            _ => panic!("expected ExprWithAlias"),
+        }
+    }
+
+    {
+        let select = verified_only_select(r#"SELECT "'STRI""NG""#);
+        assert_eq!(
+            &Expr::Identifier(Ident::with_quote_unchecked('"', "'STRI\"NG")),
+            expr_from_projection(only(&select.projection)),
+        );
+    }
 }
 
 #[test]
@@ -2624,6 +2722,9 @@ fn parse_temporal_join() {
         },
         only(only(select.from).joins),
     );
+
+    let sql = "SELECT * FROM t1 JOIN t2 FOR SYSTEM_TIME AS OF NOW() - '1' SECOND ON c1 = c2";
+    verified_only_select(sql);
 }
 
 #[test]
@@ -3396,12 +3497,12 @@ fn parse_create_table_on_conflict_with_version_column() {
         Statement::CreateTable {
             name,
             on_conflict,
-            with_version_column,
+            with_version_columns,
             ..
         } => {
             assert_eq!("t", name.to_string());
             assert_eq!(on_conflict, Some(OnConflict::UpdateFull));
-            assert_eq!(with_version_column.unwrap().real_value(), "v2");
+            assert_eq!(with_version_columns, vec![Ident::new_unchecked("v2")]);
         }
         _ => unreachable!(),
     }
@@ -3543,6 +3644,14 @@ fn parse_create_user() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn parse_alter_user_without_with_prefix() {
+    one_statement_parses_to(
+        "ALTER USER WITH PASSWORD 'rw_password_2'",
+        "ALTER USER WITH PASSWORD 'rw_password_2'",
+    );
 }
 
 #[test]
@@ -3860,7 +3969,7 @@ fn parse_rollback() {
 
 #[test]
 fn parse_create_index() {
-    let sql = "CREATE UNIQUE INDEX IF NOT EXISTS idx_name ON test(name, age DESC) INCLUDE(other) DISTRIBUTED BY(name)";
+    let sql = "CREATE UNIQUE INDEX IF NOT EXISTS idx_name ON test USING hnsw (name, age DESC) INCLUDE(other) DISTRIBUTED BY(name) WITH (m = 16)";
     let indexed_columns = vec![
         OrderByExpr {
             expr: Expr::Identifier(Ident::new_unchecked("name")),
@@ -3881,21 +3990,37 @@ fn parse_create_index() {
             name,
             table_name,
             columns,
+            method,
             include,
             distributed_by,
             unique,
             if_not_exists,
+            with_properties,
         } => {
             assert_eq!("idx_name", name.to_string());
             assert_eq!("test", table_name.to_string());
             assert_eq!(indexed_columns, columns);
+            assert_eq!(method, Some(Ident::new_unchecked("hnsw")));
             assert_eq!(include_columns, include);
             assert_eq!(distributed_columns, distributed_by);
             assert!(unique);
-            assert!(if_not_exists)
+            assert!(if_not_exists);
+            assert_eq!(
+                with_properties.0,
+                vec![SqlOption {
+                    name: ObjectName::from_test_str("m"),
+                    value: SqlOptionValue::Value(Value::Number("16".to_owned())),
+                }]
+            )
         }
         _ => unreachable!(),
     }
+    verified_stmt(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_name ON test(name, age DESC) INCLUDE(other) DISTRIBUTED BY(name)",
+    );
+    verified_stmt(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_name ON test(name, age DESC) INCLUDE(other) DISTRIBUTED BY(name) WITH (m = 16)",
+    );
 }
 
 #[test]
@@ -4117,4 +4242,207 @@ fn parse_window_clause() {
     let sql = "SELECT sum(foo) OVER (PARTITION BY col) FROM t";
     let ast = parse_sql_statements(sql).unwrap();
     assert_eq!(ast.len(), 1);
+}
+
+#[test]
+fn parse_alter_fragment_set_parallelism() {
+    match verified_stmt("ALTER FRAGMENT 1 SET PARALLELISM TO 4") {
+        Statement::AlterFragment {
+            fragment_ids,
+            operation,
+        } => {
+            assert_eq!(fragment_ids, vec![1]);
+            match operation {
+                AlterFragmentOperation::SetParallelism { parallelism } => {
+                    assert_eq!(
+                        parallelism,
+                        SetVariableValue::Single(SetVariableValueSingle::Literal(Value::Number(
+                            "4".into()
+                        )))
+                    );
+                }
+                _ => panic!("unexpected alter fragment operation"),
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    match verified_stmt("ALTER FRAGMENT 2 SET PARALLELISM TO DEFAULT") {
+        Statement::AlterFragment {
+            fragment_ids,
+            operation,
+        } => {
+            assert_eq!(fragment_ids, vec![2]);
+            match operation {
+                AlterFragmentOperation::SetParallelism { parallelism } => {
+                    assert_eq!(parallelism, SetVariableValue::Default);
+                }
+                _ => panic!("unexpected alter fragment operation"),
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    match verified_stmt("ALTER FRAGMENT 1, 2, 3 SET PARALLELISM TO 8") {
+        Statement::AlterFragment {
+            fragment_ids,
+            operation,
+        } => {
+            assert_eq!(fragment_ids, vec![1, 2, 3]);
+            match operation {
+                AlterFragmentOperation::SetParallelism { parallelism } => {
+                    assert_eq!(
+                        parallelism,
+                        SetVariableValue::Single(SetVariableValueSingle::Literal(Value::Number(
+                            "8".into()
+                        )))
+                    );
+                }
+                _ => panic!("unexpected alter fragment operation"),
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+}
+
+#[test]
+fn parse_wait_target() {
+    one_statement_parses_to("WAIT", "WAIT");
+    one_statement_parses_to("WAIT TABLE t", "WAIT TABLE t");
+    one_statement_parses_to("WAIT MATERIALIZED VIEW mv1", "WAIT MATERIALIZED VIEW mv1");
+    one_statement_parses_to("WAIT SINK snk1", "WAIT SINK snk1");
+    one_statement_parses_to("WAIT INDEX idx1", "WAIT INDEX idx1");
+}
+
+#[test]
+fn parse_alter_compaction_group() {
+    use risingwave_sqlparser::ast::AlterCompactionGroupOperation;
+
+    // Single group with single config
+    match verified_stmt("ALTER COMPACTION GROUP 2 SET max_bytes_for_level_base = 1073741824") {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![2]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 1);
+                    assert_eq!(configs[0].param.real_value(), "max_bytes_for_level_base");
+                    assert_eq!(
+                        configs[0].value,
+                        SetVariableValue::Single(SetVariableValueSingle::Literal(Value::Number(
+                            "1073741824".into()
+                        )))
+                    );
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    // Single group with multiple configs
+    match verified_stmt(
+        "ALTER COMPACTION GROUP 2 SET max_bytes_for_level_base = 1073741824, target_file_size_base = 67108864",
+    ) {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![2]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 2);
+                    assert_eq!(configs[0].param.real_value(), "max_bytes_for_level_base");
+                    assert_eq!(configs[1].param.real_value(), "target_file_size_base");
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    // Multiple groups
+    match verified_stmt("ALTER COMPACTION GROUP 1, 2, 3 SET max_bytes_for_level_base = 1073741824")
+    {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![1, 2, 3]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 1);
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    // Boolean config
+    match verified_stmt("ALTER COMPACTION GROUP 2 SET enable_emergency_picker = true") {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![2]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 1);
+                    assert_eq!(configs[0].param.real_value(), "enable_emergency_picker");
+                    assert_eq!(
+                        configs[0].value,
+                        SetVariableValue::Single(SetVariableValueSingle::Literal(Value::Boolean(
+                            true
+                        )))
+                    );
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    // String config
+    match verified_stmt("ALTER COMPACTION GROUP 2 SET compression_algorithm = '6:lz4'") {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![2]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 1);
+                    assert_eq!(configs[0].param.real_value(), "compression_algorithm");
+                    assert_eq!(
+                        configs[0].value,
+                        SetVariableValue::Single(SetVariableValueSingle::Literal(
+                            Value::SingleQuotedString("6:lz4".into())
+                        ))
+                    );
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
+
+    // Boolean config using unquoted identifier literal
+    match verified_stmt("ALTER COMPACTION GROUP 2 SET enable_emergency_picker = on") {
+        Statement::AlterCompactionGroup {
+            group_ids,
+            operation,
+        } => {
+            assert_eq!(group_ids, vec![2]);
+            match operation {
+                AlterCompactionGroupOperation::Set { configs } => {
+                    assert_eq!(configs.len(), 1);
+                    assert_eq!(configs[0].param.real_value(), "enable_emergency_picker");
+                    assert!(matches!(
+                        configs[0].value,
+                        SetVariableValue::Single(SetVariableValueSingle::Ident(ref ident))
+                            if ident.real_value() == "on"
+                    ));
+                }
+            }
+        }
+        _ => panic!("unexpected statement kind"),
+    }
 }

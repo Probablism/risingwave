@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -55,6 +55,28 @@ pub trait ToStream {
         let ret = self.to_stream(ctx)?;
         required_dist.streaming_enforce_if_not_satisfies(ret)
     }
+
+    fn try_better_locality(&self, _columns: &[usize]) -> Option<LogicalPlanRef> {
+        None
+    }
+}
+
+/// Try to enforce the locality requirement on the given columns.
+/// If a better plan can be found, return the better plan.
+/// If no better plan can be found, and locality backfill is enabled, wrap the plan
+/// with `LogicalLocalityProvider`.
+/// Otherwise, return the plan as is.
+pub fn try_enforce_locality_requirement(plan: LogicalPlanRef, columns: &[usize]) -> LogicalPlanRef {
+    assert!(!columns.is_empty());
+    if let Some(better_plan) = plan.try_better_locality(columns) {
+        better_plan
+    } else if plan.ctx().session_ctx().config().enable_locality_backfill() {
+        LogicalLocalityProvider::new(plan, columns.to_owned()).into()
+    } else {
+        // TODO: remove this when locality backfill is enabled by default
+        plan.ctx().inc_missed_locality_providers();
+        plan
+    }
 }
 
 pub fn stream_enforce_eowc_requirement(
@@ -87,12 +109,27 @@ pub fn stream_enforce_eowc_requirement(
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RewriteStreamContext {
     share_rewrite_map: HashMap<PlanNodeId, (LogicalPlanRef, ColIndexMapping)>,
+    // Snapshot backfill needs upstream table primary-key semantics during logical rewrite
+    // so operators above `LogicalScan` can preserve hidden primary-key columns before
+    // `StreamTableScan` is built. Other backfill types keep logical stream-key semantics.
+    backfill_type: BackfillType,
 }
 
 impl RewriteStreamContext {
+    pub fn new_with_backfill_type(backfill_type: BackfillType) -> Self {
+        Self {
+            share_rewrite_map: HashMap::new(),
+            backfill_type,
+        }
+    }
+
+    pub fn backfill_type(&self) -> BackfillType {
+        self.backfill_type
+    }
+
     pub fn add_rewrite_result(
         &mut self,
         plan_node_id: PlanNodeId,
@@ -113,31 +150,70 @@ impl RewriteStreamContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum BackfillType {
+    Replicated,
+    /// Frontend-only variant for snapshot-free sinks. It is serialized as
+    /// `StreamScanType::UpstreamOnly`, but derives an upsert stream kind.
+    UpstreamOnlySink,
+    ArrangementBackfill,
+    SnapshotBackfill,
+    /// Frontend-only variant for sinks created with `since_timestamp`.
+    /// It is serialized as `StreamScanType::SnapshotBackfill`, but derives
+    /// the same upsert stream kind as upstream-only sinks.
+    SnapshotBackfillSinceTimestamp,
+}
+
+impl BackfillType {
+    pub fn without_snapshot(self) -> bool {
+        matches!(
+            self,
+            BackfillType::UpstreamOnlySink | BackfillType::SnapshotBackfillSinceTimestamp
+        )
+    }
+
+    pub fn is_snapshot_backfill(self) -> bool {
+        matches!(
+            self,
+            BackfillType::SnapshotBackfill | BackfillType::SnapshotBackfillSinceTimestamp
+        )
+    }
+
+    pub fn to_stream_scan_type(self, is_cross_db: bool) -> StreamScanType {
+        if is_cross_db {
+            return StreamScanType::CrossDbSnapshotBackfill;
+        }
+
+        match self {
+            BackfillType::Replicated | BackfillType::UpstreamOnlySink => {
+                StreamScanType::UpstreamOnly
+            }
+            BackfillType::ArrangementBackfill => StreamScanType::ArrangementBackfill,
+            BackfillType::SnapshotBackfill | BackfillType::SnapshotBackfillSinceTimestamp => {
+                StreamScanType::SnapshotBackfill
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToStreamContext {
     share_to_stream_map: HashMap<PlanNodeId, StreamPlanRef>,
     emit_on_window_close: bool,
-    stream_scan_type: StreamScanType,
+    backfill_type: BackfillType,
 }
 
 impl ToStreamContext {
-    pub fn new(emit_on_window_close: bool) -> Self {
-        Self::new_with_stream_scan_type(emit_on_window_close, StreamScanType::Backfill)
-    }
-
-    pub fn new_with_stream_scan_type(
-        emit_on_window_close: bool,
-        stream_scan_type: StreamScanType,
-    ) -> Self {
+    pub fn new_with_backfill_type(emit_on_window_close: bool, backfill_type: BackfillType) -> Self {
         Self {
             share_to_stream_map: HashMap::new(),
             emit_on_window_close,
-            stream_scan_type,
+            backfill_type,
         }
     }
 
-    pub fn stream_scan_type(&self) -> StreamScanType {
-        self.stream_scan_type
+    pub fn backfill_type(&self) -> BackfillType {
+        self.backfill_type
     }
 
     pub fn add_to_stream_result(&mut self, plan_node_id: PlanNodeId, plan_ref: StreamPlanRef) {

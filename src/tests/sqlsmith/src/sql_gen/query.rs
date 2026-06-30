@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -310,7 +310,6 @@ impl<R: Rng> SqlGenerator<'_, R> {
         }
     }
 
-    #[allow(dead_code)]
     /// GROUPING SETS will constrain the generated columns.
     fn gen_grouping_sets(&mut self) -> Vec<Expr> {
         let grouping_num = self.rng.random_range(0..=5);

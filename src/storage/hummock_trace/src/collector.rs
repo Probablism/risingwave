@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -283,7 +283,10 @@ impl TraceSpan {
                     .map(|(epoch, table_ids)| {
                         (
                             *epoch,
-                            table_ids.iter().map(|table_id| table_id.table_id).collect(),
+                            table_ids
+                                .iter()
+                                .map(|table_id| table_id.as_raw_id())
+                                .collect(),
                         )
                     })
                     .collect(),
@@ -390,7 +393,7 @@ pub enum StorageType {
 task_local! {
     // This is why we need to ignore this rule
     // https://github.com/rust-lang/rust-clippy/issues/9224
-    #[allow(clippy::declare_interior_mutable_const)]
+
     pub static LOCAL_ID: ConcurrentId;
 }
 

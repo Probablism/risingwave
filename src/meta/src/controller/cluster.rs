@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp;
-use std::cmp::Ordering;
+use std::cmp::{self, Ordering, max};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Add;
 use std::sync::Arc;
@@ -24,6 +23,7 @@ use risingwave_common::RW_VERSION;
 use risingwave_common::hash::WorkerSlotId;
 use risingwave_common::util::addr::HostAddr;
 use risingwave_common::util::resource_util::cpu::total_cpu_available;
+use risingwave_common::util::resource_util::hostname;
 use risingwave_common::util::resource_util::memory::system_memory_available_bytes;
 use risingwave_common::util::worker_util::DEFAULT_RESOURCE_GROUP;
 use risingwave_license::LicenseManager;
@@ -33,11 +33,11 @@ use risingwave_meta_model::{TransactionId, WorkerId, worker, worker_property};
 use risingwave_pb::common::worker_node::{
     PbProperty, PbProperty as AddNodeProperty, PbResource, PbState,
 };
-use risingwave_pb::common::{HostAddress, PbHostAddress, PbWorkerNode, PbWorkerType, WorkerNode};
+use risingwave_pb::common::{
+    ClusterResource, HostAddress, PbHostAddress, PbWorkerNode, PbWorkerType, WorkerNode,
+};
 use risingwave_pb::meta::subscribe_response::{Info, Operation};
-use risingwave_pb::meta::update_worker_node_schedulability_request::Schedulability;
 use sea_orm::ActiveValue::Set;
-use sea_orm::prelude::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
     TransactionTrait,
@@ -72,7 +72,7 @@ struct WorkerInfo(
 impl From<WorkerInfo> for PbWorkerNode {
     fn from(info: WorkerInfo) -> Self {
         Self {
-            id: info.0.worker_id as _,
+            id: info.0.worker_id,
             r#type: PbWorkerType::from(info.0.worker_type) as _,
             host: Some(PbHostAddress {
                 host: info.0.host,
@@ -82,10 +82,10 @@ impl From<WorkerInfo> for PbWorkerNode {
             property: info.1.as_ref().map(|p| PbProperty {
                 is_streaming: p.is_streaming,
                 is_serving: p.is_serving,
-                is_unschedulable: p.is_unschedulable,
                 internal_rpc_host_addr: p.internal_rpc_host_addr.clone().unwrap_or_default(),
                 resource_group: p.resource_group.clone(),
                 parallelism: info.1.as_ref().map(|p| p.parallelism).unwrap_or_default() as u32,
+                is_iceberg_compactor: p.is_iceberg_compactor,
             }),
             transactional_id: info.0.transaction_id.map(|id| id as _),
             resource: Some(info.2.resource),
@@ -119,19 +119,21 @@ impl ClusterController {
         self.inner.read().await.count_worker_by_type().await
     }
 
-    pub async fn compute_node_total_cpu_count(&self) -> usize {
-        self.inner.read().await.compute_node_total_cpu_count()
+    /// Get the total resource of the cluster.
+    pub async fn cluster_resource(&self) -> ClusterResource {
+        self.inner.read().await.cluster_resource()
     }
 
-    async fn update_compute_node_total_cpu_count(&self) -> MetaResult<()> {
-        let total_cpu_cores = self.compute_node_total_cpu_count().await;
+    /// Get the total resource of the cluster, then update license manager and notify all other nodes.
+    async fn update_cluster_resource_for_license(&self) -> MetaResult<()> {
+        let resource = self.cluster_resource().await;
 
         // Update local license manager.
-        LicenseManager::get().update_cpu_core_count(total_cpu_cores);
+        LicenseManager::get().update_cluster_resource(resource);
         // Notify all other nodes.
         self.env.notification_manager().notify_all_without_version(
             Operation::Update, // unused
-            Info::ComputeNodeTotalCpuCount(total_cpu_cores as _),
+            Info::ClusterResource(resource),
         );
 
         Ok(())
@@ -161,9 +163,8 @@ impl ClusterController {
             )
             .await?;
 
-        if r#type == PbWorkerType::ComputeNode {
-            self.update_compute_node_total_cpu_count().await?;
-        }
+        // Keep license manager in sync with the latest cluster resource.
+        self.update_cluster_resource_for_license().await?;
 
         Ok(worker_id)
     }
@@ -197,10 +198,10 @@ impl ClusterController {
                 .notification_manager()
                 .notify_frontend(Operation::Delete, Info::Node(worker.clone()))
                 .await;
-            if worker.r#type() == PbWorkerType::ComputeNode {
-                self.update_compute_node_total_cpu_count().await?;
-            }
         }
+
+        // Keep license manager in sync with the latest cluster resource.
+        self.update_cluster_resource_for_license().await?;
 
         // Notify local subscribers.
         // Note: Any type of workers may pin some hummock resource. So `HummockManager` expect this
@@ -212,25 +213,17 @@ impl ClusterController {
         Ok(worker)
     }
 
-    pub async fn update_schedulability(
-        &self,
-        worker_ids: Vec<WorkerId>,
-        schedulability: Schedulability,
-    ) -> MetaResult<()> {
-        self.inner
-            .write()
-            .await
-            .update_schedulability(worker_ids, schedulability)
-            .await
-    }
-
     /// Invoked when it receives a heartbeat from a worker node.
-    pub async fn heartbeat(&self, worker_id: WorkerId) -> MetaResult<()> {
-        tracing::trace!(target: "events::meta::server_heartbeat", worker_id = worker_id, "receive heartbeat");
+    pub async fn heartbeat(
+        &self,
+        worker_id: WorkerId,
+        resource: Option<PbResource>,
+    ) -> MetaResult<()> {
+        tracing::trace!(target: "events::meta::server_heartbeat", %worker_id, "receive heartbeat");
         self.inner
             .write()
             .await
-            .heartbeat(worker_id, self.max_heartbeat_interval)
+            .heartbeat(worker_id, self.max_heartbeat_interval, resource)
     }
 
     pub fn start_heartbeat_checker(
@@ -270,6 +263,10 @@ impl ClusterController {
                     .filter(|(_, info)| info.expire_at.unwrap() < now)
                     .map(|(id, _)| *id)
                     .collect_vec();
+                if worker_to_delete.is_empty() {
+                    drop(inner);
+                    continue;
+                }
 
                 // 3. Delete expired workers.
                 let worker_infos = match Worker::find()
@@ -296,7 +293,7 @@ impl ClusterController {
                     match cluster_controller.delete_worker(host_addr.clone()).await {
                         Ok(_) => {
                             tracing::warn!(
-                                worker_id,
+                                %worker_id,
                                 ?host_addr,
                                 %now,
                                 "Deleted expired worker"
@@ -333,8 +330,12 @@ impl ClusterController {
         worker_status: Option<WorkerStatus>,
     ) -> MetaResult<Vec<PbWorkerNode>> {
         let mut workers = vec![];
-        // fill meta info.
-        if worker_type.is_none() {
+        // Meta node is not stored in the cluster manager DB, so we synthesize it here.
+        // Include it when listing all workers, or when explicitly listing meta nodes.
+        let include_meta = worker_type.is_none() || worker_type == Some(WorkerType::Meta);
+        // Meta node is always "running" once the service is up.
+        let include_meta = include_meta && worker_status != Some(WorkerStatus::Starting);
+        if include_meta {
             workers.push(meta_node_info(
                 &self.env.opts.advertise_addr,
                 Some(self.started_at),
@@ -377,8 +378,7 @@ impl ClusterController {
         self.inner.read().await.list_active_worker_slots().await
     }
 
-    /// Get the cluster info used for scheduling a streaming job, containing all nodes that are
-    /// running and schedulable
+    /// Get the cluster info used for scheduling a streaming job, containing all active serving nodes.
     pub async fn list_active_serving_workers(&self) -> MetaResult<Vec<PbWorkerNode>> {
         self.inner.read().await.list_active_serving_workers().await
     }
@@ -412,13 +412,7 @@ impl ClusterController {
 #[derive(Debug, Clone)]
 pub struct StreamingClusterInfo {
     /// All **active** compute nodes in the cluster.
-    pub worker_nodes: HashMap<u32, WorkerNode>,
-
-    /// All schedulable compute nodes in the cluster. Normally for resource group based scheduling.
-    pub schedulable_workers: HashSet<u32>,
-
-    /// All unschedulable compute nodes in the cluster.
-    pub unschedulable_workers: HashSet<u32>,
+    pub worker_nodes: HashMap<WorkerId, WorkerNode>,
 }
 
 // Encapsulating the use of parallelism
@@ -429,25 +423,25 @@ impl StreamingClusterInfo {
 
         self.worker_nodes
             .values()
-            .filter(|worker| available_worker_ids.contains(&(worker.id as WorkerId)))
+            .filter(|worker| available_worker_ids.contains(&(worker.id)))
             .map(|worker| worker.compute_node_parallelism())
             .sum()
     }
 
-    pub fn filter_schedulable_workers_by_resource_group(
+    pub fn filter_workers_by_resource_group(
         &self,
         resource_group: &str,
-    ) -> HashMap<u32, WorkerNode> {
+    ) -> HashMap<WorkerId, WorkerNode> {
         let worker_ids = filter_workers_by_resource_group(&self.worker_nodes, resource_group);
         self.worker_nodes
             .iter()
-            .filter(|(id, _)| worker_ids.contains(&(**id as WorkerId)))
+            .filter(|(id, _)| worker_ids.contains(*id))
             .map(|(id, worker)| (*id, worker.clone()))
             .collect()
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct WorkerExtraInfo {
     // Volatile values updated by meta node as follows.
     //
@@ -455,7 +449,6 @@ pub struct WorkerExtraInfo {
     expire_at: Option<u64>,
     started_at: Option<u64>,
     resource: PbResource,
-    r#type: PbWorkerType,
 }
 
 impl WorkerExtraInfo {
@@ -498,6 +491,7 @@ fn meta_node_info(host: &str, started_at: Option<u64>) -> PbWorkerNode {
             rw_version: RW_VERSION.to_owned(),
             total_memory_bytes: system_memory_available_bytes() as _,
             total_cpu_cores: total_cpu_available() as _,
+            hostname: hostname(),
         }),
         started_at,
     }
@@ -608,14 +602,41 @@ impl ClusterControllerInner {
         }
     }
 
-    fn compute_node_total_cpu_count(&self) -> usize {
-        self.worker_extra_info
-            .values()
-            .filter(|info| info.r#type == PbWorkerType::ComputeNode)
-            .map(|info| info.resource.total_cpu_cores as usize)
-            .sum()
+    /// Get the total resource of the cluster.
+    fn cluster_resource(&self) -> ClusterResource {
+        // For each hostname, we only consider the maximum resource, in case a host has multiple nodes.
+        let mut per_host = HashMap::new();
+
+        // Note: Meta node itself is not a "worker" and thus won't register via `add_worker_node`.
+        // Still, for license/RWU enforcement we should include the resources used by the meta node.
+        per_host.insert(
+            hostname(),
+            ClusterResource {
+                total_cpu_cores: total_cpu_available() as _,
+                total_memory_bytes: system_memory_available_bytes() as _,
+            },
+        );
+
+        for info in self.worker_extra_info.values() {
+            let r = per_host
+                .entry(info.resource.hostname.clone())
+                .or_insert_with(ClusterResource::default);
+
+            r.total_cpu_cores = max(r.total_cpu_cores, info.resource.total_cpu_cores);
+            r.total_memory_bytes = max(r.total_memory_bytes, info.resource.total_memory_bytes);
+        }
+
+        // For different hostnames, we sum up the resources.
+        per_host
+            .into_values()
+            .reduce(|a, b| ClusterResource {
+                total_cpu_cores: a.total_cpu_cores + b.total_cpu_cores,
+                total_memory_bytes: a.total_memory_bytes + b.total_memory_bytes,
+            })
+            .unwrap_or_default()
     }
 
+    #[await_tree::instrument]
     pub async fn add_worker(
         &mut self,
         r#type: PbWorkerType,
@@ -677,7 +698,6 @@ impl ClusterControllerInner {
                 }
                 let mut property: worker_property::ActiveModel = property.into();
 
-                // keep `is_unschedulable` unchanged.
                 property.is_streaming = Set(add_property.is_streaming);
                 property.is_serving = Set(add_property.is_serving);
                 property.parallelism = Set(current_parallelism as _);
@@ -704,11 +724,41 @@ impl ClusterControllerInner {
                         .expect("invalid parallelism")),
                     is_streaming: Set(add_property.is_streaming),
                     is_serving: Set(add_property.is_serving),
-                    is_unschedulable: Set(add_property.is_unschedulable),
+                    is_unschedulable: Set(false),
                     internal_rpc_host_addr: Set(Some(add_property.internal_rpc_host_addr)),
                     resource_group: Set(None),
+                    is_iceberg_compactor: Set(false),
                 };
                 WorkerProperty::insert(worker_property).exec(&txn).await?;
+                txn.commit().await?;
+                self.update_worker_ttl(worker.worker_id, ttl)?;
+                self.update_resource_and_started_at(worker.worker_id, resource)?;
+                Ok(worker.worker_id)
+            } else if worker.worker_type == WorkerType::Compactor {
+                if let Some(property) = property {
+                    let mut property: worker_property::ActiveModel = property.into();
+                    property.is_iceberg_compactor = Set(add_property.is_iceberg_compactor);
+                    property.internal_rpc_host_addr =
+                        Set(Some(add_property.internal_rpc_host_addr));
+
+                    WorkerProperty::update(property).exec(&txn).await?;
+                } else {
+                    let property = worker_property::ActiveModel {
+                        worker_id: Set(worker.worker_id),
+                        parallelism: Set(add_property
+                            .parallelism
+                            .try_into()
+                            .expect("invalid parallelism")),
+                        is_streaming: Set(false),
+                        is_serving: Set(false),
+                        is_unschedulable: Set(false),
+                        internal_rpc_host_addr: Set(Some(add_property.internal_rpc_host_addr)),
+                        resource_group: Set(None),
+                        is_iceberg_compactor: Set(add_property.is_iceberg_compactor),
+                    };
+
+                    WorkerProperty::insert(property).exec(&txn).await?;
+                }
                 txn.commit().await?;
                 self.update_worker_ttl(worker.worker_id, ttl)?;
                 self.update_resource_and_started_at(worker.worker_id, resource)?;
@@ -719,34 +769,52 @@ impl ClusterControllerInner {
                 Ok(worker.worker_id)
             };
         }
+
         let txn_id = self.apply_transaction_id(r#type)?;
 
         let worker = worker::ActiveModel {
             worker_id: Default::default(),
             worker_type: Set(r#type.into()),
-            host: Set(host_address.host),
+            host: Set(host_address.host.clone()),
             port: Set(host_address.port),
             status: Set(WorkerStatus::Starting),
             transaction_id: Set(txn_id),
         };
         let insert_res = Worker::insert(worker).exec(&txn).await?;
         let worker_id = insert_res.last_insert_id as WorkerId;
-        if r#type == PbWorkerType::ComputeNode || r#type == PbWorkerType::Frontend {
+        if r#type == PbWorkerType::ComputeNode
+            || r#type == PbWorkerType::Frontend
+            || r#type == PbWorkerType::Compactor
+        {
+            let (is_serving, is_streaming, is_iceberg_compactor, resource_group) = match r#type {
+                PbWorkerType::ComputeNode => (
+                    add_property.is_serving,
+                    add_property.is_streaming,
+                    false,
+                    add_property.resource_group.clone(),
+                ),
+                PbWorkerType::Frontend => (
+                    add_property.is_serving,
+                    add_property.is_streaming,
+                    false,
+                    None,
+                ),
+                PbWorkerType::Compactor => (false, false, add_property.is_iceberg_compactor, None),
+                _ => unreachable!(),
+            };
+
             let property = worker_property::ActiveModel {
                 worker_id: Set(worker_id),
                 parallelism: Set(add_property
                     .parallelism
                     .try_into()
                     .expect("invalid parallelism")),
-                is_streaming: Set(add_property.is_streaming),
-                is_serving: Set(add_property.is_serving),
-                is_unschedulable: Set(add_property.is_unschedulable),
+                is_streaming: Set(is_streaming),
+                is_serving: Set(is_serving),
+                is_unschedulable: Set(false),
                 internal_rpc_host_addr: Set(Some(add_property.internal_rpc_host_addr)),
-                resource_group: if r#type == PbWorkerType::ComputeNode {
-                    Set(add_property.resource_group.clone())
-                } else {
-                    Set(None)
-                },
+                resource_group: Set(resource_group),
+                is_iceberg_compactor: Set(is_iceberg_compactor),
             };
             WorkerProperty::insert(property).exec(&txn).await?;
         }
@@ -759,7 +827,6 @@ impl ClusterControllerInner {
             started_at: Some(timestamp_now_sec()),
             expire_at: None,
             resource,
-            r#type,
         };
         self.worker_extra_info.insert(worker_id, extra_info);
 
@@ -779,24 +846,6 @@ impl ClusterControllerInner {
             .await?;
         let extra_info = self.get_extra_info_checked(worker_id)?;
         Ok(WorkerInfo(worker, worker_property, extra_info).into())
-    }
-
-    pub async fn update_schedulability(
-        &self,
-        worker_ids: Vec<WorkerId>,
-        schedulability: Schedulability,
-    ) -> MetaResult<()> {
-        let is_unschedulable = schedulability == Schedulability::Unschedulable;
-        WorkerProperty::update_many()
-            .col_expr(
-                worker_property::Column::IsUnschedulable,
-                Expr::value(is_unschedulable),
-            )
-            .filter(worker_property::Column::WorkerId.is_in(worker_ids))
-            .exec(&self.db)
-            .await?;
-
-        Ok(())
     }
 
     pub async fn delete_worker(&mut self, host_addr: HostAddress) -> MetaResult<PbWorkerNode> {
@@ -829,9 +878,17 @@ impl ClusterControllerInner {
         Ok(worker)
     }
 
-    pub fn heartbeat(&mut self, worker_id: WorkerId, ttl: Duration) -> MetaResult<()> {
+    pub fn heartbeat(
+        &mut self,
+        worker_id: WorkerId,
+        ttl: Duration,
+        resource: Option<PbResource>,
+    ) -> MetaResult<()> {
         if let Some(worker_info) = self.worker_extra_info.get_mut(&worker_id) {
             worker_info.update_ttl(ttl);
+            if let Some(resource) = resource {
+                worker_info.resource = resource;
+            }
             Ok(())
         } else {
             Err(MetaError::invalid_worker(worker_id, "worker not found"))
@@ -895,7 +952,7 @@ impl ClusterControllerInner {
         Ok(worker_parallelisms
             .into_iter()
             .flat_map(|(worker_id, parallelism)| {
-                (0..parallelism).map(move |idx| WorkerSlotId::new(worker_id as u32, idx as usize))
+                (0..parallelism).map(move |idx| WorkerSlotId::new(worker_id, idx as usize))
             })
             .collect_vec())
     }
@@ -923,28 +980,13 @@ impl ClusterControllerInner {
     }
 
     pub async fn get_streaming_cluster_info(&self) -> MetaResult<StreamingClusterInfo> {
-        let mut streaming_workers = self.list_active_streaming_workers().await?;
-
-        let unschedulable_workers: HashSet<_> = streaming_workers
-            .extract_if(.., |worker| {
-                worker.property.as_ref().is_some_and(|p| p.is_unschedulable)
-            })
-            .map(|w| w.id)
-            .collect();
-
-        let schedulable_workers = streaming_workers
-            .iter()
-            .map(|worker| worker.id)
-            .filter(|id| !unschedulable_workers.contains(id))
-            .collect();
+        let streaming_workers = self.list_active_streaming_workers().await?;
 
         let active_workers: HashMap<_, _> =
             streaming_workers.into_iter().map(|w| (w.id, w)).collect();
 
         Ok(StreamingClusterInfo {
             worker_nodes: active_workers,
-            schedulable_workers,
-            unschedulable_workers,
         })
     }
 
@@ -989,7 +1031,6 @@ mod tests {
             parallelism: parallelism_num as _,
             is_streaming: true,
             is_serving: true,
-            is_unschedulable: false,
             ..Default::default()
         };
         let hosts = mock_worker_hosts_for_test(worker_count);
@@ -1068,58 +1109,140 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_update_schedulability() -> MetaResult<()> {
+    async fn test_list_workers_include_meta_node() -> MetaResult<()> {
+        let env = MetaSrvEnv::for_test().await;
+        let cluster_ctl = ClusterController::new(env, Duration::from_secs(1)).await?;
+
+        // List all workers should include the synthesized meta node.
+        let workers = cluster_ctl.list_workers(None, None).await?;
+        assert!(workers.iter().any(|w| w.r#type() == PbWorkerType::Meta));
+
+        // Explicitly listing meta workers should also include it.
+        let workers = cluster_ctl
+            .list_workers(Some(WorkerType::Meta), None)
+            .await?;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].r#type(), PbWorkerType::Meta);
+
+        // Listing starting workers should not include meta.
+        let workers = cluster_ctl
+            .list_workers(Some(WorkerType::Meta), Some(WorkerStatus::Starting))
+            .await?;
+        assert!(workers.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_updates_resource() -> MetaResult<()> {
         let env = MetaSrvEnv::for_test().await;
         let cluster_ctl = ClusterController::new(env, Duration::from_secs(1)).await?;
 
         let host = HostAddress {
             host: "localhost".to_owned(),
-            port: 5001,
+            port: 5010,
         };
-        let mut property = AddNodeProperty {
+        let property = AddNodeProperty {
             is_streaming: true,
             is_serving: true,
-            is_unschedulable: false,
             parallelism: 4,
             ..Default::default()
+        };
+
+        let resource_v1 = PbResource {
+            rw_version: "rw-v1".to_owned(),
+            total_memory_bytes: 1024,
+            total_cpu_cores: 4,
+            hostname: "host-v1".to_owned(),
+        };
+        let worker_id = cluster_ctl
+            .add_worker(
+                PbWorkerType::ComputeNode,
+                host.clone(),
+                property,
+                resource_v1,
+            )
+            .await?;
+
+        let resource_v2 = PbResource {
+            rw_version: "rw-v2".to_owned(),
+            total_memory_bytes: 2048,
+            total_cpu_cores: 8,
+            hostname: "host-v2".to_owned(),
+        };
+        cluster_ctl
+            .heartbeat(worker_id, Some(resource_v2.clone()))
+            .await?;
+
+        let worker = cluster_ctl
+            .get_worker_by_id(worker_id)
+            .await?
+            .expect("worker should exist");
+        assert_eq!(
+            worker.resource.expect("worker resource should exist"),
+            resource_v2
+        );
+
+        cluster_ctl.delete_worker(host).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reregister_compute_node_updates_resource() -> MetaResult<()> {
+        let env = MetaSrvEnv::for_test().await;
+        let cluster_ctl = ClusterController::new(env, Duration::from_secs(1)).await?;
+
+        let host = HostAddress {
+            host: "localhost".to_owned(),
+            port: 5011,
+        };
+        let property = AddNodeProperty {
+            is_streaming: true,
+            is_serving: true,
+            parallelism: 4,
+            ..Default::default()
+        };
+
+        let resource_v1 = PbResource {
+            rw_version: "rw-v1".to_owned(),
+            total_memory_bytes: 1024,
+            total_cpu_cores: 4,
+            hostname: "host-v1".to_owned(),
         };
         let worker_id = cluster_ctl
             .add_worker(
                 PbWorkerType::ComputeNode,
                 host.clone(),
                 property.clone(),
-                PbResource::default(),
+                resource_v1,
             )
             .await?;
 
-        cluster_ctl.activate_worker(worker_id).await?;
+        let resource_v2 = PbResource {
+            rw_version: "rw-v2".to_owned(),
+            total_memory_bytes: 2048,
+            total_cpu_cores: 8,
+            hostname: "host-v2".to_owned(),
+        };
         cluster_ctl
-            .update_schedulability(vec![worker_id], Schedulability::Unschedulable)
-            .await?;
-
-        let workers = cluster_ctl.list_active_streaming_workers().await?;
-        assert_eq!(workers.len(), 1);
-        assert!(workers[0].property.as_ref().unwrap().is_unschedulable);
-
-        // re-register existing worker node and change its serving mode, the schedulable state should not be changed.
-        property.is_unschedulable = false;
-        property.is_serving = false;
-        let new_worker_id = cluster_ctl
             .add_worker(
                 PbWorkerType::ComputeNode,
                 host.clone(),
                 property,
-                PbResource::default(),
+                resource_v2.clone(),
             )
             .await?;
-        assert_eq!(worker_id, new_worker_id);
 
-        let workers = cluster_ctl.list_active_streaming_workers().await?;
-        assert_eq!(workers.len(), 1);
-        assert!(workers[0].property.as_ref().unwrap().is_unschedulable);
+        let worker = cluster_ctl
+            .get_worker_by_id(worker_id)
+            .await?
+            .expect("worker should exist");
+        assert_eq!(
+            worker.resource.expect("worker resource should exist"),
+            resource_v2
+        );
 
         cluster_ctl.delete_worker(host).await?;
-
         Ok(())
     }
 }

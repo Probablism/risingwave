@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -21,18 +21,20 @@ use parking_lot::{RawRwLock, RwLock};
 use risingwave_common::catalog::{
     AlterDatabaseParam, CatalogVersion, FunctionId, IndexId, ObjectId,
 };
-use risingwave_hummock_sdk::HummockVersionId;
+use risingwave_common::id::{ConnectionId, JobId, SchemaId, SourceId, ViewId};
+use risingwave_common::system_param::AdaptiveParallelismStrategy;
 use risingwave_pb::catalog::{
     PbComment, PbCreateType, PbDatabase, PbFunction, PbIndex, PbSchema, PbSink, PbSource,
     PbSubscription, PbTable, PbView,
 };
+use risingwave_pb::ddl_service::create_iceberg_table_request::{PbSinkJobInfo, PbTableJobInfo};
 use risingwave_pb::ddl_service::replace_job_plan::{
     ReplaceJob, ReplaceMaterializedView, ReplaceSource, ReplaceTable,
 };
 use risingwave_pb::ddl_service::{
-    PbReplaceJobPlan, PbTableJobType, ReplaceJobPlan, TableJobType, WaitVersion,
-    alter_name_request, alter_owner_request, alter_set_schema_request, alter_swap_rename_request,
-    create_connection_request,
+    PbTableJobType, TableJobType, WaitVersion, alter_name_request, alter_owner_request,
+    alter_set_schema_request, alter_swap_rename_request, create_connection_request,
+    streaming_job_resource_type,
 };
 use risingwave_pb::meta::PbTableParallelism;
 use risingwave_pb::stream_plan::StreamFragmentGraph;
@@ -40,7 +42,7 @@ use risingwave_rpc_client::MetaClient;
 use tokio::sync::watch::Receiver;
 
 use super::root_catalog::Catalog;
-use super::{DatabaseId, SecretId, TableId};
+use super::{DatabaseId, SecretId, SinkId, SubscriptionId, TableId};
 use crate::error::Result;
 use crate::scheduler::HummockSnapshotManagerRef;
 use crate::session::current::notice_to_user;
@@ -92,8 +94,9 @@ pub trait CatalogWriter: Send + Sync {
         table: PbTable,
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
-        specific_resource_group: Option<String>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        refresh_interval_sec: Option<u64>,
     ) -> Result<()>;
 
     async fn replace_materialized_view(
@@ -127,6 +130,7 @@ pub trait CatalogWriter: Send + Sync {
         index: PbIndex,
         table: PbTable,
         graph: StreamFragmentGraph,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
     ) -> Result<()>;
 
@@ -141,9 +145,10 @@ pub trait CatalogWriter: Send + Sync {
         &self,
         sink: PbSink,
         graph: StreamFragmentGraph,
-        affected_table_change: Option<PbReplaceJobPlan>,
         dependencies: HashSet<ObjectId>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        since_timestamp_epoch: Option<u64>,
     ) -> Result<()>;
 
     async fn create_subscription(&self, subscription: PbSubscription) -> Result<()>;
@@ -153,18 +158,18 @@ pub trait CatalogWriter: Send + Sync {
     async fn create_connection(
         &self,
         connection_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         connection: create_connection_request::Payload,
     ) -> Result<()>;
 
     async fn create_secret(
         &self,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         payload: Vec<u8>,
     ) -> Result<()>;
 
@@ -172,46 +177,51 @@ pub trait CatalogWriter: Send + Sync {
 
     async fn drop_table(
         &self,
-        source_id: Option<u32>,
+        source_id: Option<SourceId>,
         table_id: TableId,
         cascade: bool,
     ) -> Result<()>;
 
     async fn drop_materialized_view(&self, table_id: TableId, cascade: bool) -> Result<()>;
 
-    async fn drop_view(&self, view_id: u32, cascade: bool) -> Result<()>;
+    async fn drop_view(&self, view_id: ViewId, cascade: bool) -> Result<()>;
 
-    async fn drop_source(&self, source_id: u32, cascade: bool) -> Result<()>;
+    async fn drop_source(&self, source_id: SourceId, cascade: bool) -> Result<()>;
 
-    async fn drop_sink(
-        &self,
-        sink_id: u32,
-        cascade: bool,
-        affected_table_change: Option<PbReplaceJobPlan>,
-    ) -> Result<()>;
+    async fn reset_source(&self, source_id: SourceId) -> Result<()>;
 
-    async fn drop_subscription(&self, subscription_id: u32, cascade: bool) -> Result<()>;
+    async fn drop_sink(&self, sink_id: SinkId, cascade: bool) -> Result<()>;
 
-    async fn drop_database(&self, database_id: u32) -> Result<()>;
+    async fn drop_subscription(&self, subscription_id: SubscriptionId, cascade: bool)
+    -> Result<()>;
 
-    async fn drop_schema(&self, schema_id: u32, cascade: bool) -> Result<()>;
+    async fn drop_database(&self, database_id: DatabaseId) -> Result<()>;
+
+    async fn drop_schema(&self, schema_id: SchemaId, cascade: bool) -> Result<()>;
 
     async fn drop_index(&self, index_id: IndexId, cascade: bool) -> Result<()>;
 
-    async fn drop_function(&self, function_id: FunctionId) -> Result<()>;
+    async fn drop_function(&self, function_id: FunctionId, cascade: bool) -> Result<()>;
 
-    async fn drop_connection(&self, connection_id: u32, cascade: bool) -> Result<()>;
+    async fn drop_connection(&self, connection_id: ConnectionId, cascade: bool) -> Result<()>;
 
-    async fn drop_secret(&self, secret_id: SecretId) -> Result<()>;
+    async fn drop_secret(&self, secret_id: SecretId, cascade: bool) -> Result<()>;
 
     async fn alter_secret(
         &self,
-        secret_id: u32,
+        secret_id: SecretId,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         payload: Vec<u8>,
+    ) -> Result<()>;
+
+    async fn alter_subscription_retention(
+        &self,
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
     ) -> Result<()>;
 
     async fn alter_name(
@@ -220,21 +230,48 @@ pub trait CatalogWriter: Send + Sync {
         object_name: &str,
     ) -> Result<()>;
 
-    async fn alter_owner(&self, object: alter_owner_request::Object, owner_id: u32) -> Result<()>;
+    async fn alter_owner(
+        &self,
+        object: alter_owner_request::Object,
+        owner_id: UserId,
+    ) -> Result<()>;
 
     /// Replace the source in the catalog.
     async fn alter_source(&self, source: PbSource) -> Result<()>;
 
     async fn alter_parallelism(
         &self,
-        job_id: u32,
+        job_id: JobId,
         parallelism: PbTableParallelism,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
         deferred: bool,
+    ) -> Result<()>;
+
+    async fn alter_backfill_parallelism(
+        &self,
+        job_id: JobId,
+        parallelism: Option<PbTableParallelism>,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
+        deferred: bool,
+    ) -> Result<()>;
+
+    async fn alter_config(
+        &self,
+        job_id: JobId,
+        entries_to_add: HashMap<String, String>,
+        keys_to_remove: Vec<String>,
     ) -> Result<()>;
 
     async fn alter_resource_group(
         &self,
-        table_id: u32,
+        job_id: JobId,
+        resource_group: Option<String>,
+        deferred: bool,
+    ) -> Result<()>;
+
+    async fn alter_database_resource_group(
+        &self,
+        database_id: DatabaseId,
         resource_group: Option<String>,
         deferred: bool,
     ) -> Result<()>;
@@ -242,7 +279,7 @@ pub trait CatalogWriter: Send + Sync {
     async fn alter_set_schema(
         &self,
         object: alter_set_schema_request::Object,
-        new_schema_id: u32,
+        new_schema_id: SchemaId,
     ) -> Result<()>;
 
     async fn alter_swap_rename(&self, object: alter_swap_rename_request::Object) -> Result<()>;
@@ -252,6 +289,16 @@ pub trait CatalogWriter: Send + Sync {
         database_id: DatabaseId,
         param: AlterDatabaseParam,
     ) -> Result<()>;
+
+    async fn create_iceberg_table(
+        &self,
+        table_job_info: PbTableJobInfo,
+        sink_job_info: PbSinkJobInfo,
+        iceberg_source: PbSource,
+        if_not_exists: bool,
+    ) -> Result<()>;
+
+    async fn wait(&self, job_id: Option<JobId>) -> Result<()>;
 }
 
 #[derive(Clone)]
@@ -275,7 +322,7 @@ impl CatalogWriter for CatalogWriterImpl {
             .meta_client
             .create_database(PbDatabase {
                 name: db_name.to_owned(),
-                id: 0,
+                id: 0.into(),
                 owner,
                 resource_group: resource_group.to_owned(),
                 barrier_interval_ms,
@@ -294,7 +341,7 @@ impl CatalogWriter for CatalogWriterImpl {
         let version = self
             .meta_client
             .create_schema(PbSchema {
-                id: 0,
+                id: 0.into(),
                 name: schema_name.to_owned(),
                 database_id: db_id,
                 owner,
@@ -309,8 +356,9 @@ impl CatalogWriter for CatalogWriterImpl {
         table: PbTable,
         graph: StreamFragmentGraph,
         dependencies: HashSet<ObjectId>,
-        specific_resource_group: Option<String>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        refresh_interval_sec: Option<u64>,
     ) -> Result<()> {
         let create_type = table.get_create_type().unwrap_or(PbCreateType::Foreground);
         let version = self
@@ -319,8 +367,9 @@ impl CatalogWriter for CatalogWriterImpl {
                 table,
                 graph,
                 dependencies,
-                specific_resource_group,
+                resource_type,
                 if_not_exists,
+                refresh_interval_sec,
             )
             .await?;
         if matches!(create_type, PbCreateType::Foreground) {
@@ -359,11 +408,12 @@ impl CatalogWriter for CatalogWriterImpl {
         index: PbIndex,
         table: PbTable,
         graph: StreamFragmentGraph,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
     ) -> Result<()> {
         let version = self
             .meta_client
-            .create_index(index, table, graph, if_not_exists)
+            .create_index(index, table, graph, resource_type, if_not_exists)
             .await?;
         self.wait_version(version).await
     }
@@ -435,18 +485,20 @@ impl CatalogWriter for CatalogWriterImpl {
         &self,
         sink: PbSink,
         graph: StreamFragmentGraph,
-        affected_table_change: Option<ReplaceJobPlan>,
         dependencies: HashSet<ObjectId>,
+        resource_type: streaming_job_resource_type::ResourceType,
         if_not_exists: bool,
+        since_timestamp_epoch: Option<u64>,
     ) -> Result<()> {
         let version = self
             .meta_client
             .create_sink(
                 sink,
                 graph,
-                affected_table_change,
                 dependencies,
+                resource_type,
                 if_not_exists,
+                since_timestamp_epoch,
             )
             .await?;
         self.wait_version(version).await
@@ -465,9 +517,9 @@ impl CatalogWriter for CatalogWriterImpl {
     async fn create_connection(
         &self,
         connection_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         connection: create_connection_request::Payload,
     ) -> Result<()> {
         let version = self
@@ -486,9 +538,9 @@ impl CatalogWriter for CatalogWriterImpl {
     async fn create_secret(
         &self,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         payload: Vec<u8>,
     ) -> Result<()> {
         let version = self
@@ -505,7 +557,7 @@ impl CatalogWriter for CatalogWriterImpl {
 
     async fn drop_table(
         &self,
-        source_id: Option<u32>,
+        source_id: Option<SourceId>,
         table_id: TableId,
         cascade: bool,
     ) -> Result<()> {
@@ -524,30 +576,31 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn drop_view(&self, view_id: u32, cascade: bool) -> Result<()> {
+    async fn drop_view(&self, view_id: ViewId, cascade: bool) -> Result<()> {
         let version = self.meta_client.drop_view(view_id, cascade).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_source(&self, source_id: u32, cascade: bool) -> Result<()> {
+    async fn drop_source(&self, source_id: SourceId, cascade: bool) -> Result<()> {
         let version = self.meta_client.drop_source(source_id, cascade).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_sink(
-        &self,
-        sink_id: u32,
-        cascade: bool,
-        affected_table_change: Option<ReplaceJobPlan>,
-    ) -> Result<()> {
-        let version = self
-            .meta_client
-            .drop_sink(sink_id, cascade, affected_table_change)
-            .await?;
+    async fn reset_source(&self, source_id: SourceId) -> Result<()> {
+        let version = self.meta_client.reset_source(source_id).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_subscription(&self, subscription_id: u32, cascade: bool) -> Result<()> {
+    async fn drop_sink(&self, sink_id: SinkId, cascade: bool) -> Result<()> {
+        let version = self.meta_client.drop_sink(sink_id, cascade).await?;
+        self.wait_version(version).await
+    }
+
+    async fn drop_subscription(
+        &self,
+        subscription_id: SubscriptionId,
+        cascade: bool,
+    ) -> Result<()> {
         let version = self
             .meta_client
             .drop_subscription(subscription_id, cascade)
@@ -560,22 +613,22 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn drop_function(&self, function_id: FunctionId) -> Result<()> {
-        let version = self.meta_client.drop_function(function_id).await?;
+    async fn drop_function(&self, function_id: FunctionId, cascade: bool) -> Result<()> {
+        let version = self.meta_client.drop_function(function_id, cascade).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_schema(&self, schema_id: u32, cascade: bool) -> Result<()> {
+    async fn drop_schema(&self, schema_id: SchemaId, cascade: bool) -> Result<()> {
         let version = self.meta_client.drop_schema(schema_id, cascade).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_database(&self, database_id: u32) -> Result<()> {
+    async fn drop_database(&self, database_id: DatabaseId) -> Result<()> {
         let version = self.meta_client.drop_database(database_id).await?;
         self.wait_version(version).await
     }
 
-    async fn drop_connection(&self, connection_id: u32, cascade: bool) -> Result<()> {
+    async fn drop_connection(&self, connection_id: ConnectionId, cascade: bool) -> Result<()> {
         let version = self
             .meta_client
             .drop_connection(connection_id, cascade)
@@ -583,8 +636,8 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn drop_secret(&self, secret_id: SecretId) -> Result<()> {
-        let version = self.meta_client.drop_secret(secret_id).await?;
+    async fn drop_secret(&self, secret_id: SecretId, cascade: bool) -> Result<()> {
+        let version = self.meta_client.drop_secret(secret_id, cascade).await?;
         self.wait_version(version).await
     }
 
@@ -597,7 +650,11 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
-    async fn alter_owner(&self, object: alter_owner_request::Object, owner_id: u32) -> Result<()> {
+    async fn alter_owner(
+        &self,
+        object: alter_owner_request::Object,
+        owner_id: UserId,
+    ) -> Result<()> {
         let version = self.meta_client.alter_owner(object, owner_id).await?;
         self.wait_version(version).await
     }
@@ -605,7 +662,7 @@ impl CatalogWriter for CatalogWriterImpl {
     async fn alter_set_schema(
         &self,
         object: alter_set_schema_request::Object,
-        new_schema_id: u32,
+        new_schema_id: SchemaId,
     ) -> Result<()> {
         let version = self
             .meta_client
@@ -621,15 +678,44 @@ impl CatalogWriter for CatalogWriterImpl {
 
     async fn alter_parallelism(
         &self,
-        job_id: u32,
+        job_id: JobId,
         parallelism: PbTableParallelism,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
         deferred: bool,
     ) -> Result<()> {
         self.meta_client
-            .alter_parallelism(job_id, parallelism, deferred)
-            .await
-            .map_err(|e| anyhow!(e))?;
+            .alter_parallelism(job_id, parallelism, adaptive_parallelism_strategy, deferred)
+            .await?;
+        Ok(())
+    }
 
+    async fn alter_backfill_parallelism(
+        &self,
+        job_id: JobId,
+        parallelism: Option<PbTableParallelism>,
+        adaptive_parallelism_strategy: Option<AdaptiveParallelismStrategy>,
+        deferred: bool,
+    ) -> Result<()> {
+        self.meta_client
+            .alter_backfill_parallelism(
+                job_id,
+                parallelism,
+                adaptive_parallelism_strategy,
+                deferred,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn alter_config(
+        &self,
+        job_id: JobId,
+        entries_to_add: HashMap<String, String>,
+        keys_to_remove: Vec<String>,
+    ) -> Result<()> {
+        self.meta_client
+            .alter_streaming_job_config(job_id, entries_to_add, keys_to_remove)
+            .await?;
         Ok(())
     }
 
@@ -640,11 +726,11 @@ impl CatalogWriter for CatalogWriterImpl {
 
     async fn alter_secret(
         &self,
-        secret_id: u32,
+        secret_id: SecretId,
         secret_name: String,
-        database_id: u32,
-        schema_id: u32,
-        owner_id: u32,
+        database_id: DatabaseId,
+        schema_id: SchemaId,
+        owner_id: UserId,
         payload: Vec<u8>,
     ) -> Result<()> {
         let version = self
@@ -661,18 +747,45 @@ impl CatalogWriter for CatalogWriterImpl {
         self.wait_version(version).await
     }
 
+    async fn alter_subscription_retention(
+        &self,
+        subscription_id: SubscriptionId,
+        retention_seconds: u64,
+        definition: String,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .alter_subscription_retention(subscription_id, retention_seconds, definition)
+            .await?;
+        self.wait_version(version).await
+    }
+
     async fn alter_resource_group(
         &self,
-        table_id: u32,
+        job_id: JobId,
         resource_group: Option<String>,
         deferred: bool,
     ) -> Result<()> {
         self.meta_client
-            .alter_resource_group(table_id, resource_group, deferred)
+            .alter_resource_group(job_id, resource_group, deferred)
             .await
             .map_err(|e| anyhow!(e))?;
 
         Ok(())
+    }
+
+    async fn alter_database_resource_group(
+        &self,
+        database_id: DatabaseId,
+        resource_group: Option<String>,
+        deferred: bool,
+    ) -> Result<()> {
+        let version = self
+            .meta_client
+            .alter_database_resource_group(database_id, resource_group, deferred)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        self.wait_version(version).await
     }
 
     async fn alter_database_param(
@@ -683,6 +796,32 @@ impl CatalogWriter for CatalogWriterImpl {
         let version = self
             .meta_client
             .alter_database_param(database_id, param)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        self.wait_version(version).await
+    }
+
+    async fn create_iceberg_table(
+        &self,
+        table_job_info: PbTableJobInfo,
+        sink_job_info: PbSinkJobInfo,
+        iceberg_source: PbSource,
+        if_not_exists: bool,
+    ) -> Result<()> {
+        let version = Box::pin(self.meta_client.create_iceberg_table(
+            table_job_info,
+            sink_job_info,
+            iceberg_source,
+            if_not_exists,
+        ))
+        .await?;
+        self.wait_version(version).await
+    }
+
+    async fn wait(&self, job_id: Option<JobId>) -> Result<()> {
+        let version = self
+            .meta_client
+            .wait(job_id)
             .await
             .map_err(|e| anyhow!(e))?;
         self.wait_version(version).await
@@ -708,7 +847,7 @@ impl CatalogWriterImpl {
             rx.changed().await.map_err(|e| anyhow!(e))?;
         }
         self.hummock_snapshot_manager
-            .wait(HummockVersionId::new(version.hummock_version_id))
+            .wait(version.hummock_version_id)
             .await;
         Ok(())
     }

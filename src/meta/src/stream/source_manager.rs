@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,17 +23,19 @@ use std::time::Duration;
 
 use anyhow::Context;
 use risingwave_common::catalog::DatabaseId;
+use risingwave_common::id::ObjectId;
 use risingwave_common::metrics::LabelGuardedIntGauge;
 use risingwave_common::panic_if_debug;
 use risingwave_connector::WithOptionsSecResolved;
 use risingwave_connector::error::ConnectorResult;
 use risingwave_connector::source::{
-    ConnectorProperties, SourceEnumeratorContext, SourceEnumeratorInfo, SplitId, SplitImpl,
-    SplitMetaData, fill_adaptive_split,
+    AnySplitEnumerator, ConnectorProperties, SourceEnumeratorContext, SourceEnumeratorInfo,
+    SplitId, SplitImpl, SplitMetaData,
 };
 use risingwave_meta_model::SourceId;
 use risingwave_pb::catalog::Source;
 use risingwave_pb::source::{ConnectorSplit, ConnectorSplits};
+pub use split_assignment::{SplitDiffOptions, SplitState, align_splits, reassign_splits};
 use thiserror_ext::AsReport;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, MutexGuard, oneshot};
@@ -43,17 +45,57 @@ use tokio::{select, time};
 pub use worker::create_source_worker;
 use worker::{ConnectorSourceWorkerHandle, create_source_worker_async};
 
-use crate::MetaResult;
 use crate::barrier::{BarrierScheduler, Command, ReplaceStreamJobPlan};
-use crate::manager::MetadataManager;
+use crate::manager::{MetaSrvEnv, MetadataManager};
 use crate::model::{ActorId, FragmentId, StreamJobFragments};
 use crate::rpc::metrics::MetaMetrics;
+use crate::{MetaError, MetaResult};
 
 pub type SourceManagerRef = Arc<SourceManager>;
+/// Actor-level split assignment, used inside the barrier worker after actor rendering.
 pub type SplitAssignment = HashMap<FragmentId, HashMap<ActorId, Vec<SplitImpl>>>;
-pub type ThrottleConfig = HashMap<FragmentId, HashMap<ActorId, Option<u32>>>;
+
+/// Source-level split assignment: maps source ID to the discovered splits enum.
+/// Unlike [`SplitAssignment`], this does not include fragment- or actor-level assignment.
+/// The [`DiscoveredSplits`] enum is preserved all the way through to the barrier
+/// command, and only resolved to concrete per-fragment, per-actor splits when the
+/// barrier worker performs the actual split assignment.
+pub type SourceSplitAssignment = HashMap<SourceId, DiscoveredSplits>;
+
+/// Discovered splits from the source enumerator.
+///
+/// For adaptive splits, the single template split is returned and must be expanded
+/// to per-actor splits after actor rendering inside the barrier worker.
+#[derive(Debug, Clone)]
+pub enum DiscoveredSplits {
+    /// Fixed splits discovered from the external source.
+    Fixed(BTreeMap<Arc<str>, SplitImpl>),
+    /// A single adaptive split template that needs to be expanded per actor.
+    /// The `fill_adaptive_split` function should be called after actor rendering.
+    Adaptive(SplitImpl),
+}
+
+/// Describes how splits should be resolved for a replace stream job.
+///
+/// This is determined during Phase 1 (before the barrier command) and stored in
+/// [`ReplaceStreamJobPlan`](crate::barrier::ReplaceStreamJobPlan).
+/// The barrier worker uses this to decide the split resolution strategy in Phase 2.
+#[derive(Debug, Clone)]
+pub enum ReplaceJobSplitPlan {
+    /// Fresh discovered splits. Used when the replace job has no existing downstream
+    /// consumers (i.e., `replace_upstream` is empty), or the job is not a source.
+    /// Resolved via [`SourceManager::resolve_fragment_to_actor_splits`] in Phase 2.
+    Discovered(SourceSplitAssignment),
+    /// Splits need to be aligned with the previous source fragment in Phase 2.
+    /// This happens when replacing a source that has existing downstream consumers.
+    /// Resolved via [`SourceManager::resolve_replace_source_splits`] in Phase 2.
+    ///
+    /// Contains the no-shuffle mapping needed for split alignment.
+    AlignFromPrevious,
+}
+
 // ALTER CONNECTOR parameters, specifying the new parameters to be set for each job_id (source_id/sink_id)
-pub type ConnectorPropsChange = HashMap<u32, HashMap<String, String>>;
+pub type ConnectorPropsChange = HashMap<ObjectId, HashMap<String, String>>;
 
 const DEFAULT_SOURCE_TICK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -75,15 +117,12 @@ pub struct SourceManagerCore {
     /// `source_id` -> `(fragment_id, upstream_fragment_id)`
     backfill_fragments: HashMap<SourceId, BTreeSet<(FragmentId, FragmentId)>>,
 
-    /// Splits assigned per actor,
-    /// incl. both `Source` and `SourceBackfill`.
-    actor_splits: HashMap<ActorId, Vec<SplitImpl>>,
+    env: MetaSrvEnv,
 }
 
 pub struct SourceManagerRunningInfo {
     pub source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
     pub backfill_fragments: HashMap<SourceId, BTreeSet<(FragmentId, FragmentId)>>,
-    pub actor_splits: HashMap<ActorId, Vec<SplitImpl>>,
 }
 
 impl SourceManagerCore {
@@ -92,14 +131,14 @@ impl SourceManagerCore {
         managed_sources: HashMap<SourceId, ConnectorSourceWorkerHandle>,
         source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
         backfill_fragments: HashMap<SourceId, BTreeSet<(FragmentId, FragmentId)>>,
-        actor_splits: HashMap<ActorId, Vec<SplitImpl>>,
+        env: MetaSrvEnv,
     ) -> Self {
         Self {
             metadata_manager,
             managed_sources,
             source_fragments,
             backfill_fragments,
-            actor_splits,
+            env,
         }
     }
 
@@ -108,50 +147,38 @@ impl SourceManagerCore {
         let mut added_source_fragments = Default::default();
         let mut added_backfill_fragments = Default::default();
         let mut finished_backfill_fragments = Default::default();
-        let mut split_assignment = Default::default();
-        let mut dropped_actors = Default::default();
         let mut fragment_replacements = Default::default();
         let mut dropped_source_fragments = Default::default();
         let mut dropped_source_ids = Default::default();
-        let mut recreate_source_id_map_new_props: Vec<(u32, HashMap<String, String>)> =
+        let mut recreate_source_id_map_new_props: Vec<(SourceId, HashMap<String, String>)> =
             Default::default();
 
         match source_change {
             SourceChange::CreateJob {
                 added_source_fragments: added_source_fragments_,
                 added_backfill_fragments: added_backfill_fragments_,
-                split_assignment: split_assignment_,
             } => {
                 added_source_fragments = added_source_fragments_;
                 added_backfill_fragments = added_backfill_fragments_;
-                split_assignment = split_assignment_;
             }
             SourceChange::CreateJobFinished {
                 finished_backfill_fragments: finished_backfill_fragments_,
             } => {
                 finished_backfill_fragments = finished_backfill_fragments_;
             }
-            SourceChange::SplitChange(split_assignment_) => {
-                split_assignment = split_assignment_;
-            }
+
             SourceChange::DropMv {
                 dropped_source_fragments: dropped_source_fragments_,
-                dropped_actors: dropped_actors_,
             } => {
                 dropped_source_fragments = dropped_source_fragments_;
-                dropped_actors = dropped_actors_;
             }
             SourceChange::ReplaceJob {
                 dropped_source_fragments: dropped_source_fragments_,
-                dropped_actors: dropped_actors_,
                 added_source_fragments: added_source_fragments_,
-                split_assignment: split_assignment_,
                 fragment_replacements: fragment_replacements_,
             } => {
                 dropped_source_fragments = dropped_source_fragments_;
-                dropped_actors = dropped_actors_;
                 added_source_fragments = added_source_fragments_;
-                split_assignment = split_assignment_;
                 fragment_replacements = fragment_replacements_;
             }
             SourceChange::DropSource {
@@ -159,13 +186,7 @@ impl SourceManagerCore {
             } => {
                 dropped_source_ids = dropped_source_ids_;
             }
-            SourceChange::Reschedule {
-                split_assignment: split_assignment_,
-                dropped_actors: dropped_actors_,
-            } => {
-                split_assignment = split_assignment_;
-                dropped_actors = dropped_actors_;
-            }
+
             SourceChange::UpdateSourceProps {
                 source_id_map_new_props,
             } => {
@@ -215,17 +236,6 @@ impl SourceManagerCore {
             handle.finish_backfill(fragments.iter().map(|(id, _up_id)| *id).collect());
         }
 
-        for (_, actor_splits) in split_assignment {
-            for (actor_id, splits) in actor_splits {
-                // override previous splits info
-                self.actor_splits.insert(actor_id, splits);
-            }
-        }
-
-        for actor_id in dropped_actors {
-            self.actor_splits.remove(&actor_id);
-        }
-
         for (source_id, fragment_ids) in dropped_source_fragments {
             self.drop_source_fragments(Some(source_id), fragment_ids);
         }
@@ -251,14 +261,16 @@ impl SourceManagerCore {
         }
 
         for (source_id, new_props) in recreate_source_id_map_new_props {
-            tracing::info!("recreate source {source_id} in source manager");
-            if let Some(handle) = self.managed_sources.get_mut(&(source_id as _)) {
+            if let Some(handle) = self.managed_sources.get_mut(&source_id) {
                 // the update here should not involve fragments change and split change
                 // Or we need to drop and recreate the source worker instead of updating inplace
                 let props_wrapper =
                     WithOptionsSecResolved::without_secrets(new_props.into_iter().collect());
                 let props = ConnectorProperties::extract(props_wrapper, false).unwrap(); // already checked when sending barrier
                 handle.update_props(props);
+                tracing::info!("update source {source_id} properties in source manager");
+            } else {
+                tracing::info!("job id {source_id} is not registered in source manager");
             }
         }
     }
@@ -316,6 +328,7 @@ impl SourceManager {
         barrier_scheduler: BarrierScheduler,
         metadata_manager: MetadataManager,
         metrics: Arc<MetaMetrics>,
+        env: MetaSrvEnv,
     ) -> MetaResult<Self> {
         let mut managed_sources = HashMap::new();
         {
@@ -340,42 +353,14 @@ impl SourceManager {
         let backfill_fragments = metadata_manager
             .catalog_controller
             .load_backfill_fragment_ids()
-            .await?
-            .into_iter()
-            .map(|(source_id, fragment_ids)| {
-                (
-                    source_id as SourceId,
-                    fragment_ids
-                        .into_iter()
-                        .map(|(id, up_id)| (id as _, up_id as _))
-                        .collect(),
-                )
-            })
-            .collect();
-        let actor_splits = metadata_manager
-            .catalog_controller
-            .load_actor_splits()
-            .await?
-            .into_iter()
-            .map(|(actor_id, splits)| {
-                (
-                    actor_id as ActorId,
-                    splits
-                        .to_protobuf()
-                        .splits
-                        .iter()
-                        .map(|split| SplitImpl::try_from(split).unwrap())
-                        .collect(),
-                )
-            })
-            .collect();
+            .await?;
 
         let core = Mutex::new(SourceManagerCore::new(
             metadata_manager,
             managed_sources,
             source_fragments,
             backfill_fragments,
-            actor_splits,
+            env,
         ));
 
         Ok(Self {
@@ -388,7 +373,7 @@ impl SourceManager {
 
     pub async fn validate_source_once(
         &self,
-        source_id: u32,
+        source_id: SourceId,
         new_source_props: WithOptionsSecResolved,
     ) -> MetaResult<()> {
         let props = ConnectorProperties::extract(new_source_props, false).unwrap();
@@ -402,9 +387,7 @@ impl SourceManager {
                 .await
                 .context("failed to create SplitEnumerator")?;
 
-            let _ = tokio::time::timeout(DEFAULT_SOURCE_TICK_TIMEOUT, enumerator.list_splits())
-                .await
-                .context("failed to list splits")??;
+            validate_enumerator_once(&mut *enumerator).await?;
         }
         Ok(())
     }
@@ -415,26 +398,14 @@ impl SourceManager {
         &self,
         dropped_job_fragments: &StreamJobFragments,
         added_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
-        split_assignment: SplitAssignment,
         replace_plan: &ReplaceStreamJobPlan,
     ) {
         // Extract the fragments that include source operators.
-        let dropped_source_fragments = dropped_job_fragments.stream_source_fragments().clone();
-
-        let fragments = &dropped_job_fragments.fragments;
-
-        let dropped_actors = dropped_source_fragments
-            .values()
-            .flatten()
-            .flat_map(|fragment_id| fragments.get(fragment_id).unwrap().actors.iter())
-            .map(|actor| actor.actor_id)
-            .collect::<HashSet<_>>();
+        let dropped_source_fragments = dropped_job_fragments.stream_source_fragments();
 
         self.apply_source_change(SourceChange::ReplaceJob {
             dropped_source_fragments,
-            dropped_actors,
             added_source_fragments,
-            split_assignment,
             fragment_replacements: replace_plan.fragment_replacements(),
         })
         .await;
@@ -444,8 +415,25 @@ impl SourceManager {
     /// e.g., split change (`post_collect` barrier) or scaling (`post_apply_reschedule`).
     #[await_tree::instrument("apply_source_change({source_change})")]
     pub async fn apply_source_change(&self, source_change: SourceChange) {
-        let mut core = self.core.lock().await;
-        core.apply_source_change(source_change);
+        let need_force_tick = matches!(source_change, SourceChange::UpdateSourceProps { .. });
+        let updated_source_ids = if let SourceChange::UpdateSourceProps {
+            ref source_id_map_new_props,
+        } = source_change
+        {
+            source_id_map_new_props.keys().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
+        {
+            let mut core = self.core.lock().await;
+            core.apply_source_change(source_change);
+        }
+
+        // Force tick for updated source workers
+        if need_force_tick {
+            self.force_tick_updated_sources(updated_source_ids).await;
+        }
     }
 
     /// create and register connector worker for source.
@@ -453,14 +441,18 @@ impl SourceManager {
     pub async fn register_source(&self, source: &Source) -> MetaResult<()> {
         tracing::debug!("register_source: {}", source.get_id());
         let mut core = self.core.lock().await;
-        if let Entry::Vacant(e) = core.managed_sources.entry(source.get_id() as _) {
-            let handle = create_source_worker(source, self.metrics.clone())
-                .await
-                .context("failed to create source worker")?;
-            e.insert(handle);
-        } else {
-            tracing::warn!("source {} already registered", source.get_id());
+        let source_id = source.get_id();
+        if core.managed_sources.contains_key(&source_id) {
+            tracing::warn!("source {} already registered", source_id);
+            return Ok(());
         }
+
+        let handle = create_source_worker(source, self.metrics.clone())
+            .await
+            .context("failed to create source worker")?;
+
+        core.managed_sources.insert(source_id, handle);
+
         Ok(())
     }
 
@@ -471,24 +463,20 @@ impl SourceManager {
         handle: ConnectorSourceWorkerHandle,
     ) {
         let mut core = self.core.lock().await;
-        if let Entry::Vacant(e) = core.managed_sources.entry(source_id) {
-            e.insert(handle);
-        } else {
+        if core.managed_sources.contains_key(&source_id) {
             tracing::warn!("source {} already registered", source_id);
+            return;
         }
-    }
 
-    pub async fn list_assignments(&self) -> HashMap<ActorId, Vec<SplitImpl>> {
-        let core = self.core.lock().await;
-        core.actor_splits.clone()
+        core.managed_sources.insert(source_id, handle);
     }
 
     pub async fn get_running_info(&self) -> SourceManagerRunningInfo {
         let core = self.core.lock().await;
+
         SourceManagerRunningInfo {
             source_fragments: core.source_fragments.clone(),
             backfill_fragments: core.backfill_fragments.clone(),
-            actor_splits: core.actor_splits.clone(),
         }
     }
 
@@ -501,14 +489,14 @@ impl SourceManager {
     /// The command will first updates `SourceExecutor`'s splits, and finally calls `Self::apply_source_change`
     /// to update states in `SourceManager`.
     async fn tick(&self) -> MetaResult<()> {
-        let split_assignment = {
+        let split_states = {
             let core_guard = self.core.lock().await;
             core_guard.reassign_splits().await?
         };
 
-        for (database_id, split_assignment) in split_assignment {
-            if !split_assignment.is_empty() {
-                let command = Command::SourceChangeSplit(split_assignment);
+        for (database_id, split_state) in split_states {
+            if !split_state.split_assignment.is_empty() {
+                let command = Command::SourceChangeSplit(split_state);
                 tracing::info!(command = ?command, "pushing down split assignment command");
                 self.barrier_scheduler
                     .run_command(database_id, command)
@@ -539,9 +527,163 @@ impl SourceManager {
         tracing::debug!("pausing tick lock in source manager");
         self.paused.lock().await
     }
+
+    /// Force tick for specific updated source workers after properties update.
+    async fn force_tick_updated_sources(&self, updated_source_ids: Vec<SourceId>) {
+        let core = self.core.lock().await;
+        for source_id in updated_source_ids {
+            if let Some(handle) = core.managed_sources.get(&source_id) {
+                tracing::info!("forcing tick for updated source {}", source_id);
+                if let Err(e) = handle.force_tick().await {
+                    tracing::warn!(
+                        error = %e.as_report(),
+                        "failed to force tick for source {} after properties update",
+                        source_id
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    "source {} not found when trying to force tick after update",
+                    source_id
+                );
+            }
+        }
+    }
+
+    /// Reset source split assignments by clearing the cached split state
+    /// and triggering re-discovery. This is an UNSAFE operation that may
+    /// cause data duplication or loss depending on the connector.
+    pub async fn reset_source_splits(&self, source_id: SourceId) -> MetaResult<()> {
+        tracing::warn!(
+            %source_id,
+            "UNSAFE: Resetting source splits - clearing cached state and triggering re-discovery"
+        );
+
+        let core = self.core.lock().await;
+        if let Some(handle) = core.managed_sources.get(&source_id) {
+            // Clear the cached splits to force re-discovery
+            {
+                let mut splits_guard = handle.splits.lock().await;
+                tracing::info!(
+                    %source_id,
+                    prev_splits = ?splits_guard.splits.as_ref().map(|s| s.len()),
+                    "Clearing cached splits"
+                );
+                splits_guard.splits = None;
+            }
+
+            // Force a tick to re-discover splits
+            tracing::info!(
+                %source_id,
+                "Triggering split re-discovery via force_tick"
+            );
+            handle.force_tick().await.with_context(|| {
+                format!(
+                    "failed to force tick for source {} after split reset",
+                    source_id
+                )
+            })?;
+
+            tracing::info!(
+                %source_id,
+                "Split reset completed - new splits will be assigned on next tick"
+            );
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("source {} not found in source manager", source_id).into())
+        }
+    }
+
+    /// Validate split offsets before injecting them.
+    /// Returns `Ok(applied_split_ids)` if all validations pass, otherwise returns an error.
+    ///
+    /// Validations performed:
+    /// 1. Source exists in source manager
+    /// 2. All requested split IDs exist in the source's current splits (runtime assignment)
+    pub async fn validate_inject_source_offsets(
+        &self,
+        source_id: SourceId,
+        split_offsets: &HashMap<String, String>,
+    ) -> MetaResult<Vec<String>> {
+        let (fragment_ids, env) = {
+            let core = self.core.lock().await;
+
+            // Check if source exists
+            let _ = core.managed_sources.get(&source_id).ok_or_else(|| {
+                MetaError::invalid_parameter(format!(
+                    "source {} not found in source manager",
+                    source_id
+                ))
+            })?;
+
+            let mut ids = Vec::new();
+            if let Some(src_frags) = core.source_fragments.get(&source_id) {
+                ids.extend(src_frags.iter().copied());
+            }
+            if let Some(backfill_frags) = core.backfill_fragments.get(&source_id) {
+                ids.extend(
+                    backfill_frags
+                        .iter()
+                        .flat_map(|(id, upstream)| [*id, *upstream]),
+                );
+            }
+            (ids, core.env.clone())
+        };
+
+        if fragment_ids.is_empty() {
+            return Err(MetaError::invalid_parameter(format!(
+                "source {} has no running fragments",
+                source_id
+            )));
+        }
+
+        let guard = env.shared_actor_infos().read_guard();
+        let mut assigned_split_ids = HashSet::new();
+        for fragment_id in fragment_ids {
+            if let Some(fragment) = guard.get_fragment(fragment_id) {
+                for actor in fragment.actors.values() {
+                    for split in &actor.splits {
+                        assigned_split_ids.insert(split.id().to_string());
+                    }
+                }
+            }
+        }
+
+        // Validate all requested split IDs exist
+        let mut invalid_splits = Vec::new();
+        for split_id in split_offsets.keys() {
+            if !assigned_split_ids.contains(split_id) {
+                invalid_splits.push(split_id.clone());
+            }
+        }
+
+        if !invalid_splits.is_empty() {
+            return Err(MetaError::invalid_parameter(format!(
+                "invalid split IDs for source {}: {:?}. Valid splits are: {:?}",
+                source_id,
+                invalid_splits,
+                assigned_split_ids.iter().collect::<Vec<_>>()
+            )));
+        }
+
+        tracing::info!(
+            source_id = %source_id,
+            num_splits = split_offsets.len(),
+            "Validated inject source offsets request"
+        );
+
+        Ok(split_offsets.keys().cloned().collect())
+    }
 }
 
-#[derive(strum::Display)]
+async fn validate_enumerator_once(enumerator: &mut dyn AnySplitEnumerator) -> MetaResult<()> {
+    let _ = tokio::time::timeout(DEFAULT_SOURCE_TICK_TIMEOUT, enumerator.list_splits())
+        .await
+        .context("failed to list splits")??;
+    Ok(())
+}
+
+#[derive(strum::Display, Debug)]
 pub enum SourceChange {
     /// `CREATE SOURCE` (shared), or `CREATE MV`.
     /// This is applied after the job is successfully created (`post_collect` barrier).
@@ -549,12 +691,11 @@ pub enum SourceChange {
         added_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
         /// (`source_id`, -> (`source_backfill_fragment_id`, `upstream_source_fragment_id`))
         added_backfill_fragments: HashMap<SourceId, BTreeSet<(FragmentId, FragmentId)>>,
-        split_assignment: SplitAssignment,
     },
     UpdateSourceProps {
         // the new properties to be set for each source_id
         // and the props should not affect split assignment and fragments
-        source_id_map_new_props: HashMap<u32, HashMap<String, String>>,
+        source_id_map_new_props: HashMap<SourceId, HashMap<String, String>>,
     },
     /// `CREATE SOURCE` (shared), or `CREATE MV` is _finished_ (backfill is done).
     /// This is applied after `wait_streaming_job_finished`.
@@ -563,33 +704,22 @@ pub enum SourceChange {
         /// (`source_id`, -> (`source_backfill_fragment_id`, `upstream_source_fragment_id`))
         finished_backfill_fragments: HashMap<SourceId, BTreeSet<(FragmentId, FragmentId)>>,
     },
-    SplitChange(SplitAssignment),
     /// `DROP SOURCE` or `DROP MV`
-    DropSource {
-        dropped_source_ids: Vec<SourceId>,
-    },
+    DropSource { dropped_source_ids: Vec<SourceId> },
     DropMv {
         // FIXME: we should consider source backfill fragments here for MV on shared source.
         dropped_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
-        dropped_actors: HashSet<ActorId>,
     },
     ReplaceJob {
         dropped_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
-        dropped_actors: HashSet<ActorId>,
-
         added_source_fragments: HashMap<SourceId, BTreeSet<FragmentId>>,
-        split_assignment: SplitAssignment,
         fragment_replacements: HashMap<FragmentId, FragmentId>,
-    },
-    Reschedule {
-        split_assignment: SplitAssignment,
-        dropped_actors: HashSet<ActorId>,
     },
 }
 
 pub fn build_actor_connector_splits(
     splits: &HashMap<ActorId, Vec<SplitImpl>>,
-) -> HashMap<u32, ConnectorSplits> {
+) -> HashMap<ActorId, ConnectorSplits> {
     splits
         .iter()
         .map(|(&actor_id, splits)| {
@@ -604,7 +734,7 @@ pub fn build_actor_connector_splits(
 }
 
 pub fn build_actor_split_impls(
-    actor_splits: &HashMap<u32, ConnectorSplits>,
+    actor_splits: &HashMap<ActorId, ConnectorSplits>,
 ) -> HashMap<ActorId, Vec<SplitImpl>> {
     actor_splits
         .iter()

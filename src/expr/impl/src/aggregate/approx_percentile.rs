@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,7 +49,6 @@ fn build(agg: &AggCall) -> Result<Box<dyn AggregateFunction>> {
     Ok(Box::new(ApproxPercentile { quantile, base }))
 }
 
-#[allow(dead_code)]
 pub struct ApproxPercentile {
     quantile: f64,
     base: f64,

@@ -17,15 +17,14 @@ use std::time::Duration;
 
 use otlp_embedded::TraceServiceServer;
 use regex::Regex;
+use risingwave_common::config::SessionInitConfig;
 use risingwave_common::monitor::{RouterExt, TcpConfig};
 use risingwave_common::secret::LocalSecretManager;
-use risingwave_common::session_config::SessionConfig;
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::telemetry::manager::TelemetryManager;
 use risingwave_common::telemetry::{report_scarf_enabled, report_to_scarf, telemetry_env_enabled};
 use risingwave_common::util::tokio_util::sync::CancellationToken;
-use risingwave_common_service::{MetricsManager, TracingExtractLayer};
-use risingwave_jni_core::jvm_runtime::register_jvm_builder;
+use risingwave_common_service::{AwaitTreeMiddlewareLayer, MetricsManager, TracingExtractLayer};
 use risingwave_meta::MetaStoreBackend;
 use risingwave_meta::barrier::GlobalBarrierManager;
 use risingwave_meta::controller::catalog::CatalogController;
@@ -36,7 +35,7 @@ use risingwave_meta::manager::{META_NODE_ID, MetadataManager};
 use risingwave_meta::rpc::ElectionClientRef;
 use risingwave_meta::rpc::election::dummy::DummyElectionClient;
 use risingwave_meta::rpc::intercept::MetricsMiddlewareLayer;
-use risingwave_meta::stream::ScaleController;
+use risingwave_meta::stream::{GlobalRefreshManager, ScaleController};
 use risingwave_meta_service::AddressInfo;
 use risingwave_meta_service::backup_service::BackupServiceImpl;
 use risingwave_meta_service::cloud_service::CloudServiceImpl;
@@ -61,6 +60,7 @@ use risingwave_meta_service::telemetry_service::TelemetryInfoServiceImpl;
 use risingwave_meta_service::user_service::UserServiceImpl;
 use risingwave_pb::backup_service::backup_service_server::BackupServiceServer;
 use risingwave_pb::cloud_service::cloud_service_server::CloudServiceServer;
+use risingwave_pb::configured_monitor_service_server;
 use risingwave_pb::connector_service::sink_coordination_service_server::SinkCoordinationServiceServer;
 use risingwave_pb::ddl_service::ddl_service_server::DdlServiceServer;
 use risingwave_pb::health::health_server::HealthServer;
@@ -81,7 +81,6 @@ use risingwave_pb::meta::system_params_service_server::SystemParamsServiceServer
 use risingwave_pb::meta::telemetry_info_service_server::TelemetryInfoServiceServer;
 use risingwave_pb::monitor_service::monitor_service_server::MonitorServiceServer;
 use risingwave_pb::user::user_service_server::UserServiceServer;
-use risingwave_rpc_client::ComputeClientPool;
 use sea_orm::{ConnectionTrait, DbBackend};
 use thiserror_ext::AsReport;
 use tokio::sync::watch;
@@ -91,12 +90,11 @@ use crate::barrier::BarrierScheduler;
 use crate::controller::SqlMetaStore;
 use crate::controller::system_param::SystemParamsController;
 use crate::hummock::HummockManager;
+use crate::manager::iceberg_v3_sink::IcebergV3SinkManager;
 use crate::manager::sink_coordination::SinkCoordinatorManager;
 use crate::manager::{IdleManager, MetaOpts, MetaSrvEnv};
 use crate::rpc::election::sql::{MySqlDriver, PostgresDriver, SqlBackendElectionClient};
-use crate::rpc::metrics::{
-    GLOBAL_META_METRICS, start_fragment_info_monitor, start_worker_info_monitor,
-};
+use crate::rpc::metrics::{GLOBAL_META_METRICS, start_info_monitor, start_worker_info_monitor};
 use crate::serving::ServingVnodeMapping;
 use crate::stream::{GlobalStreamManager, SourceManager};
 use crate::telemetry::{MetaReportCreator, MetaTelemetryInfoFetcher};
@@ -129,9 +127,10 @@ pub async fn rpc_serve(
     meta_store_backend: MetaStoreBackend,
     max_cluster_heartbeat_interval: Duration,
     lease_interval_secs: u64,
+    server_config: risingwave_common::config::ServerConfig,
     opts: MetaOpts,
     init_system_params: SystemParams,
-    init_session_config: SessionConfig,
+    session_init: SessionInitConfig,
     shutdown: CancellationToken,
 ) -> MetaResult<()> {
     let meta_store_impl = SqlMetaStore::connect(meta_store_backend.clone()).await?;
@@ -162,17 +161,18 @@ pub async fn rpc_serve(
         }
     };
 
-    rpc_serve_with_store(
+    Box::pin(rpc_serve_with_store(
         meta_store_impl,
         election_client,
         address_info,
         max_cluster_heartbeat_interval,
         lease_interval_secs,
+        server_config,
         opts,
         init_system_params,
-        init_session_config,
+        session_init,
         shutdown,
-    )
+    ))
     .await
 }
 
@@ -186,13 +186,12 @@ pub async fn rpc_serve_with_store(
     address_info: AddressInfo,
     max_cluster_heartbeat_interval: Duration,
     lease_interval_secs: u64,
+    server_config: risingwave_common::config::ServerConfig,
     opts: MetaOpts,
     init_system_params: SystemParams,
-    init_session_config: SessionConfig,
+    session_init: SessionInitConfig,
     shutdown: CancellationToken,
 ) -> MetaResult<()> {
-    register_jvm_builder();
-
     // TODO(shutdown): directly use cancellation token
     let (election_shutdown_tx, election_shutdown_rx) = watch::channel(());
 
@@ -254,7 +253,8 @@ pub async fn rpc_serve_with_store(
         max_cluster_heartbeat_interval,
         opts,
         init_system_params,
-        init_session_config,
+        session_init,
+        server_config,
         election_client,
         shutdown,
     )
@@ -316,7 +316,8 @@ pub async fn start_service_as_election_leader(
     max_cluster_heartbeat_interval: Duration,
     opts: MetaOpts,
     init_system_params: SystemParams,
-    init_session_config: SessionConfig,
+    session_init: SessionInitConfig,
+    server_config: risingwave_common::config::ServerConfig,
     election_client: ElectionClientRef,
     shutdown: CancellationToken,
 ) -> MetaResult<()> {
@@ -325,7 +326,7 @@ pub async fn start_service_as_election_leader(
     let env = MetaSrvEnv::new(
         opts.clone(),
         init_system_params,
-        init_session_config,
+        session_init,
         meta_store_impl,
     )
     .await?;
@@ -401,40 +402,12 @@ pub async fn start_service_as_election_leader(
         prometheus_http_query::Client::from_str(x).unwrap()
     });
     let prometheus_selector = opts.prometheus_selector.unwrap_or_default();
-    let diagnose_command = Arc::new(risingwave_meta::manager::diagnose::DiagnoseCommand::new(
-        metadata_manager.clone(),
-        env.await_tree_reg().clone(),
-        hummock_manager.clone(),
-        env.event_log_manager_ref(),
-        prometheus_client.clone(),
-        prometheus_selector.clone(),
-        opts.redact_sql_option_keywords.clone(),
-    ));
 
     let trace_state = otlp_embedded::State::new(otlp_embedded::Config {
         max_length: opts.cached_traces_num,
         max_memory_usage: opts.cached_traces_memory_limit_bytes,
     });
     let trace_srv = otlp_embedded::TraceServiceImpl::new(trace_state.clone());
-
-    #[cfg(not(madsim))]
-    let _dashboard_task = if let Some(ref dashboard_addr) = address_info.dashboard_addr {
-        let dashboard_service = crate::dashboard::DashboardService {
-            await_tree_reg: env.await_tree_reg().clone(),
-            dashboard_addr: *dashboard_addr,
-            prometheus_client,
-            prometheus_selector,
-            metadata_manager: metadata_manager.clone(),
-            hummock_manager: hummock_manager.clone(),
-            compute_clients: ComputeClientPool::new(1, env.opts.compute_client_config.clone()), /* typically no need for plural clients */
-            diagnose_command,
-            trace_state,
-        };
-        let task = tokio::spawn(dashboard_service.serve());
-        Some(task)
-    } else {
-        None
-    };
 
     let (barrier_scheduler, scheduled_barriers) =
         BarrierScheduler::new_pair(hummock_manager.clone(), meta_metrics.clone());
@@ -473,9 +446,9 @@ pub async fn start_service_as_election_leader(
             barrier_scheduler.clone(),
             metadata_manager.clone(),
             meta_metrics.clone(),
+            env.clone(),
         )
-        .await
-        .unwrap(),
+        .await?,
     );
     tracing::info!("SourceManager started");
 
@@ -486,10 +459,14 @@ pub async fn start_service_as_election_leader(
         hummock_manager.clone(),
         metadata_manager.clone(),
         iceberg_compaction_stat_tx,
+        env.await_tree_reg().clone(),
     );
     tracing::info!("SinkCoordinatorManager started");
     // TODO(shutdown): remove this as there's no need to gracefully shutdown some of these sub-tasks.
     let mut sub_tasks = vec![shutdown_handle];
+
+    let iceberg_v3_sink_manager = IcebergV3SinkManager::new(env.meta_store_ref().conn.clone());
+    tracing::info!("IcebergV3SinkManager started");
 
     let iceberg_compactor_manager = Arc::new(IcebergCompactorManager::new());
 
@@ -508,7 +485,18 @@ pub async fn start_service_as_election_leader(
 
     sub_tasks.push(IcebergCompactionManager::gc_loop(
         iceberg_compaction_mgr.clone(),
+        env.opts.iceberg_gc_interval_sec,
     ));
+
+    let refresh_scheduler_interval = Duration::from_secs(env.opts.refresh_scheduler_interval_sec);
+    let (refresh_manager, refresh_handle, refresh_shutdown) = GlobalRefreshManager::start(
+        metadata_manager.clone(),
+        barrier_scheduler.clone(),
+        &env,
+        refresh_scheduler_interval,
+    )
+    .await?;
+    sub_tasks.push((refresh_handle, refresh_shutdown));
 
     let scale_controller = Arc::new(ScaleController::new(
         &metadata_manager,
@@ -523,7 +511,10 @@ pub async fn start_service_as_election_leader(
         hummock_manager.clone(),
         source_manager.clone(),
         sink_manager.clone(),
+        iceberg_v3_sink_manager.clone(),
         scale_controller.clone(),
+        barrier_scheduler.clone(),
+        refresh_manager.clone(),
     )
     .await;
     tracing::info!("GlobalBarrierManager started");
@@ -541,7 +532,9 @@ pub async fn start_service_as_election_leader(
             env.clone(),
             metadata_manager.clone(),
             barrier_scheduler.clone(),
+            hummock_manager.clone(),
             source_manager.clone(),
+            refresh_manager.clone(),
             scale_controller.clone(),
         )
         .unwrap(),
@@ -561,17 +554,22 @@ pub async fn start_service_as_election_leader(
         sink_manager.clone(),
         meta_metrics.clone(),
         iceberg_compaction_mgr.clone(),
+        barrier_scheduler.clone(),
+        iceberg_v3_sink_manager.clone(),
     )
     .await;
+
+    if env.opts.enable_legacy_table_migration {
+        sub_tasks.push(ddl_srv.start_migrate_table_fragments());
+    }
 
     let user_srv = UserServiceImpl::new(metadata_manager.clone());
 
     let scale_srv = ScaleServiceImpl::new(
         metadata_manager.clone(),
-        source_manager,
         stream_manager.clone(),
         barrier_manager.clone(),
-        scale_controller.clone(),
+        env.clone(),
     );
 
     let cluster_srv = ClusterServiceImpl::new(metadata_manager.clone(), barrier_manager.clone());
@@ -581,6 +579,8 @@ pub async fn start_service_as_election_leader(
         barrier_manager.clone(),
         stream_manager.clone(),
         metadata_manager.clone(),
+        refresh_manager.clone(),
+        iceberg_compaction_mgr.clone(),
     );
     let sink_coordination_srv = SinkCoordinationServiceImpl::new(sink_manager);
     let hummock_srv = HummockServiceImpl::new(
@@ -604,9 +604,46 @@ pub async fn start_service_as_election_leader(
     let event_log_srv = EventLogServiceImpl::new(env.event_log_manager_ref());
     let cluster_limit_srv = ClusterLimitServiceImpl::new(env.clone(), metadata_manager.clone());
     let hosted_iceberg_catalog_srv = HostedIcebergCatalogServiceImpl::new(env.clone());
-    let monitor_srv = MonitorServiceImpl {
-        metadata_manager: metadata_manager.clone(),
-        await_tree_reg: env.await_tree_reg().clone(),
+    let monitor_srv = MonitorServiceImpl::new(
+        metadata_manager.clone(),
+        env.await_tree_reg().clone(),
+        server_config.clone(),
+    );
+    let diagnose_command = Arc::new(risingwave_meta::manager::diagnose::DiagnoseCommand::new(
+        metadata_manager.clone(),
+        env.await_tree_reg().clone(),
+        hummock_manager.clone(),
+        iceberg_compaction_mgr.clone(),
+        env.event_log_manager_ref(),
+        prometheus_client.clone(),
+        prometheus_selector.clone(),
+        opts.redact_sql_option_keywords.clone(),
+        env.system_params_manager_impl_ref(),
+    ));
+
+    #[cfg(not(madsim))]
+    let _dashboard_task = if let Some(ref dashboard_addr) = address_info.dashboard_addr {
+        use risingwave_common::config::RpcClientConfig;
+        use risingwave_rpc_client::MonitorClientPool;
+
+        let dashboard_service = crate::dashboard::DashboardService {
+            await_tree_reg: env.await_tree_reg().clone(),
+            dashboard_addr: *dashboard_addr,
+            prometheus_client,
+            prometheus_selector,
+            metadata_manager: metadata_manager.clone(),
+            hummock_manager: hummock_manager.clone(),
+            monitor_clients: MonitorClientPool::new(1, RpcClientConfig::default()),
+            diagnose_command,
+            profile_service: risingwave_common_heap_profiling::ProfileServiceImpl::new(
+                server_config.clone(),
+            ),
+            trace_state,
+        };
+        let task = tokio::spawn(dashboard_service.serve());
+        Some(task)
+    } else {
+        None
     };
 
     if let Some(prometheus_addr) = address_info.prometheus_addr {
@@ -618,6 +655,18 @@ pub async fn start_service_as_election_leader(
         hummock_manager.clone(),
         backup_manager.clone(),
         &env.opts,
+        {
+            let barrier_manager = barrier_manager.clone();
+            Box::new(move || {
+                let barrier_manager = barrier_manager.clone();
+                Box::pin(async move {
+                    barrier_manager.may_snapshot_backfilling_job().await.unwrap_or_else(|e| {
+                        tracing::warn!(err = %e.as_report(), "failed to check having snapshot backfilling jobs. pause vacuum time travel");
+                        true
+                    })
+                })
+            })
+        }
     ));
     sub_tasks.push(start_worker_info_monitor(
         metadata_manager.clone(),
@@ -625,9 +674,11 @@ pub async fn start_service_as_election_leader(
         Duration::from_secs(env.opts.node_num_monitor_interval_sec),
         meta_metrics.clone(),
     ));
-    sub_tasks.push(start_fragment_info_monitor(
+    sub_tasks.push(start_info_monitor(
         metadata_manager.clone(),
         hummock_manager.clone(),
+        barrier_manager.clone(),
+        env.system_params_manager_impl_ref(),
         meta_metrics.clone(),
     ));
     sub_tasks.push(SystemParamsController::start_params_notifier(
@@ -719,6 +770,7 @@ pub async fn start_service_as_election_leader(
     let server_builder = tonic::transport::Server::builder()
         .layer(MetricsMiddlewareLayer::new(meta_metrics))
         .layer(TracingExtractLayer::new())
+        .layer(AwaitTreeMiddlewareLayer::new(env.await_tree_reg().clone()))
         .add_service(HeartbeatServiceServer::new(heartbeat_srv))
         .add_service(ClusterServiceServer::new(cluster_srv))
         .add_service(StreamManagerServiceServer::new(stream_srv))
@@ -737,13 +789,20 @@ pub async fn start_service_as_election_leader(
         .add_service(SessionParamServiceServer::new(session_params_srv))
         .add_service(TelemetryInfoServiceServer::new(telemetry_srv))
         .add_service(ServingServiceServer::new(serving_srv))
-        .add_service(SinkCoordinationServiceServer::new(sink_coordination_srv))
-        .add_service(EventLogServiceServer::new(event_log_srv))
+        .add_service(
+            SinkCoordinationServiceServer::new(sink_coordination_srv)
+                .max_decoding_message_size(usize::MAX),
+        )
+        .add_service(
+            EventLogServiceServer::new(event_log_srv).max_decoding_message_size(usize::MAX),
+        )
         .add_service(ClusterLimitServiceServer::new(cluster_limit_srv))
         .add_service(HostedIcebergCatalogServiceServer::new(
             hosted_iceberg_catalog_srv,
         ))
-        .add_service(MonitorServiceServer::new(monitor_srv));
+        .add_service(configured_monitor_service_server(
+            MonitorServiceServer::new(monitor_srv),
+        ));
 
     #[cfg(not(madsim))] // `otlp-embedded` does not use madsim-patched tonic
     let server_builder = server_builder.add_service(TraceServiceServer::new(trace_srv));

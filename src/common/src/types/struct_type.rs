@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,17 +13,18 @@
 // limitations under the License.
 
 use std::fmt::{Debug, Display, Formatter};
+use std::iter::empty;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::anyhow;
 use either::Either;
 use itertools::{Itertools, repeat_n};
+use risingwave_sqlparser::ast::QuoteIdent;
 
 use super::DataType;
 use crate::catalog::ColumnId;
 use crate::util::iter_util::ZipEqFast;
-use crate::util::quote_ident::QuoteIdent;
 
 /// A cheaply cloneable struct type.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -31,18 +32,42 @@ pub struct StructType(Arc<StructTypeInner>);
 
 impl Debug for StructType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let alternate = f.alternate();
-
-        let mut d = f.debug_struct("StructType");
-        d.field("fields", &self.0.fields);
-        if let Some(ids) = &self.0.field_ids
-        // TODO: This is for making `EXPLAIN` output more concise, but it hurts the readability
-        // for testing and debugging. Avoid using `Debug` repr in `EXPLAIN` output instead.
-            && alternate
-        {
-            d.field("field_ids", ids);
+        // `DataType` derives `Debug`, so `StructType`'s `Debug` representation frequently appears
+        // in `EXPLAIN` and planner test outputs. Prefer a compact single-line format for `{:?}`,
+        // while keeping the detailed `StructType { fields: ..., field_ids: ... }` for `{:#?}`.
+        if f.alternate() {
+            let mut d = f.debug_struct("StructType");
+            d.field("fields", &self.0.fields);
+            if let Some(ids) = &self.0.field_ids {
+                d.field("field_ids", ids);
+            }
+            d.finish()
+        } else {
+            // Many internal composite types use synthetic field names like `f1`, `f2`, ...
+            // Treat them as unnamed to keep `EXPLAIN` output concise.
+            let omit_names = self.is_unnamed()
+                || self
+                    .0
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (name, _))| name == &format!("f{}", i + 1));
+            let mut first = true;
+            for (name, ty) in self.iter() {
+                if !first {
+                    write!(f, ", ")?;
+                }
+                first = false;
+                if omit_names {
+                    // Unnamed struct comes from `ROW(...)` expressions and prints as `Struct(t1, t2, ...)`.
+                    write!(f, "{:?}", ty)?;
+                } else {
+                    // Quote the identifier when needed (e.g. reserved keywords or special chars).
+                    write!(f, "{}:{:?}", QuoteIdent(name), ty)?;
+                }
+            }
+            Ok(())
         }
-        d.finish()
     }
 }
 
@@ -88,7 +113,7 @@ impl StructType {
     }
 
     /// Creates a struct type with unnamed fields. The names will be assigned `f1`, `f2`, etc.
-    pub fn unnamed(fields: Vec<DataType>) -> Self {
+    pub fn unnamed(fields: impl IntoIterator<Item = DataType>) -> Self {
         let fields = fields
             .into_iter()
             .enumerate()
@@ -102,7 +127,15 @@ impl StructType {
         }))
     }
 
+    /// Creates a struct type for `ROW` expression with unnamed fields.
+    pub fn row_expr_type(fields: impl IntoIterator<Item = DataType>) -> Self {
+        Self::unnamed(fields)
+    }
+
     /// Attaches given field ids to the struct type.
+    ///
+    /// Note that for empty struct, this method is a no-op, as [`StructType::ids`] will always
+    /// return `Some(<empty>)` for empty struct.
     pub fn with_ids(self, ids: impl IntoIterator<Item = ColumnId>) -> Self {
         let ids: Box<[ColumnId]> = ids.into_iter().collect();
 
@@ -112,16 +145,21 @@ impl StructType {
             "ids should not contain placeholder value"
         );
 
+        // No-op for empty struct.
+        if self.is_empty() {
+            return self;
+        }
+
         let mut inner = Arc::unwrap_or_clone(self.0);
         inner.field_ids = Some(ids);
         Self(Arc::new(inner))
     }
 
-    /// Whether the struct type has field ids.
+    /// Whether the struct type has field ids. An empty struct is considered to have ids.
     ///
     /// Note that this does not recursively check whether composite fields have ids.
     pub fn has_ids(&self) -> bool {
-        self.0.field_ids.is_some()
+        self.is_empty() || self.0.field_ids.is_some()
     }
 
     /// Whether the fields are unnamed.
@@ -166,9 +204,15 @@ impl StructType {
     /// Gets an iterator over the field ids.
     ///
     /// Returns `None` if they are not present. See documentation on the field `field_ids`
-    /// for the cases.
+    /// for the cases. For empty struct, this returns `Some(<empty>)`.
     pub fn ids(&self) -> Option<impl ExactSizeIterator<Item = ColumnId> + '_> {
-        self.0.field_ids.as_ref().map(|ids| ids.iter().copied())
+        if self.is_empty() {
+            Some(Either::Left(empty()))
+        } else {
+            (self.0.field_ids.as_ref())
+                .map(|field_ids| field_ids.iter().copied())
+                .map(Either::Right)
+        }
     }
 
     /// Gets the field id at the given index.
@@ -176,7 +220,7 @@ impl StructType {
     /// Returns `None` if they are not present. See documentation on the field `field_ids`
     /// for the cases.
     pub fn id_at(&self, index: usize) -> Option<ColumnId> {
-        self.0.field_ids.as_ref().map(|ids| ids[index])
+        self.ids().map(|mut ids| ids.nth(index).unwrap())
     }
 
     /// Get an iterator over the field ids, or a sequence of placeholder ids if they are not present.

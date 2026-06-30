@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,7 +48,6 @@ impl SplitReader for DatagenSplitReader {
     type Properties = DatagenProperties;
     type Split = DatagenSplit;
 
-    #[allow(clippy::unused_async)]
     async fn new(
         properties: DatagenProperties,
         splits: Vec<DatagenSplit>,
@@ -295,11 +294,11 @@ fn generator_from_data_type(
                 .collect::<Result<_>>()?;
             FieldGeneratorImpl::with_struct_fields(struct_fields).map_err(Into::into)
         }
-        DataType::List(datatype) => {
+        DataType::List(list_type) => {
             let length_key = format!("fields.{}.length", name);
             let length_value = fields_option_map.get(&length_key).cloned();
             let generator = generator_from_data_type(
-                *datatype,
+                list_type.into_elem(),
                 fields_option_map,
                 &format!("{}._", name),
                 split_index,

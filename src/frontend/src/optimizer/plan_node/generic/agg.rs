@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -398,7 +398,7 @@ impl Agg<StreamPlanRef> {
         window_col_idx: Option<usize>,
     ) -> Vec<AggCallState> {
         let in_fields = self.input.schema().fields().to_vec();
-        let in_pks = self.input.stream_key().unwrap().to_vec();
+        let in_pks = self.input.expect_stream_key().to_vec();
         let in_append_only = self.input.append_only();
         let in_dist_key = self.input.distribution().dist_column_indices().to_vec();
 
@@ -477,7 +477,10 @@ impl Agg<StreamPlanRef> {
                                 | PbAggKind::LastValue
                                 | PbAggKind::StringAgg
                                 | PbAggKind::ArrayAgg
-                                | PbAggKind::JsonbAgg,
+                                | PbAggKind::JsonbAgg
+                                | PbAggKind::PercentileCont
+                                | PbAggKind::PercentileDisc
+                                | PbAggKind::Mode,
                             )
                             | AggType::WrapScalar(_) => {
                                 if agg_call.order_by.is_empty() {
@@ -532,7 +535,10 @@ impl Agg<StreamPlanRef> {
                             | PbAggKind::StringAgg
                             | PbAggKind::ArrayAgg
                             | PbAggKind::JsonbAgg
-                            | PbAggKind::JsonbObjectAgg,
+                            | PbAggKind::JsonbObjectAgg
+                            | PbAggKind::PercentileCont
+                            | PbAggKind::PercentileDisc
+                            | PbAggKind::Mode,
                         )
                         | AggType::WrapScalar(_) => {
                             agg_call.inputs.iter().map(|i| i.index).collect()
@@ -545,9 +551,6 @@ impl Agg<StreamPlanRef> {
                 }
                 agg_types::rewritten!() => {
                     unreachable!("should have been rewritten")
-                }
-                agg_types::unimplemented_in_stream!() => {
-                    unreachable!("should have been banned")
                 }
                 AggType::Builtin(
                     PbAggKind::Unspecified | PbAggKind::UserDefined | PbAggKind::WrapScalar,
@@ -822,8 +825,10 @@ impl PlanAggCall {
         });
     }
 
-    pub fn to_protobuf(&self) -> PbAggCall {
-        PbAggCall {
+    /// Serialize the aggregate call. Returns an error if the filter contains an impure expression
+    /// on a retract stream, which may lead to inconsistent results.
+    pub fn to_protobuf_checked_pure(&self, retract: bool) -> crate::error::Result<PbAggCall> {
+        Ok(PbAggCall {
             kind: match &self.agg_type {
                 AggType::Builtin(kind) => *kind,
                 AggType::UserDefined(_) => PbAggKind::UserDefined,
@@ -833,8 +838,17 @@ impl PlanAggCall {
             return_type: Some(self.return_type.to_protobuf()),
             args: self.inputs.iter().map(InputRef::to_proto).collect(),
             distinct: self.distinct,
-            order_by: self.order_by.iter().map(ColumnOrder::to_protobuf).collect(),
-            filter: self.filter.as_expr_unless_true().map(|x| x.to_expr_proto()),
+            order_by: self
+                .order_by
+                .iter()
+                .copied()
+                .map(ColumnOrder::to_protobuf)
+                .collect(),
+            filter: self
+                .filter
+                .as_expr_unless_true()
+                .map(|x| x.to_expr_proto_checked_pure(retract, "AGGREGATE FILTER condition"))
+                .transpose()?,
             direct_args: self
                 .direct_args
                 .iter()
@@ -851,7 +865,11 @@ impl PlanAggCall {
                 AggType::WrapScalar(expr) => Some(expr.clone()),
                 _ => None,
             },
-        }
+        })
+    }
+
+    pub fn to_protobuf(&self) -> PbAggCall {
+        self.to_protobuf_checked_pure(false).unwrap()
     }
 
     pub fn partial_to_total_agg_call(&self, partial_output_idx: usize) -> PlanAggCall {

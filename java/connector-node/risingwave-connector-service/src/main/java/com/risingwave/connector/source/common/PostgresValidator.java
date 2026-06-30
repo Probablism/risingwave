@@ -1,16 +1,18 @@
-// Copyright 2025 RisingWave Labs
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+/*
+ * Copyright 2023 RisingWave Labs
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 package com.risingwave.connector.source.common;
 
@@ -26,7 +28,6 @@ import org.slf4j.LoggerFactory;
 
 public class PostgresValidator extends DatabaseValidator implements AutoCloseable {
     static final Logger LOG = LoggerFactory.getLogger(PostgresValidator.class);
-
     private final Map<String, String> userProps;
 
     private final TableSchema tableSchema;
@@ -50,6 +51,20 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
     private final boolean isCdcSourceJob;
     private final int pgVersion;
 
+    private static class ColumnInfo {
+        String dataType;
+        Long charMaxLength;
+        String udtName;
+        Integer atttypmod;
+
+        ColumnInfo(String dataType, Long charMaxLength, String udtName, Integer atttypmod) {
+            this.dataType = dataType;
+            this.charMaxLength = charMaxLength;
+            this.udtName = udtName;
+            this.atttypmod = atttypmod;
+        }
+    }
+
     public PostgresValidator(
             Map<String, String> userProps, TableSchema tableSchema, boolean isCdcSourceJob)
             throws SQLException {
@@ -65,8 +80,14 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
         var password = userProps.get(DbzConnectorConfig.PASSWORD);
         this.jdbcConnection = DriverManager.getConnection(jdbcUrl, user, password);
 
+        // Determine if this is AWS RDS (priority from high to low):
+        // 1. Explicit user configuration via 'postgres.is.aws.rds'
+        // 2. Automatic detection via hostname containing 'amazonaws.com'
+        // 3. Test-only parameter 'test.only.force.rds' (for backward compatibility)
         this.isAwsRds =
-                dbHost.contains(AWS_RDS_HOST)
+                Boolean.parseBoolean(
+                                userProps.getOrDefault(DbzConnectorConfig.PG_IS_AWS_RDS, "false"))
+                        || dbHost.contains(AWS_RDS_HOST)
                         || userProps
                                 .getOrDefault(DbzConnectorConfig.PG_TEST_ONLY_FORCE_RDS, "false")
                                 .equalsIgnoreCase("true");
@@ -93,7 +114,8 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
             // whenever a newer PG version is released, Debezium will take
             // some time to support it. So even though 18 is not released yet, we put a version
             // guard here.
-            if (pgVersion >= 18) {
+            LOG.info("Detected upstream Postgres major version: {}", pgVersion);
+            if (pgVersion > 18) {
                 throw ValidatorUtils.failedPrecondition(
                         "Postgres major version should be less than or equal to 17.");
             }
@@ -212,30 +234,73 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
             stmt.setString(2, this.tableName);
             var res = stmt.executeQuery();
 
-            // Field names in lower case -> data type
-            Map<String, String> schema = new HashMap<>();
+            Map<String, ColumnInfo> schema = new HashMap<>();
             while (res.next()) {
                 var field = res.getString(1);
                 var dataType = res.getString(2);
-                schema.put(field.toLowerCase(), dataType);
+                Long charMaxLength =
+                        res.getObject(3) == null ? null : ((Number) res.getObject(3)).longValue();
+                var udtName = res.getString(4);
+                Integer atttypmod =
+                        res.getObject(5) == null ? null : ((Number) res.getObject(5)).intValue();
+                schema.put(field, new ColumnInfo(dataType, charMaxLength, udtName, atttypmod));
             }
 
-            for (var e : tableSchema.getColumnTypes().entrySet()) {
+            for (var colDesc : tableSchema.getColumnDescs()) {
+                var colName = colDesc.getName();
                 // skip validate internal columns
-                if (e.getKey().startsWith(ValidatorUtils.INTERNAL_COLUMN_PREFIX)) {
+                if (colName.startsWith(ValidatorUtils.INTERNAL_COLUMN_PREFIX)) {
                     continue;
                 }
-                var dataType = schema.get(e.getKey().toLowerCase());
-                if (dataType == null) {
+                var colInfo = schema.get(colName);
+                if (colInfo == null) {
                     throw ValidatorUtils.invalidArgument(
-                            "Column '" + e.getKey() + "' not found in the upstream database");
+                            "Column '" + colName + "' not found in the upstream database");
                 }
-                if (!isDataTypeCompatible(dataType, e.getValue())) {
+                var expectedType = colDesc.getDataType();
+                if (!isDataTypeCompatible(colInfo, expectedType.getTypeName())) {
                     throw ValidatorUtils.invalidArgument(
-                            "Incompatible data type of column " + e.getKey());
+                            "Incompatible data type of column " + colName);
+                }
+                var vectorDimError = validateVectorDimension(colInfo, expectedType, colName);
+                if (vectorDimError != null) {
+                    throw ValidatorUtils.invalidArgument(vectorDimError);
                 }
             }
         }
+    }
+
+    private static String validateVectorDimension(
+            ColumnInfo colInfo, Data.DataType expectedType, String colName) {
+        if (expectedType.getTypeName().getNumber() != Data.DataType.TypeName.VECTOR_VALUE) {
+            return null;
+        }
+        if (colInfo.udtName == null || !colInfo.udtName.equalsIgnoreCase("vector")) {
+            return null;
+        }
+
+        int expectedDim = expectedType.getPrecision();
+        // For pgvector, PostgreSQL stores dimension in pg_attribute.atttypmod.
+        // `vector(n)` -> atttypmod = n, and dimension-less `vector` -> atttypmod = -1.
+        Integer upstreamDim =
+                (colInfo.atttypmod != null && colInfo.atttypmod > 0) ? colInfo.atttypmod : null;
+        if (upstreamDim == null) {
+            return "Incompatible vector dimension of column "
+                    + colName
+                    + ": upstream vector has no dimension, but expected vector("
+                    + expectedDim
+                    + ")";
+        }
+        if (upstreamDim != expectedDim) {
+            return "Incompatible vector dimension of column "
+                    + colName
+                    + ": upstream vector("
+                    + upstreamDim
+                    + "), but expected vector("
+                    + expectedDim
+                    + ")";
+        }
+        return null;
     }
 
     private static void primaryKeyCheck(TableSchema sourceSchema, Set<String> pkFields)
@@ -486,6 +551,28 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
             }
         }
 
+        // Query generated columns - they should be excluded from publication validation
+        // because PostgreSQL does not replicate generated columns in logical replication
+        List<String> generatedColumns = new ArrayList<>();
+        try (var stmt =
+                jdbcConnection.prepareStatement(
+                        ValidatorUtils.getSql("postgres.generated_columns"))) {
+            stmt.setString(1, schemaName);
+            stmt.setString(2, tableName);
+            var res = stmt.executeQuery();
+            while (res.next()) {
+                generatedColumns.add(res.getString("attname"));
+            }
+            if (!generatedColumns.isEmpty()) {
+                LOG.info(
+                        "Found generated columns in table '{}': {}",
+                        schemaName + "." + tableName,
+                        String.join(", ", generatedColumns));
+            }
+        } catch (SQLException e) {
+            // For PostgreSQL < 12 that doesn't support generated columns, ignore the error
+            LOG.debug("Failed to query generated columns (likely PG < 12): {}", e.getMessage());
+        }
         // PG 15 and up supports partial publication of table
         // check whether publication covers all columns of the table schema
         if (isPartialPublicationEnabled) {
@@ -501,22 +588,25 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
                     List<String> attNames = Arrays.asList(columnsPub);
                     for (int i = 0; i < tableSchema.getNumColumns(); i++) {
                         String columnName = tableSchema.getColumnNames()[i];
+                        // Skip generated columns - they are not included in publication
+                        if (generatedColumns.contains(columnName)) {
+                            LOG.info(
+                                    "Skipping generated column '{}' in publication validation",
+                                    columnName);
+                            continue;
+                        }
                         if (!attNames.contains(columnName)) {
                             throw ValidatorUtils.invalidArgument(
                                     String.format(
                                             "The publication '%s' does not cover all columns of the table '%s'",
                                             pubName, schemaName + "." + tableName));
                         }
-                        if (i == tableSchema.getNumColumns() - 1) {
-                            isPublicationCoversTable = true;
-                        }
                     }
-                    if (isPublicationCoversTable) {
-                        LOG.info(
-                                "The publication covers the table '{}'.",
-                                schemaName + "." + tableName);
-                        break;
-                    }
+                    // If we reach here, all non-generated columns are covered
+                    isPublicationCoversTable = true;
+                    LOG.info(
+                            "The publication covers the table '{}'.", schemaName + "." + tableName);
+                    break;
                 }
             }
         } else {
@@ -652,55 +742,134 @@ public class PostgresValidator extends DatabaseValidator implements AutoCloseabl
         }
     }
 
-    private boolean isDataTypeCompatible(String pgDataType, Data.DataType.TypeName typeName) {
+    private boolean isDataTypeCompatible(ColumnInfo colInfo, Data.DataType.TypeName typeName) {
         int val = typeName.getNumber();
-        switch (pgDataType) {
-            case "smallint":
-                return Data.DataType.TypeName.INT16_VALUE <= val
-                        && val <= Data.DataType.TypeName.INT64_VALUE;
-            case "integer":
-                return Data.DataType.TypeName.INT32_VALUE <= val
-                        && val <= Data.DataType.TypeName.INT64_VALUE;
-            case "bigint":
-                return val == Data.DataType.TypeName.INT64_VALUE;
-            case "float":
-            case "real":
-                return val == Data.DataType.TypeName.FLOAT_VALUE;
+        LOG.info(
+                "Data type compatibility check: PostgreSQL type '{}', colInfo.udtName: {}",
+                colInfo.dataType,
+                colInfo.udtName);
+        switch (colInfo.dataType) {
             case "boolean":
+                // BOOLEAN -> BOOLEAN
                 return val == Data.DataType.TypeName.BOOLEAN_VALUE;
-            case "double":
+            case "bit":
+                // The bit type needs to be judged together with character_maximum_length
+                if (colInfo.charMaxLength == null || colInfo.charMaxLength == 1) {
+                    // bit(1) -> BOOLEAN
+                    return val == Data.DataType.TypeName.BOOLEAN_VALUE;
+                } else {
+                    // bit(n>1) is not supported
+                    return false;
+                }
+            case "smallint":
+                // SMALLINT -> SMALLINT
+                return val == Data.DataType.TypeName.INT16_VALUE;
+            case "integer":
+                // INTEGER -> INTEGER
+                return val == Data.DataType.TypeName.INT32_VALUE;
+            case "bigint":
+            case "oid":
+                // BIGINT, OID -> BIGINT
+                return val == Data.DataType.TypeName.INT64_VALUE;
+            case "real":
+                // REAL -> REAL
+                return val == Data.DataType.TypeName.FLOAT_VALUE;
             case "double precision":
+                // DOUBLE PRECISION -> DOUBLE PRECISION
                 return val == Data.DataType.TypeName.DOUBLE_VALUE;
-            case "decimal":
+            case "character varying":
+            case "character":
+            case "char":
+                // CHARACTER VARYING, CHARACTER, CHAR -> CHARACTER VARYING
+                return val == Data.DataType.TypeName.VARCHAR_VALUE;
+            case "text":
+            case "xml":
+            case "uuid":
+            case "inet":
+            case "cidr":
+            case "macaddr":
+            case "macaddr8":
+            case "int4range":
+            case "int8range":
+            case "numrange":
+            case "tsrange":
+            case "tstzrange":
+            case "daterange":
+                // TEXT, XML, UUID, INET, CIDR, MACADDR, MACADDR8, INT4RANGE, INT8RANGE,
+                // NUMRANGE, TSRANGE, TSTZRANGE, DATERANGE -> CHARACTER VARYING
+                return val == Data.DataType.TypeName.VARCHAR_VALUE;
+            case "timestamp with time zone":
+            case "timestamptz":
+                // TIMESTAMPTZ, TIMESTAMP WITH TIME ZONE -> TIMESTAMP WITH TIME ZONE
+                return val == Data.DataType.TypeName.TIMESTAMPTZ_VALUE;
+            case "timestamp without time zone":
+            case "timestamp":
+                // TIMESTAMP WITHOUT TIME ZONE, TIMESTAMP -> TIMESTAMP WITHOUT TIME ZONE
+                return val == Data.DataType.TypeName.TIMESTAMP_VALUE;
+            case "time with time zone":
+            case "timetz":
+                // TIMETZ, TIME WITH TIME ZONE -> TIME WITHOUT TIME ZONE (assume UTC)
+                return val == Data.DataType.TypeName.TIME_VALUE;
+            case "time without time zone":
+            case "time":
+                // TIME WITHOUT TIME ZONE, TIME -> TIME WITHOUT TIME ZONE
+                return val == Data.DataType.TypeName.TIME_VALUE;
+            case "interval":
+                // INTERVAL [P] -> INTERVAL
+                return val == Data.DataType.TypeName.INTERVAL_VALUE;
+            case "bytea":
+                // BYTEA -> BYTEA
+                return val == Data.DataType.TypeName.BYTEA_VALUE;
+            case "geometry":
+                // PostGIS GEOMETRY -> BYTEA (stored as EWKB bytes)
+                return val == Data.DataType.TypeName.BYTEA_VALUE;
+            case "json":
+            case "jsonb":
+                // JSON, JSONB -> JSONB
+                return val == Data.DataType.TypeName.JSONB_VALUE;
+            case "date":
+                // DATE -> DATE
+                return val == Data.DataType.TypeName.DATE_VALUE;
             case "numeric":
+                // NUMERIC -> DECIMAL, INT256, VARCHAR
                 return val == Data.DataType.TypeName.DECIMAL_VALUE
-                        // We allow user to map numeric into rw_int256 or varchar to avoid precision
-                        // loss in the conversion from pg-numeric to rw-numeric
                         || val == Data.DataType.TypeName.INT256_VALUE
                         || val == Data.DataType.TypeName.VARCHAR_VALUE;
-            case "varchar":
-            case "character varying":
-            case "uuid":
-            case "enum":
-                return val == Data.DataType.TypeName.VARCHAR_VALUE;
-            case "bytea":
-                return val == Data.DataType.TypeName.BYTEA_VALUE;
-            case "date":
-                return val == Data.DataType.TypeName.DATE_VALUE;
-            case "time":
-                return val == Data.DataType.TypeName.TIME_VALUE;
-            case "timestamp":
-            case "timestamp without time zone":
-                return val == Data.DataType.TypeName.TIMESTAMP_VALUE;
-            case "timestamptz":
-            case "timestamp with time zone":
-                return val == Data.DataType.TypeName.TIMESTAMPTZ_VALUE;
-            case "interval":
-                return val == Data.DataType.TypeName.INTERVAL_VALUE;
-            case "jsonb":
-                return val == Data.DataType.TypeName.JSONB_VALUE;
+            case "money":
+                // MONEY -> NUMERIC
+                return val == Data.DataType.TypeName.DECIMAL_VALUE;
+            case "point":
+                // POINT -> STRUCT<x REAL, y REAL>
+                return val == Data.DataType.TypeName.STRUCT_VALUE;
+            case "ARRAY":
+                // ARRAY -> LIST
+                return val == Data.DataType.TypeName.LIST_VALUE;
+            case "USER-DEFINED":
+                // Handle user-defined types like enum, citext, geometry, etc.
+                if (colInfo.udtName != null) {
+                    switch (colInfo.udtName.toLowerCase()) {
+                        case "citext":
+                            // CITEXT -> CHARACTER VARYING
+                            return val == Data.DataType.TypeName.VARCHAR_VALUE;
+                        case "geometry":
+                            // PostGIS GEOMETRY -> BYTEA (stored as EWKB bytes)
+                            return val == Data.DataType.TypeName.BYTEA_VALUE;
+                        case "vector":
+                            // pgvector VECTOR -> VECTOR
+                            return val == Data.DataType.TypeName.VECTOR_VALUE;
+                        case "ltree":
+                            return false;
+                        case "hstore":
+                            return false;
+                        default:
+                            // For other user-defined types, assume they are enum types and check
+                            // if they are compatible with VARCHAR
+                            return val == Data.DataType.TypeName.VARCHAR_VALUE;
+                    }
+                }
+                return false;
             default:
-                return true; // true for other uncovered types
+                return false; // false for other uncovered types
         }
     }
 }

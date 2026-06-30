@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -68,11 +68,6 @@ impl LookupCache {
 
     pub fn len(&self) -> usize {
         self.data.len()
-    }
-
-    /// Clear the cache.
-    pub fn clear(&mut self) {
-        self.data.clear();
     }
 
     pub fn new(watermark_sequence: AtomicU64Ref, metrics_info: MetricsInfo) -> Self {

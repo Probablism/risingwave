@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ use risingwave_common::util::iter_util::ZipEqFast;
 use super::type_inference::cast;
 use super::{CastContext, CastError, Expr, ExprImpl, Literal, infer_some_all, infer_type};
 use crate::error::Result as RwResult;
-use crate::expr::{ExprDisplay, ExprType, ExprVisitor, ImpureAnalyzer, bail_cast_error};
+use crate::expr::{ExprDisplay, ExprType, bail_cast_error, is_impure_func_call};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub struct FunctionCall {
@@ -82,6 +82,7 @@ impl std::fmt::Debug for FunctionCall {
                 ExprType::BitwiseXor => debug_binary_op(f, "#", &self.inputs),
                 ExprType::ArrayContains => debug_binary_op(f, "@>", &self.inputs),
                 ExprType::ArrayContained => debug_binary_op(f, "<@", &self.inputs),
+                ExprType::ArrayOverlaps => debug_binary_op(f, "&&", &self.inputs),
                 _ => {
                     let func_name = format!("{:?}", self.func_type);
                     let mut builder = f.debug_tuple(&func_name);
@@ -287,9 +288,7 @@ impl FunctionCall {
     }
 
     pub fn is_pure(&self) -> bool {
-        let mut a = ImpureAnalyzer { impure: false };
-        a.visit_function_call(self);
-        !a.impure
+        !is_impure_func_call(self)
     }
 }
 
@@ -298,16 +297,21 @@ impl Expr for FunctionCall {
         self.return_type.clone()
     }
 
-    fn to_expr_proto(&self) -> risingwave_pb::expr::ExprNode {
+    fn try_to_expr_proto(&self) -> Result<risingwave_pb::expr::ExprNode, String> {
         use risingwave_pb::expr::expr_node::*;
         use risingwave_pb::expr::*;
-        ExprNode {
+
+        let children = self
+            .inputs()
+            .iter()
+            .map(|input| input.try_to_expr_proto())
+            .try_collect()?;
+
+        Ok(ExprNode {
             function_type: self.func_type().into(),
             return_type: Some(self.return_type().to_protobuf()),
-            rex_node: Some(RexNode::FuncCall(FunctionCall {
-                children: self.inputs().iter().map(Expr::to_expr_proto).collect(),
-            })),
-        }
+            rex_node: Some(RexNode::FuncCall(FunctionCall { children })),
+        })
     }
 }
 
@@ -376,6 +380,9 @@ impl std::fmt::Debug for FunctionCallDisplay<'_> {
             }
             ExprType::ArrayContained => {
                 explain_verbose_binary_op(f, "<@", &that.inputs, self.input_schema)
+            }
+            ExprType::ArrayOverlaps => {
+                explain_verbose_binary_op(f, "&&", &that.inputs, self.input_schema)
             }
             ExprType::Proctime => {
                 write!(f, "{:?}", that.func_type)

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,9 +39,10 @@ pub async fn handle_refresh_schema(
     table_name: ObjectName,
 ) -> Result<RwPgResponse> {
     let session = handler_args.session;
-    let original_table = fetch_table_catalog_for_alter(session.as_ref(), &table_name)?;
+    let (original_table, has_incoming_sinks) =
+        fetch_table_catalog_for_alter(session.as_ref(), &table_name)?;
 
-    if !original_table.incoming_sinks.is_empty() {
+    if has_incoming_sinks {
         bail_not_implemented!("alter table with incoming sinks");
     }
 
@@ -62,13 +63,13 @@ pub async fn handle_refresh_schema(
         .context("unable to parse original table definition")?;
 
     let (source, table, graph, job_type) = {
-        let result = get_replace_table_plan(
+        let result = Box::pin(get_replace_table_plan(
             &session,
             table_name,
             definition,
             &original_table,
             SqlColumnStrategy::Ignore,
-        )
+        ))
         .await;
         match result {
             Ok((source, table, graph, job_type)) => Ok((source, table, graph, job_type)),

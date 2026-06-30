@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,23 +14,27 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use itertools::Itertools;
-use risingwave_common::catalog::TableId;
+use risingwave_common::array::VectorRef;
+use risingwave_common::catalog::{TableId, TableOption};
+use risingwave_common::dispatch_distance_measurement;
 use risingwave_common::util::epoch::is_max_epoch;
 use risingwave_common_service::{NotificationClient, ObserverManager};
+use risingwave_hummock_sdk::change_log::TableChangeLogs;
 use risingwave_hummock_sdk::key::{
     TableKey, TableKeyRange, is_empty_key_range, vnode, vnode_range,
 };
 use risingwave_hummock_sdk::sstable_info::SstableInfo;
-use risingwave_hummock_sdk::table_watermark::{PkPrefixTableWatermarksIndex, WatermarkSerdeType};
-use risingwave_hummock_sdk::version::{HummockVersion, LocalHummockVersion};
+use risingwave_hummock_sdk::table_watermark::TableWatermarksIndex;
+use risingwave_hummock_sdk::version::HummockVersion;
 use risingwave_hummock_sdk::{HummockRawObjectId, HummockReadEpoch, SyncResult};
 use risingwave_rpc_client::HummockMetaClient;
+use risingwave_rpc_client::error::RpcError;
 use thiserror_ext::AsReport;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -40,7 +44,6 @@ use super::version::{CommittedVersion, HummockVersionReader, read_filter_for_ver
 use crate::compaction_catalog_manager::CompactionCatalogManagerRef;
 #[cfg(any(test, feature = "test"))]
 use crate::compaction_catalog_manager::{CompactionCatalogManager, FakeRemoteTableAccessor};
-use crate::dispatch_measurement;
 use crate::error::StorageResult;
 use crate::hummock::backup_reader::{BackupReader, BackupReaderRef};
 use crate::hummock::compactor::{
@@ -55,6 +58,7 @@ use crate::hummock::local_version::pinned_version::{PinnedVersion, start_pinned_
 use crate::hummock::local_version::recent_versions::RecentVersions;
 use crate::hummock::observer_manager::HummockObserverNode;
 use crate::hummock::store::vector_writer::HummockVectorWriter;
+use crate::hummock::table_change_log_manager::TableChangeLogManager;
 use crate::hummock::time_travel_version_cache::SimpleTimeTravelVersionCache;
 use crate::hummock::utils::{wait_for_epoch, wait_for_update};
 use crate::hummock::write_limiter::{WriteLimiter, WriteLimiterRef};
@@ -118,6 +122,8 @@ pub struct HummockStorage {
     hummock_meta_client: Arc<dyn HummockMetaClient>,
 
     simple_time_travel_version_cache: Arc<SimpleTimeTravelVersionCache>,
+
+    table_change_log_manager: Arc<TableChangeLogManager>,
 }
 
 pub type ReadVersionTuple = (Vec<ImmutableMemtable>, Vec<SstableInfo>, CommittedVersion);
@@ -128,10 +134,8 @@ pub fn get_committed_read_version_tuple(
     mut key_range: TableKeyRange,
     epoch: HummockEpoch,
 ) -> (TableKeyRange, ReadVersionTuple) {
-    if let Some(table_watermarks) = version.table_watermarks.get(&table_id)
-        && let WatermarkSerdeType::PkPrefix = table_watermarks.watermark_type
-    {
-        PkPrefixTableWatermarksIndex::new_committed(
+    if let Some(table_watermarks) = version.table_watermarks.get(&table_id) {
+        TableWatermarksIndex::new_committed(
             table_watermarks.clone(),
             version
                 .state_table_info
@@ -139,6 +143,7 @@ pub fn get_committed_read_version_tuple(
                 .get(&table_id)
                 .expect("should exist when having table watermark")
                 .committed_epoch,
+            table_watermarks.watermark_type,
         )
         .rewrite_range_with_table_watermark(epoch, &mut key_range)
     }
@@ -218,7 +223,10 @@ impl HummockStorage {
         );
 
         let event_tx = hummock_event_handler.event_sender();
-
+        let table_change_log_manager = Arc::new(TableChangeLogManager::new(
+            options.table_change_log_cache_capacity,
+            hummock_meta_client.clone(),
+        ));
         let instance = Self {
             context: compactor_context,
             compaction_catalog_manager_ref: compaction_catalog_manager_ref.clone(),
@@ -244,6 +252,7 @@ impl HummockStorage {
             simple_time_travel_version_cache: Arc::new(SimpleTimeTravelVersionCache::new(
                 options.time_travel_version_cache_capacity,
             )),
+            table_change_log_manager,
         };
 
         tokio::spawn(hummock_event_handler.start_hummock_event_handler_worker());
@@ -260,11 +269,11 @@ impl HummockStorageReadSnapshot {
     /// If `Ok(Some())` is returned, the key is found. If `Ok(None)` is returned,
     /// the key is not found. If `Err()` is returned, the searching for the key
     /// failed due to other non-EOF errors.
-    async fn get_inner<O>(
-        &self,
+    async fn get_inner<'a, O>(
+        &'a self,
         key: TableKey<Bytes>,
         read_options: ReadOptions,
-        on_key_value_fn: impl KeyValueFn<O>,
+        on_key_value_fn: impl KeyValueFn<'a, O>,
     ) -> StorageResult<Option<O>> {
         let key_range = (Bound::Included(key.clone()), Bound::Included(key.clone()));
 
@@ -280,6 +289,7 @@ impl HummockStorageReadSnapshot {
                 key,
                 self.epoch.get_epoch(),
                 self.table_id,
+                self.table_option,
                 read_options,
                 read_version_tuple,
                 on_key_value_fn,
@@ -300,6 +310,7 @@ impl HummockStorageReadSnapshot {
                 key_range,
                 self.epoch.get_epoch(),
                 self.table_id,
+                self.table_option,
                 read_options,
                 read_version_tuple,
             )
@@ -319,6 +330,7 @@ impl HummockStorageReadSnapshot {
                 key_range,
                 self.epoch.get_epoch(),
                 self.table_id,
+                self.table_option,
                 read_options,
                 read_version_tuple,
                 None,
@@ -334,17 +346,24 @@ impl HummockStorageReadSnapshot {
         let meta_client = self.hummock_meta_client.clone();
         let fetch = async move {
             let pb_version = meta_client
-                .get_version_by_epoch(epoch, table_id.table_id())
+                .get_version_by_epoch(epoch, table_id)
                 .await
                 .inspect_err(|e| tracing::error!("{}", e.to_report_string()))
-                .map_err(|e| HummockError::meta_error(e.to_report_string()))?;
+                .map_err(|e| match &e {
+                    RpcError::GrpcStatus(status)
+                        if status.inner().code() == tonic::Code::OutOfRange =>
+                    {
+                        HummockError::time_travel_version_expired(table_id, epoch)
+                    }
+                    _ => HummockError::meta_error(e.to_report_string()),
+                })?;
             let version = HummockVersion::from_rpc_protobuf(&pb_version);
             let (tx, _rx) = unbounded_channel();
             Ok(PinnedVersion::new(version, tx))
         };
         let version = self
             .simple_time_travel_version_cache
-            .get_or_insert(table_id.table_id, epoch, fetch)
+            .get_or_insert(table_id, epoch, fetch)
             .await?;
         Ok(version)
     }
@@ -359,14 +378,36 @@ impl HummockStorageReadSnapshot {
                 self.build_read_version_tuple_from_backup(epoch, self.table_id, key_range)
                     .await
             }
-            HummockReadEpoch::Committed(epoch)
-            | HummockReadEpoch::BatchQueryCommitted(epoch, _)
+            HummockReadEpoch::Committed(epoch) => {
+                let tuple = self
+                    .build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
+                    .await?;
+                let (_, (_, _, version)) = &tuple;
+                let Some(committed_epoch) = version.table_committed_epoch(self.table_id) else {
+                    return Err(HummockError::other(format!(
+                        "table {} not found in version",
+                        self.table_id
+                    ))
+                    .into());
+                };
+                if committed_epoch != epoch {
+                    return Err(HummockError::committed_epoch_mismatch(
+                        self.table_id,
+                        committed_epoch,
+                        epoch,
+                    )
+                    .into());
+                }
+                Ok(tuple)
+            }
+            HummockReadEpoch::BatchQueryCommitted(epoch, _)
             | HummockReadEpoch::TimeTravel(epoch) => {
                 self.build_read_version_tuple_from_committed(epoch, self.table_id, key_range)
                     .await
             }
             HummockReadEpoch::NoWait(epoch) => {
                 self.build_read_version_tuple_from_all(epoch, self.table_id, key_range)
+                    .await
             }
         }
     }
@@ -424,7 +465,7 @@ impl HummockStorageReadSnapshot {
         ))
     }
 
-    fn build_read_version_tuple_from_all(
+    async fn build_read_version_tuple_from_all(
         &self,
         epoch: u64,
         table_id: TableId,
@@ -437,11 +478,11 @@ impl HummockStorageReadSnapshot {
         let ret = if let Some(info) = info
             && epoch <= info.committed_epoch
         {
-            if epoch < info.committed_epoch {
-                return Err(
-                    HummockError::expired_epoch(table_id, info.committed_epoch, epoch).into(),
-                );
-            }
+            let pinned_version = if epoch < info.committed_epoch {
+                pinned_version
+            } else {
+                self.get_epoch_hummock_version(epoch, table_id).await?
+            };
             // read committed_version directly without build snapshot
             get_committed_read_version_tuple(pinned_version, table_id, key_range, epoch)
         } else {
@@ -455,7 +496,7 @@ impl HummockStorageReadSnapshot {
                         v.values()
                             .filter(|v| {
                                 let read_version = v.read();
-                                if read_version.contains(vnode) {
+                                if read_version.is_initialized() && read_version.contains(vnode) {
                                     if read_version.is_replicated() {
                                         matched_replicated_read_version_cnt += 1;
                                         false
@@ -630,6 +671,7 @@ impl HummockStorage {
 pub struct HummockStorageReadSnapshot {
     epoch: HummockReadEpoch,
     table_id: TableId,
+    table_option: TableOption,
     recent_versions: Arc<ArcSwap<RecentVersions>>,
     hummock_version_reader: HummockVersionReader,
     read_version_mapping: ReadOnlyReadVersionMapping,
@@ -639,12 +681,12 @@ pub struct HummockStorageReadSnapshot {
 }
 
 impl StateStoreGet for HummockStorageReadSnapshot {
-    fn on_key_value<O: Send + 'static>(
-        &self,
+    fn on_key_value<'a, O: Send + 'a>(
+        &'a self,
         key: TableKey<Bytes>,
         read_options: ReadOptions,
-        on_key_value_fn: impl KeyValueFn<O>,
-    ) -> impl StorageFuture<'_, Option<O>> {
+        on_key_value_fn: impl KeyValueFn<'a, O>,
+    ) -> impl StorageFuture<'a, Option<O>> {
         self.get_inner(key, read_options, on_key_value_fn)
     }
 }
@@ -687,11 +729,11 @@ impl StateStoreRead for HummockStorageReadSnapshot {
 }
 
 impl StateStoreReadVector for HummockStorageReadSnapshot {
-    async fn nearest<O: Send + 'static>(
-        &self,
-        vec: Vector,
+    async fn nearest<'a, O: Send + 'a>(
+        &'a self,
+        vec: VectorRef<'a>,
         options: VectorNearestOptions,
-        on_nearest_item_fn: impl OnNearestItemFn<O>,
+        on_nearest_item_fn: impl OnNearestItemFn<'a, O>,
     ) -> StorageResult<Vec<O>> {
         let version = match self.epoch {
             HummockReadEpoch::Committed(epoch)
@@ -715,7 +757,7 @@ impl StateStoreReadVector for HummockStorageReadSnapshot {
                 );
             }
         };
-        dispatch_measurement!(options.measure, MeasurementType, {
+        dispatch_distance_measurement!(options.measure, MeasurementType, {
             Ok(self
                 .hummock_version_reader
                 .nearest::<MeasurementType, O>(
@@ -735,45 +777,76 @@ impl StateStoreReadLog for HummockStorage {
 
     async fn next_epoch(&self, epoch: u64, options: NextEpochOptions) -> StorageResult<u64> {
         fn next_epoch(
-            version: &LocalHummockVersion,
+            table_change_log: &TableChangeLogs,
             epoch: u64,
             table_id: TableId,
         ) -> HummockResult<Option<u64>> {
-            let table_change_log = version.table_change_log.get(&table_id).ok_or_else(|| {
+            let table_change_log = table_change_log.get(&table_id).ok_or_else(|| {
                 HummockError::next_epoch(format!("table {} has been dropped", table_id))
             })?;
-            table_change_log.next_epoch(epoch).map_err(|_| {
-                HummockError::next_epoch(format!(
-                    "invalid epoch {}, change log epoch: {:?}",
-                    epoch,
-                    table_change_log.epochs().collect_vec()
-                ))
-            })
+            table_change_log
+                .next_epoch(epoch)
+                .map_err(|_| HummockError::change_log_retention_miss(table_id, epoch))
         }
         {
             // fast path
-            let recent_versions = self.recent_versions.load();
-            if let Some(next_epoch) =
-                next_epoch(recent_versions.latest_version(), epoch, options.table_id)?
+            if let Some(max_epoch) = self
+                .recent_versions
+                .load()
+                .latest_version()
+                .deref()
+                .state_table_info
+                .info()
+                .get(&options.table_id)
+                .map(|i| i.committed_epoch)
+                && max_epoch > epoch
             {
-                return Ok(next_epoch);
+                // The next epoch exists either in the same `EpochNewChangeLog` or the next `EpochNewChangeLog`, so we fetch 2 `EpochNewChangeLogCommon`.
+                let table_change_log = self
+                    .table_change_log_manager
+                    .fetch_table_change_logs(options.table_id, (epoch, max_epoch), true, Some(2))
+                    .await?;
+                if let Some(next_epoch) = next_epoch(&table_change_log, epoch, options.table_id)? {
+                    return Ok(next_epoch);
+                }
             }
         }
-        let mut next_epoch_ret = None;
+        let mut max_epoch = None;
         wait_for_update(
             &self.version_update_notifier_tx,
             |version| {
-                if let Some(next_epoch) = next_epoch(version, epoch, options.table_id)? {
-                    next_epoch_ret = Some(next_epoch);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
+                let Some(mce) = version
+                    .state_table_info
+                    .info()
+                    .get(&options.table_id)
+                    .map(|i| i.committed_epoch)
+                else {
+                    return Ok(false);
+                };
+                max_epoch = Some(mce);
+                Ok(mce > epoch)
             },
             || format!("wait next_epoch: epoch: {} {}", epoch, options.table_id),
         )
         .await?;
-        Ok(next_epoch_ret.expect("should be set before wait_for_update returns"))
+        // The next epoch exists either in the same `EpochNewChangeLog` or the next `EpochNewChangeLog`, so we fetch 2 `EpochNewChangeLogCommon`.
+        let table_change_log = self
+            .table_change_log_manager
+            .fetch_table_change_logs(
+                options.table_id,
+                (epoch, max_epoch.unwrap_or(u64::MAX)),
+                true,
+                Some(2),
+            )
+            .await?;
+        let next_epoch_ret = next_epoch(&table_change_log, epoch, options.table_id)?;
+        next_epoch_ret.ok_or_else(|| {
+            HummockError::next_epoch(format!(
+                "next_epoch for {} {} should be valid",
+                options.table_id, epoch
+            ))
+            .into()
+        })
     }
 
     async fn iter_log(
@@ -782,10 +855,14 @@ impl StateStoreReadLog for HummockStorage {
         key_range: TableKeyRange,
         options: ReadLogOptions,
     ) -> StorageResult<Self::ChangeLogIter> {
-        let version = self.recent_versions.load().latest_version().clone();
         let iter = self
             .hummock_version_reader
-            .iter_log(version, epoch_range, key_range, options)
+            .iter_log(
+                epoch_range,
+                key_range,
+                options,
+                self.table_change_log_manager.clone(),
+            )
             .await?;
         Ok(iter)
     }
@@ -799,6 +876,11 @@ impl HummockStorage {
         wait_epoch: HummockReadEpoch,
         table_id: TableId,
     ) -> StorageResult<()> {
+        tracing::debug!(
+            "try_wait_epoch: epoch: {:?}, table_id: {}",
+            wait_epoch,
+            table_id
+        );
         match wait_epoch {
             HummockReadEpoch::Committed(wait_epoch) => {
                 assert!(!is_max_epoch(wait_epoch), "epoch should not be MAX EPOCH");
@@ -879,6 +961,7 @@ impl StateStore for HummockStorage {
         Ok(HummockStorageReadSnapshot {
             epoch,
             table_id: options.table_id,
+            table_option: options.table_option,
             recent_versions: self.recent_versions.clone(),
             hummock_version_reader: self.hummock_version_reader.clone(),
             read_version_mapping: self.read_version_mapping.clone(),
@@ -895,6 +978,7 @@ impl StateStore for HummockStorage {
             self.context.sstable_store.clone(),
             self.object_id_manager.clone(),
             self.hummock_event_sender.clone(),
+            self.hummock_version_reader.stats().clone(),
             self.context.storage_opts.clone(),
         )
     }
@@ -935,10 +1019,6 @@ impl HummockStorage {
 
             yield_now().await
         }
-    }
-
-    pub fn get_shared_buffer_size(&self) -> usize {
-        self.buffer_tracker.get_buffer_size()
     }
 
     /// Creates a [`HummockStorage`] with default stats. Should only be used by tests.
@@ -985,5 +1065,14 @@ impl HummockStorage {
             }
             yield_now().await;
         }
+    }
+
+    #[cfg(any(test, feature = "test"))]
+    pub async fn flush_events_for_test(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.hummock_event_sender
+            .send(HummockEvent::FlushEvent(tx))
+            .expect("flush event should succeed");
+        rx.await.expect("flush event receiver dropped");
     }
 }

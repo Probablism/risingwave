@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use itertools::Itertools;
-use risingwave_common::catalog::TableId;
 use risingwave_pb::stream_plan::DmlNode;
 use risingwave_storage::StateStore;
 
@@ -25,16 +24,18 @@ use crate::task::ExecutorParams;
 
 pub struct DmlExecutorBuilder;
 
+impl_stream_node_body!(Dml(DmlNode) => DmlExecutorBuilder);
+
 impl ExecutorBuilder for DmlExecutorBuilder {
     type Node = DmlNode;
 
     async fn new_boxed_executor(
         params: ExecutorParams,
         node: &Self::Node,
-        _store: impl StateStore,
+        store: impl StateStore,
     ) -> StreamResult<Executor> {
         let [upstream]: [_; 1] = params.input.try_into().unwrap();
-        let table_id = TableId::new(node.table_id);
+        let table_id = node.table_id;
         let column_descs = node.column_descs.iter().map(Into::into).collect_vec();
 
         let exec = DmlExecutor::new(
@@ -44,8 +45,9 @@ impl ExecutorBuilder for DmlExecutorBuilder {
             table_id,
             node.table_version_id,
             column_descs,
-            params.env.config().developer.chunk_size,
+            params.config.developer.chunk_size,
             node.rate_limit.into(),
+            store,
         );
         Ok((params.info, exec).into())
     }

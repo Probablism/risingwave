@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -114,6 +114,12 @@ pub struct CompactorOpts {
 
     #[clap(long, env = "RW_COMPACTOR_META_CACHE_MEMORY_BYTES", default_value_t = default_compactor_meta_cache_memory_bytes())]
     pub compactor_meta_cache_memory_bytes: usize,
+
+    #[clap(long, env = "RW_COMPACTOR_RPC_MAX_DECODING_MESSAGE_SIZE_BYTES")]
+    pub rpc_max_decoding_message_size_bytes: Option<usize>,
+
+    #[clap(long, env = "RW_COMPACTOR_RPC_MAX_ENCODING_MESSAGE_SIZE_BYTES")]
+    pub rpc_max_encoding_message_size_bytes: Option<usize>,
 }
 
 impl risingwave_common::opts::Opts for CompactorOpts {
@@ -142,7 +148,7 @@ pub fn start(
 
             let listen_addr = opts.listen_addr.parse().unwrap();
 
-            shared_compactor_serve(listen_addr, opts, shutdown).await;
+            Box::pin(shared_compactor_serve(listen_addr, opts, shutdown)).await;
         }),
         None | Some(CompactorMode::Dedicated) => Box::pin(async move {
             tracing::info!("Compactor node options: {:?}", opts);
@@ -161,13 +167,13 @@ pub fn start(
                 .unwrap();
             tracing::info!(" address is {}", advertise_addr);
 
-            compactor_serve(
+            Box::pin(compactor_serve(
                 listen_addr,
                 advertise_addr,
                 opts,
                 shutdown,
                 CompactorMode::Dedicated,
-            )
+            ))
             .await;
         }),
 
@@ -188,13 +194,13 @@ pub fn start(
                 .unwrap();
             tracing::info!(" address is {}", advertise_addr);
 
-            compactor_serve(
+            Box::pin(compactor_serve(
                 listen_addr,
                 advertise_addr,
                 opts,
                 shutdown,
                 CompactorMode::DedicatedIceberg,
-            )
+            ))
             .await;
         }),
         Some(CompactorMode::SharedIceberg) => {
@@ -209,4 +215,12 @@ pub fn default_compactor_total_memory_bytes() -> usize {
 
 pub fn default_compactor_meta_cache_memory_bytes() -> usize {
     128 * 1024 * 1024 // 128MB
+}
+
+pub fn default_rpc_max_decoding_message_size_bytes() -> usize {
+    4 * 1024 * 1024 // 4MB
+}
+
+pub fn default_rpc_max_encoding_message_size_bytes() -> usize {
+    4 * 1024 * 1024 // 4MB
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 use risingwave_common::bail_not_implemented;
-use risingwave_common::catalog::Schema;
+use risingwave_common::catalog::PROJECTED_ROW_ID_COLUMN_NAME;
 use risingwave_common::types::DataType;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_common::util::sort_util::ColumnOrder;
@@ -50,7 +50,7 @@ impl Planner {
             mut select_items,
             group_by,
             mut having,
-            distinct,
+            mut distinct,
             ..
         }: BoundSelect,
         extra_order_exprs: Vec<ExprImpl>,
@@ -104,8 +104,25 @@ impl Planner {
         // TODO: select-agg, group-by, having can also contain subquery exprs.
         let has_agg_call = select_items.iter().any(|expr| expr.has_agg_call());
         if !group_by.is_empty() || having.is_some() || has_agg_call {
+            // The `DISTINCT ON` expressions must also be rewritten to reference the
+            // aggregated results, just like the SELECT and ORDER BY expressions. By
+            // appending them to `select_items` they go through the same agg rewriting,
+            // which maps group-key references and rejects any column that neither
+            // appears in GROUP BY nor inside an aggregate (matching PostgreSQL).
+            let n_distinct_on = if let BoundDistinct::DistinctOn(exprs) = &distinct {
+                select_items.extend(exprs.iter().cloned());
+                exprs.len()
+            } else {
+                0
+            };
+
             (root, select_items, having) =
                 LogicalAgg::create(select_items, group_by, having, root)?;
+
+            if n_distinct_on > 0 {
+                let rewritten = select_items.split_off(select_items.len() - n_distinct_on);
+                distinct = BoundDistinct::DistinctOn(rewritten);
+            }
         }
 
         if let Some(having) = having {
@@ -186,7 +203,7 @@ impl Planner {
         if let BoundDistinct::Distinct = distinct {
             let fields = root.schema().fields();
             let group_key = if let Some(field) = fields.first()
-                && field.name == "projected_row_id"
+                && field.name == PROJECTED_ROW_ID_COLUMN_NAME
             {
                 // Do not group by projected_row_id hidden column.
                 (1..fields.len()).collect()
@@ -202,7 +219,7 @@ impl Planner {
     /// Helper to create a dummy node as child of [`LogicalProject`].
     /// For example, `select 1+2, 3*4` will be `Project([1+2, 3+4]) - Values([[]])`.
     fn create_dummy_values(&self) -> PlanRef {
-        LogicalValues::create(vec![vec![]], Schema::default(), self.ctx.clone())
+        LogicalValues::create_empty_scalar(self.ctx.clone())
     }
 
     /// Helper to create an `EXISTS` boolean operator with the given `input`.

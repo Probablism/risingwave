@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -67,9 +67,5 @@ impl KafkaSplit {
             start_offset,
             stop_offset,
         }
-    }
-
-    pub fn get_topic_and_partition(&self) -> (String, i32) {
-        (self.topic.clone(), self.partition)
     }
 }

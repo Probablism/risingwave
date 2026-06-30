@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,8 @@ use crate::from_proto::*;
 
 pub struct LocalApproxPercentileExecutorBuilder;
 
+impl_stream_node_body!(LocalApproxPercentile(LocalApproxPercentileNode) => LocalApproxPercentileExecutorBuilder);
+
 impl ExecutorBuilder for LocalApproxPercentileExecutorBuilder {
     type Node = LocalApproxPercentileNode;
 
@@ -33,7 +35,7 @@ impl ExecutorBuilder for LocalApproxPercentileExecutorBuilder {
             input,
             node.base,
             node.percentile_index as usize,
-            params.env.config().developer.chunk_size,
+            params.config.developer.chunk_size,
         )
         .boxed();
         Ok(Executor::new(params.info, exec))

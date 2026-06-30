@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,8 +47,9 @@ use risingwave_connector::parser::{
 use risingwave_connector::schema::AWS_GLUE_SCHEMA_ARN_KEY;
 use risingwave_connector::schema::schema_registry::{
     SCHEMA_REGISTRY_BACKOFF_DURATION_KEY, SCHEMA_REGISTRY_BACKOFF_FACTOR_KEY,
-    SCHEMA_REGISTRY_MAX_DELAY_KEY, SCHEMA_REGISTRY_PASSWORD, SCHEMA_REGISTRY_RETRIES_MAX_KEY,
-    SCHEMA_REGISTRY_USERNAME, SchemaRegistryConfig, name_strategy_from_str,
+    SCHEMA_REGISTRY_CA_PEM_PATH, SCHEMA_REGISTRY_MAX_DELAY_KEY, SCHEMA_REGISTRY_PASSWORD,
+    SCHEMA_REGISTRY_RETRIES_MAX_KEY, SCHEMA_REGISTRY_USERNAME, SchemaRegistryConfig,
+    name_strategy_from_str,
 };
 use risingwave_connector::source::cdc::{
     CDC_MONGODB_STRONG_SCHEMA_KEY, CDC_SHARING_MODE_KEY, CDC_SNAPSHOT_BACKFILL,
@@ -60,17 +61,20 @@ use risingwave_connector::source::datagen::DATAGEN_CONNECTOR;
 use risingwave_connector::source::iceberg::ICEBERG_CONNECTOR;
 use risingwave_connector::source::nexmark::source::{EventType, get_event_data_types_with_names};
 use risingwave_connector::source::test_source::TEST_CONNECTOR;
+pub use risingwave_connector::source::{
+    ADBC_SNOWFLAKE_CONNECTOR, UPSTREAM_SOURCE_KEY, WEBHOOK_CONNECTOR,
+};
 use risingwave_connector::source::{
     AZBLOB_CONNECTOR, ConnectorProperties, GCS_CONNECTOR, GOOGLE_PUBSUB_CONNECTOR, KAFKA_CONNECTOR,
     KINESIS_CONNECTOR, LEGACY_S3_CONNECTOR, MQTT_CONNECTOR, NATS_CONNECTOR, NEXMARK_CONNECTOR,
     OPENDAL_S3_CONNECTOR, POSIX_FS_CONNECTOR, PULSAR_CONNECTOR,
 };
-pub use risingwave_connector::source::{UPSTREAM_SOURCE_KEY, WEBHOOK_CONNECTOR};
 use risingwave_connector::{AUTO_SCHEMA_CHANGE_KEY, WithPropertiesExt};
 use risingwave_pb::catalog::connection_params::PbConnectionType;
 use risingwave_pb::catalog::{PbSchemaRegistryNameStrategy, StreamSourceInfo, WatermarkDesc};
 use risingwave_pb::plan_common::additional_column::ColumnType as AdditionalColumnType;
-use risingwave_pb::plan_common::{EncodeType, FormatType};
+use risingwave_pb::plan_common::source_refresh_mode::{RefreshMode, SourceRefreshModeStreaming};
+use risingwave_pb::plan_common::{EncodeType, FormatType, SourceRefreshMode};
 use risingwave_pb::stream_plan::PbStreamFragmentGraph;
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
 use risingwave_sqlparser::ast::{
@@ -86,7 +90,7 @@ use crate::catalog::CatalogError;
 use crate::catalog::source_catalog::SourceCatalog;
 use crate::error::ErrorCode::{self, Deprecated, InvalidInputSyntax, NotSupported, ProtocolError};
 use crate::error::{Result, RwError};
-use crate::expr::Expr;
+use crate::expr::{Expr, ExprRewriter, SessionTimezone};
 use crate::handler::HandlerArgs;
 use crate::handler::create_table::{
     ColumnIdGenerator, bind_pk_and_row_id_on_relation, bind_sql_column_constraints,
@@ -94,14 +98,15 @@ use crate::handler::create_table::{
 };
 use crate::handler::util::{
     SourceSchemaCompatExt, check_connector_match_connection_type, ensure_connection_type_allowed,
+    ensure_local_fs_connector_allowed,
 };
 use crate::optimizer::plan_node::generic::SourceNodeKind;
-use crate::optimizer::plan_node::{LogicalSource, ToStream, ToStreamContext};
+use crate::optimizer::plan_node::{BackfillType, LogicalSource, ToStream, ToStreamContext};
 use crate::session::SessionImpl;
 use crate::session::current::notice_to_user;
 use crate::utils::{
     OverwriteOptions, resolve_connection_ref_and_secret_ref, resolve_privatelink_in_with_option,
-    resolve_secret_ref_in_with_options,
+    resolve_secret_ref_in_with_options, resolve_source_refresh_mode_in_with_option,
 };
 use crate::{OptimizerContext, WithOptions, WithOptionsSecResolved, bind_data_type, build_graph};
 
@@ -115,6 +120,8 @@ use validate::{SOURCE_ALLOWED_CONNECTION_CONNECTOR, SOURCE_ALLOWED_CONNECTION_SC
 mod additional_column;
 use additional_column::check_and_add_timestamp_column;
 pub use additional_column::handle_addition_columns;
+use risingwave_common::catalog::ICEBERG_SOURCE_PREFIX;
+use risingwave_common::id::SourceId;
 
 use crate::stream_fragmenter::GraphJobType;
 
@@ -139,6 +146,7 @@ fn try_consume_schema_registry_config_from_options(
     [
         SCHEMA_REGISTRY_USERNAME,
         SCHEMA_REGISTRY_PASSWORD,
+        SCHEMA_REGISTRY_CA_PEM_PATH,
         SCHEMA_REGISTRY_MAX_DELAY_KEY,
         SCHEMA_REGISTRY_BACKOFF_DURATION_KEY,
         SCHEMA_REGISTRY_BACKOFF_FACTOR_KEY,
@@ -237,7 +245,6 @@ pub(crate) fn bind_all_columns(
             .cloned()
             .collect_vec();
 
-        #[allow(clippy::collapsible_else_if)]
         match sql_column_strategy {
             // Ignore `cols_from_source`, follow `cols_from_sql` without checking.
             SqlColumnStrategy::FollowUnchecked => {
@@ -428,7 +435,7 @@ pub(crate) fn bind_all_columns(
                 )?;
                 match key_data_type {
                     DataType::Jsonb | DataType::Varchar | DataType::Int32 | DataType::Int64 => {
-                        columns[0].column_desc.data_type = key_data_type.clone();
+                        columns[0].column_desc.data_type = key_data_type;
                     }
                     _ => {
                         return Err(RwError::from(ProtocolError(
@@ -676,6 +683,8 @@ pub(super) fn bind_source_watermark(
     let mut binder = Binder::new_for_ddl(session);
     binder.bind_columns_to_context(name.clone(), column_catalogs)?;
 
+    let mut session_tz = SessionTimezone::new(session.config().timezone());
+
     let watermark_descs = source_watermarks
         .into_iter()
         .map(|source_watermark| {
@@ -683,6 +692,10 @@ pub(super) fn bind_source_watermark(
             let watermark_idx = binder.get_column_binding_index(name.clone(), &col_name)?;
 
             let expr = binder.bind_expr(&source_watermark.expr)?;
+            // Apply session timezone rewrite so that timestamptz +/- interval operations
+            // are transformed into the timezone-aware variant (e.g. `subtract_with_time_zone`).
+            // Without this, intervals containing days/months would fail at runtime.
+            let expr = session_tz.rewrite_expr(expr);
             let watermark_col_type = column_catalogs[watermark_idx].data_type();
             let watermark_expr_type = &expr.return_type();
             if watermark_col_type != watermark_expr_type {
@@ -694,6 +707,7 @@ pub(super) fn bind_source_watermark(
                 Ok::<_, RwError>(WatermarkDesc {
                     watermark_idx: watermark_idx as u32,
                     expr: Some(expr_proto),
+                    with_ttl: source_watermark.with_ttl,
                 })
             }
         })
@@ -726,14 +740,29 @@ pub fn bind_connector_props(
     handler_args: &HandlerArgs,
     format_encode: &FormatEncodeOptions,
     is_create_source: bool,
-) -> Result<WithOptions> {
+) -> Result<(WithOptions, SourceRefreshMode)> {
     let mut with_properties = handler_args.with_options.clone().into_connector_props();
     validate_compatibility(format_encode, &mut with_properties)?;
+    let refresh_mode = {
+        let refresh_mode = resolve_source_refresh_mode_in_with_option(&mut with_properties)?;
+        if is_create_source && refresh_mode.is_some() {
+            return Err(RwError::from(ProtocolError(
+                "`refresh_mode` only supported for CREATE TABLE".to_owned(),
+            )));
+        }
+
+        refresh_mode.unwrap_or(SourceRefreshMode {
+            refresh_mode: Some(RefreshMode::Streaming(SourceRefreshModeStreaming {})),
+        })
+    };
+
     let create_cdc_source_job = with_properties.is_shareable_cdc_connector();
 
-    if !is_create_source && with_properties.is_shareable_only_cdc_connector() {
+    if !is_create_source && with_properties.is_shareable_cdc_connector() {
         return Err(RwError::from(ProtocolError(format!(
-            "connector {} does not support `CREATE TABLE`, please use `CREATE SOURCE` instead",
+            "directly creating a CDC table for connector {} is no longer supported; \
+             please `CREATE SOURCE` to create a shared CDC source first, \
+             then `CREATE TABLE ... FROM <source> TABLE '<database>.<table>'`",
             with_properties.get_connector().unwrap(),
         ))));
     }
@@ -746,9 +775,7 @@ pub fn bind_connector_props(
                 ))
             })?
         {
-            Feature::CdcAutoSchemaChange
-                .check_available()
-                .map_err(|e| anyhow::anyhow!(e))?;
+            Feature::CdcAutoSchemaChange.check_available()?;
         }
 
         // set connector to backfill mode
@@ -759,14 +786,17 @@ pub fn bind_connector_props(
         if with_properties.enable_transaction_metadata() {
             with_properties.insert(CDC_TRANSACTIONAL_KEY.into(), "true".into());
         }
-        with_properties.insert(
-            CDC_WAIT_FOR_STREAMING_START_TIMEOUT.into(),
-            handler_args
-                .session
-                .config()
-                .cdc_source_wait_streaming_start_timeout()
-                .to_string(),
-        );
+        // Only set CDC_WAIT_FOR_STREAMING_START_TIMEOUT if not already specified by user.
+        if !with_properties.contains_key(CDC_WAIT_FOR_STREAMING_START_TIMEOUT) {
+            with_properties.insert(
+                CDC_WAIT_FOR_STREAMING_START_TIMEOUT.into(),
+                handler_args
+                    .session
+                    .config()
+                    .cdc_source_wait_streaming_start_timeout()
+                    .to_string(),
+            );
+        }
     }
     if with_properties.is_mysql_cdc_connector() {
         // Generate a random server id for mysql cdc source if needed
@@ -776,7 +806,7 @@ pub fn bind_connector_props(
             .entry("server.id".to_owned())
             .or_insert(rand::rng().random_range(1..u32::MAX).to_string());
     }
-    Ok(with_properties)
+    Ok((with_properties, refresh_mode))
 }
 
 /// When the schema can be inferred from external system (like schema registry),
@@ -805,7 +835,7 @@ pub enum SqlColumnStrategy {
 
 /// Entrypoint for binding source connector.
 /// Common logic shared by `CREATE SOURCE` and `CREATE TABLE`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn bind_create_source_or_table_with_connector(
     handler_args: HandlerArgs,
     full_name: ObjectName,
@@ -822,6 +852,7 @@ pub async fn bind_create_source_or_table_with_connector(
     create_source_type: CreateSourceType,
     source_rate_limit: Option<u32>,
     sql_column_strategy: SqlColumnStrategy,
+    refresh_mode: SourceRefreshMode,
 ) -> Result<SourceCatalog> {
     let session = &handler_args.session;
     let db_name: &str = &session.database();
@@ -830,21 +861,20 @@ pub async fn bind_create_source_or_table_with_connector(
         session.get_database_and_schema_id_for_create(schema_name.clone())?;
 
     let is_create_source = create_source_type != CreateSourceType::Table;
-    if !is_create_source && with_properties.is_iceberg_connector() {
-        return Err(ErrorCode::BindError(
-            "can't CREATE TABLE with iceberg connector\n\nHint: use CREATE SOURCE instead"
+
+    if is_create_source {
+        // reject refreshable batch source
+        if with_properties.is_batch_connector() {
+            return Err(ErrorCode::BindError(
+            "can't CREATE SOURCE with refreshable batch connector\n\nHint: use CREATE TABLE instead"
                 .to_owned(),
         )
         .into());
-    }
+        }
 
-    if is_create_source {
         match format_encode.format {
-            Format::Upsert
-            | Format::Debezium
-            | Format::DebeziumMongo
-            | Format::Maxwell
-            | Format::Canal => {
+            // reject unsupported formats for CREATE SOURCE
+            Format::Debezium | Format::DebeziumMongo | Format::Maxwell | Format::Canal => {
                 return Err(ErrorCode::BindError(format!(
                     "can't CREATE SOURCE with FORMAT {}.\n\nHint: use CREATE TABLE instead\n\n{}",
                     format_encode.format,
@@ -852,22 +882,53 @@ pub async fn bind_create_source_or_table_with_connector(
                 ))
                 .into());
             }
-            _ => {
-                // TODO: enhance error message for other formats
+            // hint limitations for some other formats
+            Format::Upsert => {
+                notice_to_user(format!(
+                    "Streaming queries on sources with `FORMAT {}` may have limitations. If your query isn't supported, consider using `CREATE TABLE` instead.",
+                    format_encode.format
+                ));
             }
+            _ => {}
         }
     }
 
     let sql_pk_names = bind_sql_pk_names(sql_columns_defs, bind_table_constraints(&constraints)?)?;
 
-    // FIXME: ideally we can support it, but current way of handling iceberg additional columns are problematic.
-    // They are treated as normal user columns, so they will be lost if we allow user to specify columns.
-    // See `extract_iceberg_columns`
-    if with_properties.is_iceberg_connector() && !sql_columns_defs.is_empty() {
-        return Err(RwError::from(InvalidInputSyntax(
-            r#"Schema is automatically inferred for iceberg source and should not be specified
+    if with_properties.is_iceberg_connector() {
+        if is_create_source && !sql_pk_names.is_empty() {
+            return Err(ErrorCode::NotSupported(
+                "PRIMARY KEY is not supported for Iceberg CREATE SOURCE in continuous ingestion mode."
+                    .to_owned(),
+                "Iceberg streaming ingestion only supports append-only sources. Remove the PRIMARY KEY clause."
+                    .to_owned(),
+            )
+            .into());
+        }
+
+        // FIXME: ideally we can support it, but current way of handling iceberg additional columns
+        // are problematic. They are treated as normal user columns, so they will be lost if we
+        // allow user to specify columns. See `extract_iceberg_columns`.
+        if !sql_columns_defs.is_empty() {
+            return Err(RwError::from(InvalidInputSyntax(
+                r#"Schema is automatically inferred for iceberg source and should not be specified
 
 HINT: use `CREATE SOURCE <name> WITH (...)` instead of `CREATE SOURCE <name> (<columns>) WITH (...)`."#.to_owned(),
+            )));
+        }
+    }
+
+    // Same for ADBC Snowflake connector - schema is automatically inferred
+    if with_properties.is_batch_connector()
+        && with_properties
+            .get(UPSTREAM_SOURCE_KEY)
+            .is_some_and(|s| s.eq_ignore_ascii_case(ADBC_SNOWFLAKE_CONNECTOR))
+        && !sql_columns_defs.is_empty()
+    {
+        return Err(RwError::from(InvalidInputSyntax(
+            r#"Schema is automatically inferred for ADBC Snowflake source and should not be specified
+
+HINT: use `CREATE TABLE <name> WITH (...)` instead of `CREATE TABLE <name> (<columns>) WITH (...)`."#.to_owned(),
         )));
     }
     let columns_from_sql = bind_sql_columns(sql_columns_defs, false)?;
@@ -962,14 +1023,6 @@ HINT: use `CREATE SOURCE <name> WITH (...)` instead of `CREATE SOURCE <name> (<c
     )
     .await?;
 
-    if is_create_source && !pk_names.is_empty() {
-        return Err(ErrorCode::InvalidInputSyntax(
-            "Source does not support PRIMARY KEY constraint, please use \"CREATE TABLE\" instead"
-                .to_owned(),
-        )
-        .into());
-    }
-
     // User may specify a generated or additional column with the same name as one from the external schema.
     // Ensure duplicated column names are handled here.
     if let Some(duplicated_name) = columns.iter().map(|c| c.name()).duplicates().next() {
@@ -1000,6 +1053,23 @@ HINT: use `CREATE SOURCE <name> WITH (...)` instead of `CREATE SOURCE <name> (<c
         bind_source_watermark(session, source_name.clone(), source_watermarks, &columns)?;
     // TODO(yuhao): allow multiple watermark on source.
     assert!(watermark_descs.len() <= 1);
+    if is_create_source && watermark_descs.iter().any(|d| d.with_ttl) {
+        return Err(ErrorCode::NotSupported(
+            "WITH TTL is not supported in WATERMARK clause for CREATE SOURCE.".to_owned(),
+            "Use `CREATE TABLE ... WATERMARK ... WITH TTL` instead.".to_owned(),
+        )
+        .into());
+    }
+
+    let append_only = row_id_index.is_some();
+    if is_create_source && !append_only && !watermark_descs.is_empty() {
+        return Err(ErrorCode::NotSupported(
+            "Defining watermarks on source requires the source connector to be append only."
+                .to_owned(),
+            "Use the key words `FORMAT PLAIN`".to_owned(),
+        )
+        .into());
+    }
 
     bind_sql_column_constraints(
         session,
@@ -1019,13 +1089,13 @@ HINT: use `CREATE SOURCE <name> WITH (...)` instead of `CREATE SOURCE <name> (<c
         Some(TableId::placeholder())
     };
     let source = SourceCatalog {
-        id: TableId::placeholder().table_id,
+        id: SourceId::placeholder(),
         name: source_name,
         schema_id,
         database_id,
         columns,
         pk_col_ids,
-        append_only: row_id_index.is_some(),
+        append_only,
         owner: session.user_id(),
         info: source_info,
         row_id_index,
@@ -1040,6 +1110,7 @@ HINT: use `CREATE SOURCE <name> WITH (...)` instead of `CREATE SOURCE <name> (<c
         created_at_cluster_version: None,
         initialized_at_cluster_version: None,
         rate_limit: source_rate_limit,
+        refresh_mode: Some(refresh_mode),
     };
     Ok(source)
 }
@@ -1059,6 +1130,17 @@ pub async fn handle_create_source(
         return Ok(resp);
     }
 
+    if stmt
+        .source_name
+        .base_name()
+        .starts_with(ICEBERG_SOURCE_PREFIX)
+    {
+        return Err(RwError::from(InvalidInputSyntax(format!(
+            "Source name cannot start with reserved prefix '{}'",
+            ICEBERG_SOURCE_PREFIX
+        ))));
+    }
+
     if handler_args.with_options.is_empty() {
         return Err(RwError::from(InvalidInputSyntax(
             "missing WITH clause".to_owned(),
@@ -1066,7 +1148,11 @@ pub async fn handle_create_source(
     }
 
     let format_encode = stmt.format_encode.into_v2_with_warning();
-    let with_properties = bind_connector_props(&handler_args, &format_encode, true)?;
+    let (with_properties, refresh_mode) =
+        bind_connector_props(&handler_args, &format_encode, true)?;
+    if let Some(connector) = with_properties.get_connector() {
+        ensure_local_fs_connector_allowed(&session, &connector)?;
+    }
 
     let create_source_type = CreateSourceType::for_newly_created(&session, &*with_properties);
     let (columns_from_resolve_source, source_info) = bind_columns_from_source(
@@ -1104,6 +1190,7 @@ pub async fn handle_create_source(
         create_source_type,
         overwrite_options.source_rate_limit,
         SqlColumnStrategy::FollowChecked,
+        refresh_mode,
     )
     .await?;
 
@@ -1147,7 +1234,12 @@ pub(super) fn generate_stream_graph_for_source(
         None,
     )?;
 
-    let stream_plan = source_node.to_stream(&mut ToStreamContext::new(false))?;
+    let stream_plan = source_node.to_stream(&mut ToStreamContext::new_with_backfill_type(
+        false,
+        // Shared source planning does not create stream table scans, so this required context
+        // value is only a placeholder and is not used for backfill selection.
+        BackfillType::ArrangementBackfill,
+    ))?;
     let graph = build_graph(stream_plan, Some(GraphJobType::Source))?;
     Ok(graph)
 }
@@ -1160,7 +1252,9 @@ pub mod tests {
     use risingwave_common::catalog::{
         DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME, ROW_ID_COLUMN_NAME,
     };
+    use risingwave_common::config::FrontendConfig;
     use risingwave_common::types::{DataType, StructType};
+    use risingwave_pb::plan_common::EncodeType;
 
     use crate::catalog::root_catalog::SchemaPath;
     use crate::catalog::source_catalog::SourceCatalog;
@@ -1217,6 +1311,68 @@ pub mod tests {
             .into(),
         };
         assert_eq!(columns, expected_columns, "{columns:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_create_mqtt_source_with_protobuf() {
+        let proto_file = create_proto_file(PROTO_FILE_DATA);
+        let sql = format!(
+            r#"CREATE SOURCE t_mqtt
+    WITH (
+        connector = 'mqtt',
+        url = 'mqtt://localhost:1883',
+        topic = 'test_topic'
+    )
+    FORMAT PLAIN ENCODE PROTOBUF (
+        message = '.test.TestRecord',
+        schema.location = 'file://{}'
+    )"#,
+            proto_file.path().to_str().unwrap()
+        );
+        let frontend = LocalFrontend::new(Default::default()).await;
+        frontend.run_sql(sql).await.unwrap();
+
+        let session = frontend.session_ref();
+        let catalog_reader = session.env().catalog_reader().read_guard();
+        let schema_path = SchemaPath::Name(DEFAULT_SCHEMA_NAME);
+
+        let (source, _) = catalog_reader
+            .get_source_by_name(DEFAULT_DATABASE_NAME, schema_path, "t_mqtt")
+            .unwrap();
+
+        assert_eq!(source.name, "t_mqtt");
+        assert_eq!(source.info.row_encode, EncodeType::Protobuf as i32);
+    }
+
+    #[tokio::test]
+    async fn test_create_posix_fs_source_requires_frontend_config() {
+        let frontend = LocalFrontend::with_frontend_config(
+            Default::default(),
+            FrontendConfig {
+                unsafe_enable_local_fs_connector: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let err = frontend
+            .run_sql(
+                r#"CREATE SOURCE local_files (
+                    line VARCHAR
+                ) WITH (
+                    connector = 'posix_fs',
+                    posix_fs.root = '/tmp',
+                    match_pattern = '*.csv'
+                ) FORMAT PLAIN ENCODE CSV (without_header = 'true')"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("frontend.unsafe_enable_local_fs_connector = true"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1392,6 +1548,45 @@ pub mod tests {
             ]
         "#]]
         .assert_debug_eq(&columns);
+        drop(catalog_reader);
+
+        let sql =
+            "CREATE SOURCE s_pulsar (v1 int) include header 'tenant' as pulsar_header with (connector = 'pulsar') format plain encode json".to_owned();
+        frontend.run_sql(sql).await.unwrap();
+        let catalog_reader = session.env().catalog_reader().read_guard();
+        let (source, _) = catalog_reader
+            .get_source_by_name(
+                DEFAULT_DATABASE_NAME,
+                SchemaPath::Name(DEFAULT_SCHEMA_NAME),
+                "s_pulsar",
+            )
+            .unwrap();
+        assert_eq!(source.name, "s_pulsar");
+
+        let columns = source
+            .columns
+            .iter()
+            .map(|col| (col.name(), col.data_type().clone()))
+            .collect::<Vec<(&str, DataType)>>();
+
+        expect_test::expect![[r#"
+            [
+                (
+                    "v1",
+                    Int32,
+                ),
+                (
+                    "pulsar_header",
+                    Bytea,
+                ),
+                (
+                    "_row_id",
+                    Serial,
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&columns);
+        drop(catalog_reader);
 
         let sql =
             "CREATE SOURCE s3 (v1 int) include timestamp 'header1' as header_col with (connector = 'kafka') format plain encode json".to_owned();

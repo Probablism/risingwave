@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use fail::fail_point;
 use futures::{StreamExt, stream};
@@ -30,8 +31,8 @@ use sea_orm::{DatabaseConnection, EntityTrait};
 use crate::controller::SqlMetaStore;
 use crate::hummock::HummockManager;
 use crate::hummock::error::{Error, Result};
+use crate::hummock::manager::commit_multi_var;
 use crate::hummock::manager::worker::{HummockManagerEvent, HummockManagerEventSender};
-use crate::hummock::manager::{commit_multi_var, start_measure_real_process_timer};
 use crate::hummock::metrics_utils::trigger_pin_unpin_version_state;
 use crate::manager::{META_NODE_ID, MetadataManager};
 use crate::model::BTreeMapTransaction;
@@ -148,7 +149,7 @@ impl ContextInfo {
         metadata_manager: &MetadataManager,
     ) -> Result<bool> {
         Ok(metadata_manager
-            .get_worker_by_id(context_id as _)
+            .get_worker_by_id(context_id)
             .await
             .map_err(|err| Error::MetaStore(err.into()))?
             .is_some())
@@ -161,7 +162,6 @@ impl HummockManager {
         let (active_context_ids, mut context_info) = {
             let compaction_guard = self.compaction.read().await;
             let context_info = self.context_info.write().await;
-            let _timer = start_measure_real_process_timer!(self, "release_invalid_contexts");
             let mut active_context_ids = HashSet::new();
             active_context_ids.extend(
                 compaction_guard
@@ -268,13 +268,16 @@ impl HummockManager {
                 .map(|LocalSstableInfo { sst_info, .. }| sst_info.clone())
                 .collect_vec();
             if compactor
-                .send_event(ResponseEvent::ValidationTask(ValidationTask {
-                    sst_infos: sst_infos.into_iter().map(|sst| sst.into()).collect_vec(),
-                    sst_id_to_worker_id: sst_to_context
-                        .iter()
-                        .map(|(object_id, worker_id)| (object_id.inner(), *worker_id))
-                        .collect(),
-                }))
+                .send_event(
+                    #[expect(deprecated)]
+                    ResponseEvent::ValidationTask(ValidationTask {
+                        sst_infos: sst_infos.into_iter().map(|sst| sst.into()).collect_vec(),
+                        sst_id_to_worker_id: sst_to_context
+                            .iter()
+                            .map(|(object_id, worker_id)| (*object_id, *worker_id))
+                            .collect(),
+                    }),
+                )
                 .is_err()
             {
                 tracing::warn!("Skip committed SST sanity check due to send failure");
@@ -330,7 +333,6 @@ async fn check_gc_history(
     object_ids: impl IntoIterator<Item = HummockSstableObjectId>,
 ) -> Result<()> {
     let futures = object_ids.into_iter().map(|id| async move {
-        let id: risingwave_meta_model::HummockSstableObjectId = id.inner().try_into().unwrap();
         hummock_gc_history::Entity::find_by_id(id)
             .one(db)
             .await
@@ -347,35 +349,32 @@ async fn check_gc_history(
         ?expired_object_ids,
         "new SSTs are rejected because they have already been GCed"
     );
-    Err(Error::InvalidSst(
-        (expired_object_ids[0].object_id as u64).into(),
-    ))
+    Err(Error::InvalidSst(expired_object_ids[0].object_id))
 }
 
 // pin and unpin method
 impl HummockManager {
     /// Pin the current greatest hummock version. The pin belongs to `context_id`
     /// and will be unpinned when `context_id` is invalidated.
-    pub async fn pin_version(&self, context_id: HummockContextId) -> Result<HummockVersion> {
+    pub async fn pin_version(&self, context_id: HummockContextId) -> Result<Arc<HummockVersion>> {
         let versioning = self.versioning.read().await;
         let mut context_info = self.context_info.write().await;
         self.check_context_with_meta_node(context_id, &context_info)
             .await?;
-        let _timer = start_measure_real_process_timer!(self, "pin_version");
         let mut pinned_versions = BTreeMapTransaction::new(&mut context_info.pinned_versions);
         let mut context_pinned_version = pinned_versions.new_entry_txn_or_default(
             context_id,
             HummockPinnedVersion {
                 context_id,
-                min_pinned_id: INVALID_VERSION_ID.to_u64(),
+                min_pinned_id: INVALID_VERSION_ID,
             },
         );
         let version_id = versioning.current_version.id;
         let ret = versioning.current_version.clone();
-        if HummockVersionId::new(context_pinned_version.min_pinned_id) == INVALID_VERSION_ID
-            || HummockVersionId::new(context_pinned_version.min_pinned_id) > version_id
+        if context_pinned_version.min_pinned_id == INVALID_VERSION_ID
+            || context_pinned_version.min_pinned_id > version_id
         {
-            context_pinned_version.min_pinned_id = version_id.to_u64();
+            context_pinned_version.min_pinned_id = version_id;
             commit_multi_var!(self.meta_store_ref(), context_pinned_version)?;
             trigger_pin_unpin_version_state(&self.metrics, &context_info.pinned_versions);
         }
@@ -401,22 +400,21 @@ impl HummockManager {
         let mut context_info = self.context_info.write().await;
         self.check_context_with_meta_node(context_id, &context_info)
             .await?;
-        let _timer = start_measure_real_process_timer!(self, "unpin_version_before");
         let mut pinned_versions = BTreeMapTransaction::new(&mut context_info.pinned_versions);
         let mut context_pinned_version = pinned_versions.new_entry_txn_or_default(
             context_id,
             HummockPinnedVersion {
                 context_id,
-                min_pinned_id: 0,
+                min_pinned_id: HummockVersionId::default(),
             },
         );
         assert!(
-            context_pinned_version.min_pinned_id <= unpin_before.to_u64(),
+            context_pinned_version.min_pinned_id <= unpin_before,
             "val must be monotonically non-decreasing. old = {}, new = {}.",
             context_pinned_version.min_pinned_id,
             unpin_before
         );
-        context_pinned_version.min_pinned_id = unpin_before.to_u64();
+        context_pinned_version.min_pinned_id = unpin_before;
         commit_multi_var!(self.meta_store_ref(), context_pinned_version)?;
         trigger_pin_unpin_version_state(&self.metrics, &context_info.pinned_versions);
 
@@ -456,10 +454,8 @@ impl HummockManager {
 
 fn trigger_safepoint_stat(metrics: &MetaMetrics, safepoints: &[HummockVersionId]) {
     if let Some(sp) = safepoints.iter().min() {
-        metrics.min_safepoint_version_id.set(sp.to_u64() as _);
+        metrics.min_safepoint_version_id.set(sp.as_i64_id());
     } else {
-        metrics
-            .min_safepoint_version_id
-            .set(HummockVersionId::MAX.to_u64() as _);
+        metrics.min_safepoint_version_id.set(u64::MAX as _);
     }
 }

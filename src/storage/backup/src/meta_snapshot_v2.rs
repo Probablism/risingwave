@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 
+use anyhow::anyhow;
 use bytes::{Buf, BufMut};
+use itertools::Itertools;
+use risingwave_hummock_sdk::HummockRawObjectId;
+use risingwave_hummock_sdk::change_log::EpochNewChangeLog;
 use risingwave_hummock_sdk::version::HummockVersion;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +41,6 @@ macro_rules! for_all_metadata_models_v2 {
             {seaql_migrations, risingwave_meta_model::serde_seaql_migration},
             {version_stats, risingwave_meta_model::hummock_version_stats},
             {compaction_configs, risingwave_meta_model::compaction_config},
-            {actors, risingwave_meta_model::actor},
             {clusters, risingwave_meta_model::cluster},
             {fragment_relation, risingwave_meta_model::fragment_relation},
             {catalog_versions, risingwave_meta_model::catalog_version},
@@ -64,7 +68,13 @@ macro_rules! for_all_metadata_models_v2 {
             {secrets, risingwave_meta_model::secret},
             {exactly_once_iceberg_sinks, risingwave_meta_model::exactly_once_iceberg_sink},
             {iceberg_tables, risingwave_meta_model::iceberg_tables},
-            {iceberg_namespace_properties, risingwave_meta_model::iceberg_namespace_properties}
+            {iceberg_namespace_properties, risingwave_meta_model::iceberg_namespace_properties},
+            {user_default_privilege, risingwave_meta_model::user_default_privilege},
+            {fragment_splits, risingwave_meta_model::fragment_splits},
+            {pending_sink_state, risingwave_meta_model::pending_sink_state},
+            {refresh_jobs, risingwave_meta_model::refresh_job},
+            {cdc_table_snapshot_splits, risingwave_meta_model::cdc_table_snapshot_split},
+            {hummock_table_change_logs, risingwave_meta_model::hummock_table_change_log}
         }
     };
 }
@@ -113,7 +123,7 @@ macro_rules! define_decode_metadata {
             let mut _idx = 0;
             $(
                 if _idx == 1 {
-                    metadata.hummock_version = HummockVersion::from_persisted_protobuf(&get_1(&mut buf)?);
+                    metadata.hummock_version = HummockVersion::from_persisted_protobuf_owned(get_1(&mut buf)?);
                 }
                 metadata.$name = get_n(&mut buf)?;
                 _idx += 1;
@@ -159,6 +169,80 @@ impl Metadata for MetadataV2 {
 
     fn hummock_version(self) -> HummockVersion {
         self.hummock_version
+    }
+
+    fn storage_url(&self) -> BackupResult<String> {
+        let storage_url_from_snapshot =
+            Itertools::exactly_one(self.system_parameters.iter().filter_map(|m| {
+                if m.name == "state_store" {
+                    return Some(m.value.clone());
+                }
+                None
+            }))
+            .map_err(|_| BackupError::Other(anyhow!("expect state_store")))?;
+        storage_url_from_snapshot
+            .strip_prefix("hummock+")
+            .map(|s| s.to_owned())
+            .ok_or_else(|| {
+                BackupError::Other(anyhow!(
+                    "invalid state_store from metadata snapshot: {}",
+                    storage_url_from_snapshot
+                ))
+            })
+    }
+
+    fn storage_directory(&self) -> BackupResult<String> {
+        Itertools::exactly_one(self.system_parameters.iter().filter_map(|m| {
+            if m.name == "data_directory" {
+                return Some(m.value.clone());
+            }
+            None
+        }))
+        .map_err(|_| BackupError::Other(anyhow!("expect data_directory")))
+    }
+
+    fn table_change_log_object_ids(&self) -> HashSet<HummockRawObjectId> {
+        self.hummock_table_change_logs
+            .iter()
+            .flat_map(|m| {
+                // We cannot use `change_log_ssts` here because `to_table_change_log` returns an owned value, not a reference.
+                let EpochNewChangeLog {
+                    new_value,
+                    old_value,
+                    ..
+                } = to_table_change_log(m);
+                new_value
+                    .into_iter()
+                    .chain(old_value)
+                    .map(|t| t.object_id.as_raw())
+            })
+            .collect()
+    }
+}
+
+fn to_table_change_log(
+    change_log: &risingwave_meta_model::hummock_table_change_log::Model,
+) -> EpochNewChangeLog {
+    EpochNewChangeLog {
+        new_value: change_log
+            .new_value_sst
+            .to_protobuf()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        old_value: change_log
+            .old_value_sst
+            .to_protobuf()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        non_checkpoint_epochs: change_log
+            .non_checkpoint_epochs
+            .0
+            .iter()
+            .map(|e| *e as _)
+            .collect(),
+        checkpoint_epoch: change_log.checkpoint_epoch as _,
     }
 }
 

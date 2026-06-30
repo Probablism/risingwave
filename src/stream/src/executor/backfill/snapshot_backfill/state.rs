@@ -230,7 +230,7 @@ impl<S: StateStore> BackfillState<S> {
                 continue;
             };
             let progress = VnodeBackfillProgress::from_row(&progress_row, &pk_serde);
-            debug!(?vnode, ?progress, "load initial progress");
+            trace!(?vnode, ?progress, "load initial progress");
             assert!(
                 vnode_state
                     .insert(vnode, VnodeBackfillState::Committed(progress))
@@ -360,6 +360,12 @@ impl<S: StateStore> BackfillState<S> {
                     .map(VnodeBackfillState::latest_progress),
             )
         })
+    }
+
+    pub(super) fn total_row_count(&self) -> usize {
+        self.latest_progress()
+            .filter_map(|(_, progress)| progress.map(|progress| progress.row_count))
+            .sum()
     }
 
     pub(super) async fn commit(

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -274,7 +274,7 @@ macro_rules! define_unit {
 
 define_unit! {
     /// Datetime units.
-    #[allow(non_camel_case_types)]
+    #[expect(non_camel_case_types)]
     enum Unit {
         Millennium,
         Century,

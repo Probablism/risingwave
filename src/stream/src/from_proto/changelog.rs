@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,8 @@ use crate::task::ExecutorParams;
 
 pub struct ChangeLogExecutorBuilder;
 
+impl_stream_node_body!(Changelog(ChangeLogNode) => ChangeLogExecutorBuilder);
+
 impl ExecutorBuilder for ChangeLogExecutorBuilder {
     type Node = ChangeLogNode;
 
@@ -32,7 +34,23 @@ impl ExecutorBuilder for ChangeLogExecutorBuilder {
     ) -> StreamResult<Executor> {
         let [input]: [_; 1] = params.input.try_into().unwrap();
 
-        let exec = ChangeLogExecutor::new(params.actor_context, input, node.need_op);
+        let vnodes = params
+            .vnode_bitmap
+            .expect("vnodes not set for changelog executor");
+        let vnode_count = params.actor_context.vnode_count;
+        let distribution_keys = node
+            .distribution_keys
+            .iter()
+            .map(|k| *k as usize)
+            .collect::<Vec<_>>();
+        let exec = ChangeLogExecutor::new(
+            params.actor_context,
+            input,
+            node.need_op,
+            vnode_count,
+            vnodes,
+            distribution_keys,
+        );
         Ok((params.info, exec).into())
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,23 +20,25 @@ use anyhow::Context;
 use itertools::Itertools;
 use risingwave_common::acl::AclMode;
 use risingwave_common::bail_not_implemented;
-use risingwave_common::catalog::{INFORMATION_SCHEMA_SCHEMA_NAME, PG_CATALOG_SCHEMA_NAME};
-use risingwave_common::types::{DataType, MapType};
+use risingwave_common::catalog::INFORMATION_SCHEMA_SCHEMA_NAME;
+use risingwave_common::types::{DataType, MapType, StructType};
+use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_expr::aggregate::AggType;
 use risingwave_expr::window_function::WindowFuncKind;
-use risingwave_pb::user::grant_privilege::PbObject;
 use risingwave_sqlparser::ast::{
-    self, Function, FunctionArg, FunctionArgExpr, FunctionArgList, Ident, OrderByExpr, Window,
+    self, Expr as AstExpr, Function, FunctionArg, FunctionArgExpr, FunctionArgList, Ident,
+    OrderByExpr, SecretRefAsType, Statement, Window,
 };
-use risingwave_sqlparser::parser::ParserError;
+use risingwave_sqlparser::parser::Parser;
 
+use crate::binder::Binder;
 use crate::binder::bind_context::Clause;
-use crate::binder::{Binder, UdfContext};
+use crate::catalog::OwnedByUserCatalog;
 use crate::catalog::function_catalog::FunctionCatalog;
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{
-    Expr, ExprImpl, ExprType, FunctionCallWithLambda, InputRef, TableFunction, TableFunctionType,
-    UserDefinedFunction,
+    Expr, ExprImpl, ExprType, FunctionCall, FunctionCallWithLambda, InputRef, TableFunction,
+    TableFunctionType, UserDefinedFunction,
 };
 use crate::handler::privilege::ObjectCheckItem;
 
@@ -60,12 +62,6 @@ pub(super) fn is_sys_function_without_args(ident: &Ident) -> bool {
         .iter()
         .any(|e| ident.real_value().as_str() == *e && ident.quote_style().is_none())
 }
-
-/// The global max calling depth for the global counter in `udf_context`
-/// To reduce the chance that the current running rw thread
-/// be killed by os, the current allowance depth of calling
-/// stack is set to `16`.
-const SQL_UDF_MAX_CALLING_DEPTH: u32 = 16;
 
 macro_rules! reject_syntax {
     ($pred:expr, $msg:expr) => {
@@ -99,11 +95,7 @@ impl Binder {
             [name] => (None, name.real_value()),
             [schema, name] => {
                 let schema_name = schema.real_value();
-                let func_name = if schema_name == PG_CATALOG_SCHEMA_NAME {
-                    // pg_catalog is always effectively part of the search path, so we can always bind the function.
-                    // Ref: https://www.postgresql.org/docs/current/ddl-schemas.html#DDL-SCHEMAS-CATALOG
-                    name.real_value()
-                } else if schema_name == INFORMATION_SCHEMA_SCHEMA_NAME {
+                let func_name = if schema_name == INFORMATION_SCHEMA_SCHEMA_NAME {
                     // definition of information_schema: https://github.com/postgres/postgres/blob/e0b2eed047df9045664da6f724cb42c10f8b12f0/src/backend/catalog/information_schema.sql
                     //
                     // FIXME: handle schema correctly, so that the functions are hidden if the schema is not in the search path.
@@ -117,12 +109,22 @@ impl Binder {
                     }
                     function_name
                 } else {
-                    bail_not_implemented!(
-                        issue = 12422,
-                        "Unsupported function name under schema: {}",
-                        schema_name
-                    );
+                    name.real_value()
                 };
+                (Some(schema_name), func_name)
+            }
+            [database, schema, name] => {
+                // Support database.schema.function qualified names when database matches current database
+                let database_name = database.real_value();
+                if database_name != self.db_name {
+                    return Err(ErrorCode::BindError(format!(
+                        "Cross-database function call is not supported: {}",
+                        name
+                    ))
+                    .into());
+                }
+                let schema_name = schema.real_value();
+                let func_name = name.real_value();
                 (Some(schema_name), func_name)
             }
             _ => bail_not_implemented!(issue = 112, "qualified function {}", name),
@@ -150,14 +152,54 @@ impl Binder {
             );
         }
 
-        let mut args: Vec<_> = arg_list
+        // Bind function arguments. Secret references are bound as ExprImpl::SecretRef first,
+        // and then restricted to UDF calls below.
+        let has_secret_ref_arg = arg_list.args.iter().any(|arg| {
+            matches!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::SecretRef(_))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::SecretRef(_),
+                        ..
+                    }
+            )
+        });
+
+        // Return a clear usage error before secret lookup when there is no UDF candidate by name.
+        // This avoids leaking "not found" for secret refs used in clearly invalid contexts.
+        if has_secret_ref_arg {
+            let has_udf_candidate = self
+                .catalog
+                .get_functions_by_name(
+                    &self.db_name,
+                    self.bind_schema_path(schema_name.as_deref()),
+                    &func_name,
+                )
+                .map(|(funcs, _)| !funcs.is_empty())
+                .unwrap_or(false);
+            if !has_udf_candidate {
+                return Err(ErrorCode::InvalidInputSyntax(
+                    "secret reference is only allowed in user-defined function arguments"
+                        .to_owned(),
+                )
+                .into());
+            }
+        }
+
+        let bind_arg = if func_name.eq_ignore_ascii_case("jsonb_agg") {
+            Self::bind_jsonb_agg_arg
+        } else {
+            Self::bind_function_arg
+        };
+        let mut args: Vec<ExprImpl> = arg_list
             .args
             .iter()
-            .map(|arg| self.bind_function_arg(arg))
+            .map(|arg| bind_arg(self, arg))
             .flatten_ok()
             .try_collect()?;
 
         let mut referred_udfs = HashSet::new();
+        let mut is_udf_call = false;
 
         let wrapped_agg_type = if *scalar_as_agg {
             // Let's firstly try to apply the `AGGREGATE:` prefix.
@@ -165,9 +207,7 @@ impl Binder {
             let mut array_args = args
                 .iter()
                 .enumerate()
-                .map(|(i, expr)| {
-                    InputRef::new(i, DataType::List(Box::new(expr.return_type()))).into()
-                })
+                .map(|(i, expr)| InputRef::new(i, DataType::list(expr.return_type())).into())
                 .collect_vec();
             let schema_path = self.bind_schema_path(schema_name.as_deref());
             let scalar_func_expr = if let Ok((func, _)) = self.catalog.get_function_by_name_inputs(
@@ -178,13 +218,9 @@ impl Binder {
             ) {
                 // record the dependency upon the UDF
                 referred_udfs.insert(func.id);
+                is_udf_call = true;
                 self.check_privilege(
-                    ObjectCheckItem::new(
-                        func.owner,
-                        AclMode::Execute,
-                        func.name.clone(),
-                        PbObject::FunctionId(func.id.function_id()),
-                    ),
+                    ObjectCheckItem::new(func.owner, AclMode::Execute, func.name.clone(), func.id),
                     self.database_id,
                 )?;
 
@@ -204,8 +240,20 @@ impl Binder {
                 self.bind_builtin_scalar_function(&func_name, array_args, arg_list.variadic)?
             };
 
+            // `AggType::WrapScalar` requires the inner expression to be convertible to `ExprNode`
+            // and directly executable. If there's any subquery in the expression, this will fail.
+            let expr_node = match scalar_func_expr.try_to_expr_proto() {
+                Ok(expr_node) => expr_node,
+                Err(e) => {
+                    return Err(ErrorCode::InvalidInputSyntax(format!(
+                        "function {func_name} cannot be used after `AGGREGATE:`: {e}",
+                    ))
+                    .into());
+                }
+            };
+
             // now this is either an aggregate/window function call
-            Some(AggType::WrapScalar(scalar_func_expr.to_expr_proto()))
+            Some(AggType::WrapScalar(expr_node))
         } else {
             None
         };
@@ -220,19 +268,22 @@ impl Binder {
             ) {
             // record the dependency upon the UDF
             referred_udfs.insert(func.id);
+            is_udf_call = true;
             self.check_privilege(
-                ObjectCheckItem::new(
-                    func.owner,
-                    AclMode::Execute,
-                    func.name.clone(),
-                    PbObject::FunctionId(func.id.function_id()),
-                ),
+                ObjectCheckItem::new(func.owner, AclMode::Execute, func.name.clone(), func.id),
                 self.database_id,
             )?;
             Some(func.clone())
         } else {
             None
         };
+
+        if has_secret_ref_arg && !is_udf_call {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "secret reference is only allowed in user-defined function arguments".to_owned(),
+            )
+            .into());
+        }
 
         self.included_udfs.extend(referred_udfs);
 
@@ -384,6 +435,16 @@ impl Binder {
                 self.ensure_table_function_allowed()?;
                 return Ok(TableFunction::new_internal_source_backfill_progress().into());
             }
+            // `internal_get_channel_delta_stats` table function
+            if func_name.eq("internal_get_channel_delta_stats") {
+                reject_syntax!(
+                    arg_list.variadic,
+                    "`VARIADIC` is not allowed in table function call"
+                );
+                self.ensure_table_function_allowed()?;
+
+                return Ok(TableFunction::new_internal_get_channel_delta_stats(args).into());
+            }
             // UDTF
             if let Some(ref udf) = udf
                 && udf.kind.is_table()
@@ -484,7 +545,7 @@ impl Binder {
         })?;
 
         let inner_ty = match bound_array.return_type() {
-            DataType::List(ty) => *ty,
+            DataType::List(ty) => ty.into_elem(),
             real_type => return Err(ErrorCode::BindError(format!(
                 "The `array` argument for `array_transform` should be an array, but {} were got",
                 real_type
@@ -515,7 +576,7 @@ impl Binder {
         let bound_lambda = self.bind_unary_lambda_function(inner_ty, lambda_arg, *lambda_body)?;
 
         let lambda_ret_type = bound_lambda.return_type();
-        let transform_ret_type = DataType::List(Box::new(lambda_ret_type));
+        let transform_ret_type = DataType::list(lambda_ret_type);
 
         Ok(ExprImpl::FunctionCallWithLambda(Box::new(
             FunctionCallWithLambda::new_unchecked(
@@ -657,85 +718,87 @@ impl Binder {
         Ok(())
     }
 
+    /// A common utility function to extract sql udf expression out from the input `ast`.
+    pub(crate) fn extract_udf_expr(ast: Vec<Statement>) -> Result<AstExpr> {
+        if ast.len() != 1 {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "the query for sql udf should contain only one statement".to_owned(),
+            )
+            .into());
+        }
+
+        // Extract the expression out
+        let Statement::Query(query) = ast.into_iter().next().unwrap() else {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "invalid function definition, please recheck the syntax".to_owned(),
+            )
+            .into());
+        };
+
+        if let Some(expr) = query.as_single_select_item() {
+            // Inline SQL UDF.
+            Ok(expr.clone())
+        } else {
+            // Subquery SQL UDF.
+            Ok(AstExpr::Subquery(query))
+        }
+    }
+
+    pub fn bind_sql_udf_inner(
+        &mut self,
+        body: &str,
+        arg_names: &[String],
+        args: Vec<ExprImpl>,
+    ) -> Result<ExprImpl> {
+        // This represents the current user defined function is `language sql`
+        let ast = Parser::parse_sql(body)?;
+
+        // Stash the current arguments.
+        // For subquery SQL UDF, as we always push a new context, there should be no arguments to stash.
+        // For inline SQL UDF, we need to stash the arguments in case of nesting.
+        let stashed_arguments = self.context.sql_udf_arguments.take();
+
+        // The actual inline logic for sql udf.
+        let mut arguments = HashMap::new();
+        for (i, arg) in args.into_iter().enumerate() {
+            if arg_names[i].is_empty() {
+                // unnamed argument, use `$1`, `$2` as the name
+                arguments.insert(format!("${}", i + 1), arg);
+            } else {
+                // named argument
+                arguments.insert(arg_names[i].clone(), arg);
+            }
+        }
+        self.context.sql_udf_arguments = Some(arguments);
+
+        let Ok(expr) = Self::extract_udf_expr(ast) else {
+            return Err(ErrorCode::InvalidInputSyntax(
+                "failed to parse the input query and extract the udf expression, \
+                please recheck the syntax"
+                    .to_owned(),
+            )
+            .into());
+        };
+
+        let bind_result = self.bind_expr(&expr);
+        // Restore arguments information for subsequent binding.
+        self.context.sql_udf_arguments = stashed_arguments;
+
+        bind_result
+    }
+
     fn bind_sql_udf(
         &mut self,
         func: Arc<FunctionCatalog>,
         args: Vec<ExprImpl>,
     ) -> Result<ExprImpl> {
-        if func.body.is_none() {
+        let Some(body) = &func.body else {
             return Err(
                 ErrorCode::InvalidInputSyntax("`body` must exist for sql udf".to_owned()).into(),
             );
-        }
+        };
 
-        // This represents the current user defined function is `language sql`
-        let parse_result =
-            risingwave_sqlparser::parser::Parser::parse_sql(func.body.as_ref().unwrap().as_str());
-        if let Err(ParserError::ParserError(err)) | Err(ParserError::TokenizerError(err)) =
-            parse_result
-        {
-            // Here we just return the original parse error message
-            return Err(ErrorCode::InvalidInputSyntax(err).into());
-        }
-
-        debug_assert!(parse_result.is_ok());
-
-        // We can safely unwrap here
-        let ast = parse_result.unwrap();
-
-        // Stash the current `udf_context`
-        // Note that the `udf_context` may be empty,
-        // if the current binding is the root (top-most) sql udf.
-        // In this case the empty context will be stashed
-        // and restored later, no need to maintain other flags.
-        let stashed_udf_context = self.udf_context.get_context();
-
-        // The actual inline logic for sql udf
-        // Note that we will always create new udf context for each sql udf
-        let mut udf_context = HashMap::new();
-        for (i, arg) in args.into_iter().enumerate() {
-            if func.arg_names[i].is_empty() {
-                // unnamed argument, use `$1`, `$2` as the name
-                udf_context.insert(format!("${}", i + 1), arg);
-            } else {
-                // named argument
-                udf_context.insert(func.arg_names[i].clone(), arg);
-            }
-        }
-        self.udf_context.update_context(udf_context);
-
-        // Check for potential recursive calling
-        if self.udf_context.global_count() >= SQL_UDF_MAX_CALLING_DEPTH {
-            return Err(ErrorCode::BindError(format!(
-                "function {} calling stack depth limit exceeded",
-                func.name
-            ))
-            .into());
-        } else {
-            // Update the status for the global counter
-            self.udf_context.incr_global_count();
-        }
-
-        if let Ok(expr) = UdfContext::extract_udf_expression(ast) {
-            let bind_result = self.bind_expr(&expr);
-
-            // We should properly decrement global count after a successful binding
-            // Since the subsequent probe operation in `bind_column` or
-            // `bind_parameter` relies on global counting
-            self.udf_context.decr_global_count();
-
-            // Restore context information for subsequent binding
-            self.udf_context.update_context(stashed_udf_context);
-
-            return bind_result;
-        }
-
-        Err(ErrorCode::InvalidInputSyntax(
-            "failed to parse the input query and extract the udf expression,
-                please recheck the syntax"
-                .to_owned(),
-        )
-        .into())
+        self.bind_sql_udf_inner(body, &func.arg_names, args)
     }
 
     pub(in crate::binder) fn bind_function_expr_arg(
@@ -751,6 +814,42 @@ impl Binder {
             .into()),
             FunctionArgExpr::Wildcard(None) => Ok(vec![]),
             FunctionArgExpr::Wildcard(Some(_)) => unreachable!(),
+            FunctionArgExpr::SecretRef(secret_ref_value) => {
+                let (schema_name, secret_name) = Binder::resolve_schema_qualified_name(
+                    &self.db_name,
+                    &secret_ref_value.secret_name,
+                )?;
+                let schema_path = self.bind_schema_path(schema_name.as_deref());
+                let (secret_catalog, _) =
+                    self.catalog
+                        .get_secret_by_name(&self.db_name, schema_path, &secret_name)?;
+
+                self.check_privilege(
+                    ObjectCheckItem::new(
+                        secret_catalog.owner(),
+                        AclMode::Usage,
+                        secret_catalog.name.clone(),
+                        secret_catalog.id,
+                    ),
+                    self.database_id,
+                )?;
+
+                self.included_secrets.insert(secret_catalog.id);
+
+                let ref_as = match secret_ref_value.ref_as {
+                    SecretRefAsType::Text => risingwave_pb::secret::secret_ref::RefAsType::Text,
+                    SecretRefAsType::File => risingwave_pb::secret::secret_ref::RefAsType::File,
+                };
+
+                Ok(vec![
+                    crate::expr::SecretRef {
+                        secret_id: secret_catalog.id,
+                        ref_as,
+                        secret_name: secret_catalog.name.clone(),
+                    }
+                    .into(),
+                ])
+            }
         }
     }
 
@@ -760,7 +859,60 @@ impl Binder {
     ) -> Result<Vec<ExprImpl>> {
         match arg {
             FunctionArg::Unnamed(expr) => self.bind_function_expr_arg(expr),
-            FunctionArg::Named { .. } => todo!(),
+            FunctionArg::Named { .. } => Err(ErrorCode::InvalidInputSyntax(
+                "named function arguments are not supported yet".to_owned(),
+            )
+            .into()),
         }
+    }
+
+    fn bind_jsonb_agg_arg(&mut self, arg: &FunctionArg) -> Result<Vec<ExprImpl>> {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(prefix, except)) => {
+                let relation_name = prefix.to_string();
+                let (schema_name, table_name) =
+                    Binder::resolve_schema_qualified_name(&self.db_name, prefix)?;
+                let except_indices = self.generate_except_indices(except.as_deref())?;
+                let (begin, end) = self
+                    .context
+                    .range_of
+                    .get(&(schema_name, table_name))
+                    .ok_or_else(|| {
+                        ErrorCode::ItemNotFound(format!("relation \"{}\"", relation_name))
+                    })?;
+                let (exprs, names) = Self::iter_bound_columns(
+                    self.context.columns[*begin..*end]
+                        .iter()
+                        .filter(|c| !c.is_hidden && !except_indices.contains(&c.index)),
+                );
+                self.wrap_wildcard_exprs_as_named_row(exprs, names)
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::ExprQualifiedWildcard(expr, prefix)) => {
+                let (exprs, names) = self.bind_wildcard_field_column(expr, prefix)?;
+                self.wrap_wildcard_exprs_as_named_row(exprs, names)
+            }
+            _ => self.bind_function_arg(arg),
+        }
+    }
+
+    fn wrap_wildcard_exprs_as_named_row(
+        &self,
+        exprs: Vec<ExprImpl>,
+        names: Vec<Option<String>>,
+    ) -> Result<Vec<ExprImpl>> {
+        let return_type =
+            DataType::Struct(StructType::new(
+                names.into_iter().zip_eq_fast(exprs.iter()).enumerate().map(
+                    |(idx, (name, expr))| {
+                        (
+                            name.unwrap_or_else(|| format!("f{}", idx + 1)),
+                            expr.return_type(),
+                        )
+                    },
+                ),
+            ));
+        Ok(vec![
+            FunctionCall::new_unchecked(ExprType::Row, exprs, return_type).into(),
+        ])
     }
 }

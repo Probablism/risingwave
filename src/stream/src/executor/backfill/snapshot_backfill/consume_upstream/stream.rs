@@ -14,6 +14,7 @@
 
 mod upstream_table_ext {
     use std::collections::HashMap;
+    use std::time::Duration;
 
     use futures::future::{BoxFuture, try_join_all};
     use futures::{TryFutureExt, TryStreamExt};
@@ -40,13 +41,14 @@ mod upstream_table_ext {
         snapshot_epoch: u64,
         rate_limit: RateLimit,
         chunk_size: usize,
+        rebuild_interval: Duration,
         vnode_progresses: HashMap<VirtualNode, (Option<OwnedRow>, usize)>,
     ) -> UpstreamTableSnapshotStreamFuture<'_, T> {
         Box::pin(async move {
             let streams = try_join_all(vnode_progresses.into_iter().map(
                 |(vnode, (start_pk, row_count))| {
                     upstream_table
-                        .snapshot_stream(vnode, snapshot_epoch, start_pk)
+                        .snapshot_stream(vnode, snapshot_epoch, start_pk, rebuild_interval)
                         .map_ok(move |stream| {
                             (vnode, stream.map_ok(ChangeLogRow::Insert), row_count)
                         })
@@ -104,17 +106,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::mem::take;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use risingwave_common::array::StreamChunk;
 use risingwave_common::hash::VirtualNode;
 use risingwave_common::row::OwnedRow;
 use risingwave_common_rate_limit::RateLimit;
+use risingwave_storage::error::ErrorKind as StorageErrorKind;
+use risingwave_storage::hummock::HummockErrorInner;
+use thiserror_ext::AsReport;
 use upstream_table_ext::*;
 
 use crate::executor::backfill::snapshot_backfill::consume_upstream::upstream_table_trait::UpstreamTable;
 use crate::executor::backfill::snapshot_backfill::state::{
     EpochBackfillProgress, VnodeBackfillProgress,
 };
+use crate::executor::error::ErrorKind as StreamExecutorErrorKind;
 use crate::executor::prelude::{Stream, StreamExt};
 use crate::executor::{StreamExecutorError, StreamExecutorResult};
 
@@ -144,7 +151,31 @@ enum ConsumeUpstreamStreamState<'a, T: UpstreamTable> {
         future: NextEpochFuture<'a>,
         prev_epoch_finished_vnodes: Option<(u64, HashMap<VirtualNode, usize>)>,
     },
+    StoppedOnRetentionMiss,
     Err,
+}
+
+fn is_retention_or_snapshot_expired_error(error: &StreamExecutorError) -> bool {
+    let StreamExecutorErrorKind::Storage(storage_error) = error.inner() else {
+        return false;
+    };
+    let StorageErrorKind::Hummock(hummock_error) = storage_error.inner() else {
+        return false;
+    };
+
+    matches!(
+        hummock_error.inner(),
+        HummockErrorInner::ChangeLogRetentionMiss { .. }
+            | HummockErrorInner::TimeTravelVersionExpired { .. }
+            | HummockErrorInner::CommittedEpochMismatch { .. }
+    )
+}
+
+fn log_retention_or_snapshot_expired(error: &StreamExecutorError) {
+    tracing::warn!(
+        error = %error.as_report(),
+        "stop consuming cross-database upstream because upstream retention or snapshot availability was exceeded"
+    );
 }
 
 pub(super) struct ConsumeUpstreamStream<'a, T: UpstreamTable> {
@@ -169,6 +200,7 @@ impl<T: UpstreamTable> ConsumeUpstreamStream<'_, T> {
             ConsumeUpstreamStreamState::ResolvingNextEpoch { .. }
             | ConsumeUpstreamStreamState::CreatingChangeLogStream { .. }
             | ConsumeUpstreamStreamState::CreatingSnapshotStream { .. } => None,
+            ConsumeUpstreamStreamState::StoppedOnRetentionMiss => None,
             ConsumeUpstreamStreamState::Err => {
                 unreachable!("should not be accessed on Err")
             }
@@ -219,6 +251,7 @@ impl<T: UpstreamTable> ConsumeUpstreamStream<'_, T> {
                     }
                 }
             }
+            ConsumeUpstreamStreamState::StoppedOnRetentionMiss => {}
             ConsumeUpstreamStreamState::Err => {
                 unreachable!("should not be accessed on Err")
             }
@@ -382,14 +415,27 @@ impl<T: UpstreamTable> Stream for ConsumeUpstreamStream<'_, T> {
                         };
                         continue;
                     }
+                    ConsumeUpstreamStreamState::StoppedOnRetentionMiss => {
+                        return Poll::Pending;
+                    }
                     ConsumeUpstreamStreamState::Err => {
                         unreachable!("should not be accessed on Err")
                     }
                 }
             }
         };
-        self.state = ConsumeUpstreamStreamState::Err;
-        Poll::Ready(Some(result.map(|unreachable| unreachable)))
+        match result {
+            Err(error) if is_retention_or_snapshot_expired_error(&error) => {
+                log_retention_or_snapshot_expired(&error);
+                self.state = ConsumeUpstreamStreamState::StoppedOnRetentionMiss;
+                Poll::Pending
+            }
+            Err(error) => {
+                self.state = ConsumeUpstreamStreamState::Err;
+                Poll::Ready(Some(Err(error)))
+            }
+            Ok(unreachable) => match unreachable {},
+        }
     }
 }
 
@@ -400,6 +446,7 @@ impl<'a, T: UpstreamTable> ConsumeUpstreamStream<'a, T> {
         snapshot_epoch: u64,
         chunk_size: usize,
         rate_limit: RateLimit,
+        snapshot_rebuild_interval: Duration,
     ) -> Self {
         let mut ongoing_snapshot_epoch_vnodes = HashMap::new();
         let mut finished_snapshot_epoch_vnodes = HashMap::new();
@@ -455,6 +502,7 @@ impl<'a, T: UpstreamTable> ConsumeUpstreamStream<'a, T> {
                             snapshot_epoch,
                             rate_limit,
                             chunk_size,
+                            snapshot_rebuild_interval,
                             ongoing_snapshot_epoch_vnodes,
                         ),
                         snapshot_epoch,
@@ -524,5 +572,51 @@ impl<'a, T: UpstreamTable> ConsumeUpstreamStream<'a, T> {
             chunk_size,
             rate_limit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::catalog::TableId;
+    use risingwave_storage::hummock::HummockError;
+
+    use super::*;
+
+    fn stream_error_from_hummock(error: HummockError) -> StreamExecutorError {
+        let storage_error: risingwave_storage::error::StorageError = error.into();
+        storage_error.into()
+    }
+
+    #[test]
+    fn test_change_log_retention_miss_error() {
+        let retention_miss = stream_error_from_hummock(HummockError::change_log_retention_miss(
+            TableId::new(233),
+            10678350547714048,
+        ));
+        assert!(is_retention_or_snapshot_expired_error(&retention_miss));
+
+        let missing_time_travel_version = stream_error_from_hummock(
+            HummockError::time_travel_version_expired(TableId::new(233), 10678350547714048),
+        );
+        assert!(is_retention_or_snapshot_expired_error(
+            &missing_time_travel_version
+        ));
+
+        let committed_epoch_mismatch =
+            stream_error_from_hummock(HummockError::committed_epoch_mismatch(
+                TableId::new(233),
+                10682740646084608,
+                10678350547714048,
+            ));
+        assert!(is_retention_or_snapshot_expired_error(
+            &committed_epoch_mismatch
+        ));
+
+        let dropped_table =
+            stream_error_from_hummock(HummockError::next_epoch("table 233 has been dropped"));
+        assert!(!is_retention_or_snapshot_expired_error(&dropped_table));
+
+        let other_error = StreamExecutorError::from(anyhow::anyhow!("other error"));
+        assert!(!is_retention_or_snapshot_expired_error(&other_error));
     }
 }

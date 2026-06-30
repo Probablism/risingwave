@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -66,8 +66,7 @@ mod old_json_parser {
             })
         }
 
-        #[allow(clippy::unused_async)]
-        pub async fn parse_inner(
+        pub fn parse_inner(
             &self,
             mut payload: Vec<u8>,
             mut writer: SourceStreamChunkRowWriter<'_>,
@@ -170,7 +169,7 @@ fn bench_plain_parser_and_json_parser(c: &mut Criterion) {
                 );
                 for record in records {
                     let writer = builder.row_writer();
-                    parser.parse_inner(record, writer).await.unwrap();
+                    parser.parse_inner(record, writer).unwrap();
                 }
             },
             BatchSize::SmallInput,

@@ -32,12 +32,18 @@ rw-dynamic-link = ["workspace-config/rw-dynamic-link"]
 openssl-vendored = ["workspace-config/openssl-vendored"]
 udf = ["risingwave_expr_impl/udf"]
 fips = ["workspace-config/fips"]
-all-connectors = ["risingwave_connector/all-sinks", "risingwave_connector/all-sources"]
+all-connectors = [
+    "risingwave_connector/all-sinks",
+    "risingwave_connector/all-sources",
+    "risingwave_compute/all-sources",
+    "risingwave_frontend/all-sources",
+]
+datafusion = ["risingwave_frontend/datafusion"]
 
 [dependencies]
 clap = { workspace = true }
-console = "0.15"
-const-str = "0.6"
+console = "0.16"
+const-str = "1.1"
 home = "0.5"
 risingwave_batch_executors = { workspace = true }
 risingwave_cmd = { workspace = true }
@@ -49,23 +55,16 @@ risingwave_connector = { workspace = true }
 risingwave_ctl = { workspace = true }
 risingwave_expr_impl = { workspace = true }
 risingwave_frontend = { workspace = true }
+risingwave_jni_core = { workspace = true }
 risingwave_meta_node = { workspace = true }
 risingwave_rt = { workspace = true }
 shell-words = "1.1.0"
-strum = "0.27"
-strum_macros = "0.27"
+strum = "0.28"
+strum_macros = "0.28"
 tikv-jemallocator = { workspace = true, features = [
     "unprefixed_malloc_on_supported_platforms",
 ] }
-tokio = { version = "0.2", package = "madsim-tokio", features = [
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "macros",
-    "time",
-    "signal",
-    "fs",
-] }
+tokio = { workspace = true, features = ["fs"] }
 tracing = { version = "0.1" }
 workspace-config = { path = "../utils/workspace-config" }
 workspace-hack = { path = "../workspace-hack" }

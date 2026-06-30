@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use risingwave_hummock_sdk::HummockCompactionTaskId;
+use risingwave_hummock_sdk::{CompactionGroupId, HummockCompactionTaskId};
 use risingwave_pb::hummock::compact_task;
 
 use super::{CompactionSelector, DynamicLevelSelectorCore};
@@ -26,7 +26,7 @@ use crate::hummock::compaction::{CompactionTask, create_compaction_task, create_
 
 #[derive(Default)]
 pub struct TombstoneCompactionSelector {
-    state: HashMap<u64, TombstoneReclaimPickerState>,
+    state: HashMap<CompactionGroupId, TombstoneReclaimPickerState>,
 }
 
 impl CompactionSelector for TombstoneCompactionSelector {
@@ -40,6 +40,7 @@ impl CompactionSelector for TombstoneCompactionSelector {
             levels,
             level_handlers,
             developer_config,
+            in_progress_compactions,
             ..
         } = context;
         if group.compaction_config.tombstone_reclaim_ratio == 0 {
@@ -57,6 +58,11 @@ impl CompactionSelector for TombstoneCompactionSelector {
         );
         let state = self.state.entry(group.group_id).or_default();
         let compaction_input = picker.pick_compaction(levels, level_handlers, state)?;
+        if !compaction_input.skip_target_range_conflict_check
+            && in_progress_compactions.has_conflict_with_input(&compaction_input)
+        {
+            return None;
+        }
         compaction_input.add_pending_task(task_id, level_handlers);
 
         Some(create_compaction_task(

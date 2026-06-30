@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use anyhow::anyhow;
 use futures::future::try_join_all;
 use risingwave_pb::stream_plan::{DispatcherType, MergeNode};
 
@@ -33,27 +34,26 @@ impl MergeExecutorBuilder {
         info: ExecutorInfo,
         node: &MergeNode,
         chunk_size: usize,
-    ) -> StreamResult<MergeExecutorInput> {
+    ) -> StreamResult<Option<MergeExecutorInput>> {
+        let Some(upstream_actors) = actor_context
+            .initial_upstream_actors
+            .get(&node.upstream_fragment_id)
+        else {
+            return Ok(None);
+        };
         let upstream_fragment_id = node.get_upstream_fragment_id();
 
-        let inputs: Vec<_> = try_join_all(
-            actor_context
-                .initial_upstream_actors
-                .get(&node.upstream_fragment_id)
-                .map(|actors| actors.actors.iter())
-                .into_iter()
-                .flatten()
-                .map(|upstream_actor| {
-                    new_input(
-                        &local_barrier_manager,
-                        executor_stats.clone(),
-                        actor_context.id,
-                        actor_context.fragment_id,
-                        upstream_actor,
-                        upstream_fragment_id,
-                    )
-                }),
-        )
+        let inputs: Vec<_> = try_join_all(upstream_actors.actors.iter().map(|upstream_actor| {
+            new_input(
+                &local_barrier_manager,
+                executor_stats.clone(),
+                actor_context.id,
+                actor_context.fragment_id,
+                upstream_actor,
+                upstream_fragment_id,
+                actor_context.config.clone(),
+            )
+        }))
         .await?;
 
         // If there's always only one upstream, we can use `ReceiverExecutor`. Note that it can't
@@ -68,25 +68,29 @@ impl MergeExecutorBuilder {
         };
 
         let upstreams = if always_single_input {
-            MergeExecutorUpstream::Singleton(inputs.into_iter().exactly_one().unwrap())
+            MergeExecutorUpstream::Singleton(Itertools::exactly_one(inputs.into_iter()).unwrap())
         } else {
-            MergeExecutorUpstream::Merge(MergeExecutor::new_select_receiver(
+            MergeExecutorUpstream::Merge(MergeExecutor::new_merge_upstream(
                 inputs,
                 &executor_stats,
                 &actor_context,
+                chunk_size,
+                info.schema.clone(),
             ))
         };
-        Ok(MergeExecutorInput::new(
+
+        Ok(Some(MergeExecutorInput::new(
             upstreams,
             actor_context,
             upstream_fragment_id,
             local_barrier_manager,
             executor_stats,
             info,
-            chunk_size,
-        ))
+        )))
     }
 }
+
+impl_stream_node_body!(Merge(MergeNode) => MergeExecutorBuilder);
 
 impl ExecutorBuilder for MergeExecutorBuilder {
     type Node = MergeNode;
@@ -96,18 +100,25 @@ impl ExecutorBuilder for MergeExecutorBuilder {
         node: &Self::Node,
         _store: impl StateStore,
     ) -> StreamResult<Executor> {
-        let barrier_rx = params
-            .local_barrier_manager
-            .subscribe_barrier(params.actor_context.id);
+        let actor_id = params.actor_context.id;
+        let fragment_id = params.actor_context.fragment_id;
+        let barrier_rx = params.local_barrier_manager.subscribe_barrier(actor_id);
         Ok(Self::new_input(
             params.local_barrier_manager,
             params.executor_stats,
             params.actor_context,
             params.info,
             node,
-            params.env.config().developer.chunk_size,
+            params.config.developer.chunk_size,
         )
         .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "no upstream actors found for actor {} in fragment {}",
+                actor_id,
+                fragment_id
+            )
+        })?
         .into_executor(barrier_rx))
     }
 }

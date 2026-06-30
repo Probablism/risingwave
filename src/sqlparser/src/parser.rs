@@ -12,15 +12,7 @@
 
 //! SQL Parser
 
-#[cfg(not(feature = "std"))]
-use alloc::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
-use core::fmt;
+use std::fmt;
 
 use ddl::WebhookSourceInfo;
 use itertools::Itertools;
@@ -107,11 +99,10 @@ pub enum IsLateral {
 
 use IsLateral::*;
 
-use crate::ast::ddl::AlterFragmentOperation;
+use crate::ast::ddl::{AlterCompactionGroupOperation, AlterFragmentOperation};
 
 pub type IncludeOption = Vec<IncludeOptionItem>;
 
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Eq, Clone, Debug, PartialEq, Hash)]
 pub struct IncludeOptionItem {
     pub column_type: Ident,
@@ -168,7 +159,6 @@ impl fmt::Display for ParserError {
     }
 }
 
-#[cfg(feature = "std")]
 impl std::error::Error for ParserError {}
 
 type ColumnsDefTuple = (
@@ -241,18 +231,19 @@ impl Parser<'_> {
 
     /// Parse exactly one statement from a string.
     pub fn parse_exactly_one(sql: &str) -> Result<Statement, ParserError> {
-        Parser::parse_sql(sql)
-            .map_err(|e| {
-                ParserError::ParserError(format!("failed to parse definition sql: {}", e))
-            })?
-            .into_iter()
-            .exactly_one()
-            .map_err(|e| {
-                ParserError::ParserError(format!(
-                    "expecting exactly one statement in definition: {}",
-                    e
-                ))
-            })
+        Itertools::exactly_one(
+            Parser::parse_sql(sql)
+                .map_err(|e| {
+                    ParserError::ParserError(format!("failed to parse definition sql: {}", e))
+                })?
+                .into_iter(),
+        )
+        .map_err(|e| {
+            ParserError::ParserError(format!(
+                "expecting exactly one statement in definition: {}",
+                e
+            ))
+        })
     }
 
     /// Parse object name from a string.
@@ -354,7 +345,8 @@ impl Parser<'_> {
                 Keyword::PREPARE => Ok(self.parse_prepare()?),
                 Keyword::COMMENT => Ok(self.parse_comment()?),
                 Keyword::FLUSH => Ok(Statement::Flush),
-                Keyword::WAIT => Ok(Statement::Wait),
+                Keyword::WAIT => Ok(self.parse_wait()?),
+                Keyword::BACKUP => Ok(Statement::Backup),
                 Keyword::RECOVER => Ok(Statement::Recover),
                 Keyword::USE => Ok(self.parse_use()?),
                 Keyword::VACUUM => Ok(self.parse_vacuum()?),
@@ -387,9 +379,10 @@ impl Parser<'_> {
     }
 
     pub fn parse_vacuum(&mut self) -> ModalResult<Statement> {
+        let full = self.parse_keyword(Keyword::FULL);
         let object_name = self.parse_object_name()?;
 
-        Ok(Statement::Vacuum { object_name })
+        Ok(Statement::Vacuum { object_name, full })
     }
 
     /// Tries to parse a wildcard expression. If it is not a wildcard, parses an expression.
@@ -868,7 +861,7 @@ impl Parser<'_> {
             self.expect_keywords(&[Keyword::ORDER, Keyword::BY])?;
             let order_by = self.parse_order_by_expr()?;
             self.expect_token(&Token::RParen)?;
-            Some(Box::new(order_by.clone()))
+            Some(Box::new(order_by))
         } else {
             None
         };
@@ -1867,7 +1860,7 @@ impl Parser<'_> {
         if self.parse_keyword(expected) {
             Ok(())
         } else {
-            self.expected(format!("{:?}", &expected).as_str())
+            self.expected(format!("{:?}", expected).as_str())
         }
     }
 
@@ -2412,9 +2405,7 @@ impl Parser<'_> {
     }
 
     pub fn parse_with_properties(&mut self) -> ModalResult<Vec<SqlOption>> {
-        Ok(self
-            .parse_options_with_preceding_keyword(Keyword::WITH)?
-            .to_vec())
+        self.parse_options_with_preceding_keyword(Keyword::WITH)
     }
 
     pub fn parse_discard(&mut self) -> ModalResult<Statement> {
@@ -2492,6 +2483,12 @@ impl Parser<'_> {
         let index_name = self.parse_object_name()?;
         self.expect_keyword(Keyword::ON)?;
         let table_name = self.parse_object_name()?;
+        let method = if self.parse_keyword(Keyword::USING) {
+            let method = self.parse_identifier()?;
+            Some(method)
+        } else {
+            None
+        };
         self.expect_token(&Token::LParen)?;
         let columns = self.parse_comma_separated(Parser::parse_order_by_expr)?;
         self.expect_token(&Token::RParen)?;
@@ -2507,25 +2504,30 @@ impl Parser<'_> {
             distributed_by = self.parse_comma_separated(Parser::parse_expr)?;
             self.expect_token(&Token::RParen)?;
         }
+        let with_properties = WithProperties(self.parse_with_properties()?);
+
         Ok(Statement::CreateIndex {
             name: index_name,
             table_name,
+            method,
             columns,
             include,
             distributed_by,
             unique,
             if_not_exists,
+            with_properties,
         })
     }
 
-    pub fn parse_with_version_column(&mut self) -> ModalResult<Option<Ident>> {
+    pub fn parse_with_version_columns(&mut self) -> ModalResult<Vec<Ident>> {
         if self.parse_keywords(&[Keyword::WITH, Keyword::VERSION, Keyword::COLUMN]) {
             self.expect_token(&Token::LParen)?;
-            let name = self.parse_identifier_non_reserved()?;
+            let columns =
+                self.parse_comma_separated(|parser| parser.parse_identifier_non_reserved())?;
             self.expect_token(&Token::RParen)?;
-            Ok(Some(name))
+            Ok(columns)
         } else {
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 
@@ -2557,7 +2559,7 @@ impl Parser<'_> {
 
         let on_conflict = self.parse_on_conflict()?;
 
-        let with_version_column = self.parse_with_version_column()?;
+        let with_version_columns = self.parse_with_version_columns()?;
         let include_options = self.parse_include_options()?;
 
         // PostgreSQL supports `WITH ( options )`, before `AS`
@@ -2600,16 +2602,22 @@ impl Parser<'_> {
             None
         };
 
+        let webhook_wait_for_persistence = with_options
+            .iter()
+            .find(|&opt| opt.name.real_value() == WEBHOOK_WAIT_FOR_PERSISTENCE)
+            .map(|opt| opt.value.to_string().eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        let webhook_is_batched = with_options
+            .iter()
+            .find(|&opt| opt.name.real_value() == WEBHOOK_IS_BATCHED)
+            .map(|opt| opt.value.to_string().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
         let webhook_info = if self.parse_keyword(Keyword::VALIDATE) {
             if !contain_webhook {
                 parser_err!("VALIDATE is only supported for tables created with webhook source");
             }
 
-            let wait_for_persistence = with_options
-                .iter()
-                .find(|&opt| opt.name.real_value() == WEBHOOK_WAIT_FOR_PERSISTENCE)
-                .map(|opt| opt.value.to_string().eq_ignore_ascii_case("true"))
-                .unwrap_or(true);
             let secret_ref = if self.parse_keyword(Keyword::SECRET) {
                 let secret_ref = self.parse_secret_ref()?;
                 if secret_ref.ref_as == SecretRefAsType::File {
@@ -2623,17 +2631,18 @@ impl Parser<'_> {
             self.expect_keyword(Keyword::AS)?;
             let signature_expr = self.parse_function()?;
 
-            let is_batched = with_options
-                .iter()
-                .find(|&opt| opt.name.real_value() == WEBHOOK_IS_BATCHED)
-                .map(|opt| opt.value.to_string().eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-
             Some(WebhookSourceInfo {
                 secret_ref,
-                signature_expr,
-                wait_for_persistence,
-                is_batched,
+                signature_expr: Some(signature_expr),
+                wait_for_persistence: webhook_wait_for_persistence,
+                is_batched: webhook_is_batched,
+            })
+        } else if contain_webhook {
+            Some(WebhookSourceInfo {
+                secret_ref: None,
+                signature_expr: None,
+                wait_for_persistence: webhook_wait_for_persistence,
+                is_batched: webhook_is_batched,
             })
         } else {
             None
@@ -2666,7 +2675,7 @@ impl Parser<'_> {
             source_watermarks,
             append_only,
             on_conflict,
-            with_version_column,
+            with_version_columns,
             query,
             cdc_table_info,
             include_column_options: include_options,
@@ -2744,7 +2753,7 @@ impl Parser<'_> {
                 if wildcard_idx.is_none() {
                     wildcard_idx = Some(columns.len());
                 } else {
-                    parser_err!("At most 1 wildcard is allowed in source definetion");
+                    parser_err!("At most 1 wildcard is allowed in source definition");
                 }
             } else if let Some(constraint) = self.parse_optional_table_constraint()? {
                 constraints.push(constraint);
@@ -2908,7 +2917,12 @@ impl Parser<'_> {
             let column = self.parse_identifier_non_reserved()?;
             self.expect_keyword(Keyword::AS)?;
             let expr = self.parse_expr()?;
-            Ok(Some(SourceWatermark { column, expr }))
+            let with_ttl = self.parse_keywords(&[Keyword::WITH, Keyword::TTL]);
+            Ok(Some(SourceWatermark {
+                column,
+                expr,
+                with_ttl,
+            }))
         } else {
             Ok(None)
         }
@@ -3047,12 +3061,49 @@ impl Parser<'_> {
     // <config_param> { TO | = } { <value> | DEFAULT }
     // <config_param> is not a keyword, but an identifier
     pub fn parse_config_param(&mut self) -> ModalResult<ConfigParam> {
+        self.parse_config_param_inner(Self::parse_set_variable)
+    }
+
+    fn parse_config_param_inner(
+        &mut self,
+        parse_value: fn(&mut Self) -> ModalResult<SetVariableValue>,
+    ) -> ModalResult<ConfigParam> {
         let param = self.parse_identifier()?;
         if !self.consume_token(&Token::Eq) && !self.parse_keyword(Keyword::TO) {
             return self.expected("'=' or 'TO' after config parameter");
         }
-        let value = self.parse_set_variable()?;
+        let value = parse_value(self)?;
         Ok(ConfigParam { param, value })
+    }
+
+    /// Parse a single-value config param.
+    ///
+    /// This differs from [`Self::parse_config_param`] in that it does **not** allow a comma-separated
+    /// list on the RHS, so it can be safely used in constructs where comma separates multiple
+    /// assignments (e.g. `... SET a = 1, b = 2`).
+    fn parse_config_param_no_list(&mut self) -> ModalResult<ConfigParam> {
+        self.parse_config_param_inner(Self::parse_set_variable_no_list)
+    }
+
+    fn parse_set_variable_no_list(&mut self) -> ModalResult<SetVariableValue> {
+        alt((
+            Keyword::DEFAULT.value(SetVariableValue::Default),
+            alt((
+                Self::ensure_parse_value.map(SetVariableValueSingle::Literal),
+                |parser: &mut Self| {
+                    let checkpoint = *parser;
+                    let ident = parser.parse_identifier()?;
+                    if ident.value == "default" {
+                        *parser = checkpoint;
+                        return parser.expected("parameter list value").map_err(|e| e.cut());
+                    }
+                    Ok(SetVariableValueSingle::Ident(ident))
+                },
+                fail.expect("parameter value"),
+            ))
+            .map(|single: SetVariableValueSingle| SetVariableValue::Single(single)),
+        ))
+        .parse_next(self)
     }
 
     pub fn parse_since(&mut self) -> ModalResult<Since> {
@@ -3140,11 +3191,13 @@ impl Parser<'_> {
             self.parse_alter_secret()
         } else if self.parse_word("FRAGMENT") {
             self.parse_alter_fragment()
+        } else if self.parse_keyword(Keyword::COMPACTION) {
+            self.parse_alter_compaction_group()
         } else if self.parse_keywords(&[Keyword::DEFAULT, Keyword::PRIVILEGES]) {
             self.parse_alter_default_privileges()
         } else {
             self.expected(
-                "DATABASE, FRAGMENT, SCHEMA, TABLE, INDEX, MATERIALIZED, VIEW, SINK, SUBSCRIPTION, SOURCE, FUNCTION, USER, SECRET or SYSTEM after ALTER"
+                "COMPACTION, DATABASE, FRAGMENT, SCHEMA, TABLE, INDEX, MATERIALIZED, VIEW, SINK, SUBSCRIPTION, SOURCE, FUNCTION, USER, SECRET or SYSTEM after ALTER"
             )
         }
     }
@@ -3164,10 +3217,40 @@ impl Parser<'_> {
                 return self.expected("TO after RENAME");
             }
         } else if self.parse_keyword(Keyword::SET) {
-            // check will be delayed to frontend
-            AlterDatabaseOperation::SetParam(self.parse_config_param()?)
+            if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER DATABASE SET RESOURCE_GROUP");
+                }
+                let value = self.parse_set_variable()?;
+                if !self.parse_keyword(Keyword::DEFERRED) {
+                    return self.expected("DEFERRED after ALTER DATABASE SET RESOURCE_GROUP");
+                }
+
+                AlterDatabaseOperation::SetResourceGroup {
+                    resource_group: Some(value),
+                    deferred: true,
+                }
+            } else {
+                // check will be delayed to frontend
+                AlterDatabaseOperation::SetParam(self.parse_config_param()?)
+            }
+        } else if self.parse_keyword(Keyword::RESET) {
+            if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                if !self.parse_keyword(Keyword::DEFERRED) {
+                    return self.expected("DEFERRED after ALTER DATABASE RESET RESOURCE_GROUP");
+                }
+
+                AlterDatabaseOperation::SetResourceGroup {
+                    resource_group: None,
+                    deferred: true,
+                }
+            } else {
+                return self.expected("RESOURCE_GROUP after RESET");
+            }
         } else {
-            return self.expected("RENAME, OWNER TO, OR SET after ALTER DATABASE");
+            return self.expected("RENAME, OWNER TO, SET, OR RESET after ALTER DATABASE");
         };
 
         Ok(Statement::AlterDatabase {
@@ -3264,15 +3347,41 @@ impl Parser<'_> {
                     parallelism: value,
                     deferred,
                 }
+            } else if self.parse_keyword(Keyword::BACKFILL_PARALLELISM) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER TABLE SET BACKFILL_PARALLELISM");
+                }
+
+                let value = self.parse_set_variable()?;
+
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterTableOperation::SetBackfillParallelism {
+                    parallelism: value,
+                    deferred,
+                }
             } else if let Some(rate_limit) = self.parse_alter_source_rate_limit(true)? {
                 AlterTableOperation::SetSourceRateLimit { rate_limit }
             } else if let Some(rate_limit) = self.parse_alter_backfill_rate_limit()? {
                 AlterTableOperation::SetBackfillRateLimit { rate_limit }
             } else if let Some(rate_limit) = self.parse_alter_dml_rate_limit()? {
                 AlterTableOperation::SetDmlRateLimit { rate_limit }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let entries = self.parse_options()?;
+                AlterTableOperation::SetConfig { entries }
             } else {
-                return self
-                    .expected("SCHEMA/PARALLELISM/SOURCE_RATE_LIMIT/DML_RATE_LIMIT after SET");
+                return self.expected(
+                    "SCHEMA/PARALLELISM/BACKFILL_PARALLELISM/SOURCE_RATE_LIMIT/DML_RATE_LIMIT/CONFIG after SET",
+                );
+            }
+        } else if self.parse_keyword(Keyword::RESET) {
+            if self.parse_keyword(Keyword::CONFIG) {
+                let keys = self.parse_parenthesized_object_name_list()?;
+                AlterTableOperation::ResetConfig { keys }
+            } else {
+                return self.expected("CONFIG after RESET");
             }
         } else if self.parse_keyword(Keyword::DROP) {
             let _ = self.parse_keyword(Keyword::COLUMN);
@@ -3285,6 +3394,22 @@ impl Parser<'_> {
                 cascade,
             }
         } else if self.parse_keyword(Keyword::ALTER) {
+            // `WATERMARK` is non-reserved; require `FOR` so `ALTER <col>` on a
+            // column named `watermark` still falls through to ALTER COLUMN.
+            if self.parse_keywords(&[Keyword::WATERMARK, Keyword::FOR]) {
+                let column_name = self.parse_identifier_non_reserved()?;
+                self.expect_keyword(Keyword::AS)?;
+                let expr = self.parse_expr()?;
+                let with_ttl = self.parse_keywords(&[Keyword::WITH, Keyword::TTL]);
+                return Ok(Statement::AlterTable {
+                    name: table_name,
+                    operation: AlterTableOperation::AlterWatermark {
+                        column_name,
+                        expr,
+                        with_ttl,
+                    },
+                });
+            }
             let _ = self.parse_keyword(Keyword::COLUMN);
             let column_name = self.parse_identifier_non_reserved()?;
 
@@ -3325,7 +3450,7 @@ impl Parser<'_> {
             }
         } else {
             return self.expected(
-                "ADD or RENAME or OWNER TO or SET or DROP or SWAP or CONNECTOR after ALTER TABLE",
+                "ADD or RENAME or OWNER TO or SET or RESET or DROP or SWAP or CONNECTOR after ALTER TABLE",
             );
         };
         Ok(Statement::AlterTable {
@@ -3415,7 +3540,7 @@ impl Parser<'_> {
                 if self.expect_keyword(Keyword::TO).is_err()
                     && self.expect_token(&Token::Eq).is_err()
                 {
-                    return self.expected("TO or = after ALTER TABLE SET PARALLELISM");
+                    return self.expected("TO or = after ALTER INDEX SET PARALLELISM");
                 }
 
                 let value = self.parse_set_variable()?;
@@ -3426,11 +3551,58 @@ impl Parser<'_> {
                     parallelism: value,
                     deferred,
                 }
+            } else if self.parse_keyword(Keyword::BACKFILL_PARALLELISM) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER INDEX SET BACKFILL_PARALLELISM");
+                }
+
+                let value = self.parse_set_variable()?;
+
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterIndexOperation::SetBackfillParallelism {
+                    parallelism: value,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER INDEX SET RESOURCE_GROUP");
+                }
+                let value = self.parse_set_variable()?;
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterIndexOperation::SetResourceGroup {
+                    resource_group: Some(value),
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let entries = self.parse_options()?;
+                AlterIndexOperation::SetConfig { entries }
             } else {
-                return self.expected("PARALLELISM after SET");
+                return self.expected(
+                    "PARALLELISM/BACKFILL_PARALLELISM/RESOURCE_GROUP or CONFIG after SET",
+                );
+            }
+        } else if self.parse_keyword(Keyword::RESET) {
+            if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterIndexOperation::SetResourceGroup {
+                    resource_group: None,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let keys = self.parse_parenthesized_object_name_list()?;
+                AlterIndexOperation::ResetConfig { keys }
+            } else {
+                return self.expected("RESOURCE_GROUP or CONFIG after RESET");
             }
         } else {
-            return self.expected("RENAME after ALTER INDEX");
+            return self.expected("RENAME, SET, or RESET after ALTER INDEX");
         };
 
         Ok(Statement::AlterIndex {
@@ -3478,7 +3650,7 @@ impl Parser<'_> {
                 if self.expect_keyword(Keyword::TO).is_err()
                     && self.expect_token(&Token::Eq).is_err()
                 {
-                    return self.expected("TO or = after ALTER TABLE SET PARALLELISM");
+                    return self.expected("TO or = after ALTER MATERIALIZED VIEW SET PARALLELISM");
                 }
 
                 let value = self.parse_set_variable()?;
@@ -3486,6 +3658,23 @@ impl Parser<'_> {
                 let deferred = self.parse_keyword(Keyword::DEFERRED);
 
                 AlterViewOperation::SetParallelism {
+                    parallelism: value,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::BACKFILL_PARALLELISM) && materialized {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected(
+                        "TO or = after ALTER MATERIALIZED VIEW SET BACKFILL_PARALLELISM",
+                    );
+                }
+
+                let value = self.parse_set_variable()?;
+
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterViewOperation::SetBackfillParallelism {
                     parallelism: value,
                     deferred,
                 }
@@ -3507,8 +3696,13 @@ impl Parser<'_> {
                 && let Some(rate_limit) = self.parse_alter_backfill_rate_limit()?
             {
                 AlterViewOperation::SetBackfillRateLimit { rate_limit }
+            } else if self.parse_keyword(Keyword::CONFIG) && materialized {
+                let entries = self.parse_options()?;
+                AlterViewOperation::SetConfig { entries }
             } else {
-                return self.expected("SCHEMA/PARALLELISM/BACKFILL_RATE_LIMIT after SET");
+                return self.expected(
+                    "SCHEMA/PARALLELISM/BACKFILL_PARALLELISM/BACKFILL_RATE_LIMIT/CONFIG after SET",
+                );
             }
         } else if self.parse_keyword(Keyword::RESET) {
             if self.parse_keyword(Keyword::RESOURCE_GROUP) && materialized {
@@ -3518,8 +3712,11 @@ impl Parser<'_> {
                     resource_group: None,
                     deferred,
                 }
+            } else if self.parse_keyword(Keyword::CONFIG) && materialized {
+                let keys = self.parse_parenthesized_object_name_list()?;
+                AlterViewOperation::ResetConfig { keys }
             } else {
-                return self.expected("RESOURCE_GROUP after RESET");
+                return self.expected("RESOURCE_GROUP or CONFIG after RESET");
             }
         } else {
             return self.expected(&format!(
@@ -3585,7 +3782,7 @@ impl Parser<'_> {
                 if self.expect_keyword(Keyword::TO).is_err()
                     && self.expect_token(&Token::Eq).is_err()
                 {
-                    return self.expected("TO or = after ALTER TABLE SET PARALLELISM");
+                    return self.expected("TO or = after ALTER SINK SET PARALLELISM");
                 }
 
                 let value = self.parse_set_variable()?;
@@ -3595,10 +3792,58 @@ impl Parser<'_> {
                     parallelism: value,
                     deferred,
                 }
+            } else if self.parse_keyword(Keyword::BACKFILL_PARALLELISM) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER SINK SET BACKFILL_PARALLELISM");
+                }
+
+                let value = self.parse_set_variable()?;
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterSinkOperation::SetBackfillParallelism {
+                    parallelism: value,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER SINK SET RESOURCE_GROUP");
+                }
+                let value = self.parse_set_variable()?;
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterSinkOperation::SetResourceGroup {
+                    resource_group: Some(value),
+                    deferred,
+                }
             } else if let Some(rate_limit) = self.parse_alter_sink_rate_limit()? {
                 AlterSinkOperation::SetSinkRateLimit { rate_limit }
+            } else if let Some(rate_limit) = self.parse_alter_backfill_rate_limit()? {
+                AlterSinkOperation::SetBackfillRateLimit { rate_limit }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let entries = self.parse_options()?;
+                AlterSinkOperation::SetConfig { entries }
             } else {
-                return self.expected("SCHEMA/PARALLELISM after SET");
+                return self.expected(
+                    "SCHEMA/PARALLELISM/BACKFILL_PARALLELISM/RESOURCE_GROUP/SINK_RATE_LIMIT/BACKFILL_RATE_LIMIT/STREAMING_ENABLE_UNALIGNED_JOIN/CONFIG after SET",
+                );
+            }
+        } else if self.parse_keyword(Keyword::RESET) {
+            if self.parse_keyword(Keyword::RESOURCE_GROUP) {
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterSinkOperation::SetResourceGroup {
+                    resource_group: None,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let keys = self.parse_parenthesized_object_name_list()?;
+                AlterSinkOperation::ResetConfig { keys }
+            } else {
+                return self.expected("RESOURCE_GROUP or CONFIG after RESET");
             }
         } else if self.parse_keywords(&[Keyword::SWAP, Keyword::WITH]) {
             let target_sink = self.parse_object_name()?;
@@ -3609,7 +3854,8 @@ impl Parser<'_> {
                 alter_props: changed_props,
             }
         } else {
-            return self.expected("RENAME or OWNER TO or SET or CONNECTOR WITH after ALTER SINK");
+            return self
+                .expected("RENAME or OWNER TO or SET or RESET or CONNECTOR WITH after ALTER SINK");
         };
 
         Ok(Statement::AlterSink {
@@ -3638,8 +3884,16 @@ impl Parser<'_> {
                 AlterSubscriptionOperation::SetSchema {
                     new_schema_name: schema_name,
                 }
+            } else if self.parse_keyword(Keyword::RETENTION) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER SUBSCRIPTION SET RETENTION");
+                }
+                let retention = self.ensure_parse_value()?;
+                AlterSubscriptionOperation::SetRetention { retention }
             } else {
-                return self.expected("SCHEMA after SET");
+                return self.expected("SCHEMA or RETENTION after SET");
             }
         } else if self.parse_keywords(&[Keyword::SWAP, Keyword::WITH]) {
             let target_subscription = self.parse_object_name()?;
@@ -3697,8 +3951,35 @@ impl Parser<'_> {
                     parallelism: value,
                     deferred,
                 }
+            } else if self.parse_keyword(Keyword::BACKFILL_PARALLELISM) {
+                if self.expect_keyword(Keyword::TO).is_err()
+                    && self.expect_token(&Token::Eq).is_err()
+                {
+                    return self.expected("TO or = after ALTER SOURCE SET BACKFILL_PARALLELISM");
+                }
+
+                let value = self.parse_set_variable()?;
+                let deferred = self.parse_keyword(Keyword::DEFERRED);
+
+                AlterSourceOperation::SetBackfillParallelism {
+                    parallelism: value,
+                    deferred,
+                }
+            } else if self.parse_keyword(Keyword::CONFIG) {
+                let entries = self.parse_options()?;
+                AlterSourceOperation::SetConfig { entries }
             } else {
-                return self.expected("SCHEMA, SOURCE_RATE_LIMIT or PARALLELISM after SET");
+                return self.expected(
+                    "SCHEMA, SOURCE_RATE_LIMIT, PARALLELISM, BACKFILL_PARALLELISM or CONFIG after SET",
+                );
+            }
+        } else if self.parse_keyword(Keyword::RESET) {
+            if self.parse_keyword(Keyword::CONFIG) {
+                let keys = self.parse_parenthesized_object_name_list()?;
+                AlterSourceOperation::ResetConfig { keys }
+            } else {
+                // RESET without CONFIG means reset CDC source offset to latest
+                AlterSourceOperation::ResetSource
             }
         } else if self.peek_nth_any_of_keywords(0, &[Keyword::FORMAT]) {
             let format_encode = self.parse_schema()?.unwrap();
@@ -3717,8 +3998,9 @@ impl Parser<'_> {
                 alter_props: with_options,
             }
         } else {
-            return self
-                .expected("RENAME, ADD COLUMN, OWNER TO, CONNECTOR or SET after ALTER SOURCE");
+            return self.expected(
+                "RENAME, ADD COLUMN, OWNER TO, CONNECTOR, SET or RESET after ALTER SOURCE",
+            );
         };
 
         Ok(Statement::AlterSource {
@@ -3739,8 +4021,13 @@ impl Parser<'_> {
             } else {
                 return self.expected("SCHEMA after SET");
             }
+        } else if self.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
+            let owner_name: Ident = self.parse_identifier()?;
+            AlterFunctionOperation::ChangeOwner {
+                new_owner_name: owner_name,
+            }
         } else {
-            return self.expected("SET after ALTER FUNCTION");
+            return self.expected("SET or OWNER TO after ALTER FUNCTION");
         };
 
         Ok(Statement::AlterFunction {
@@ -3766,8 +4053,13 @@ impl Parser<'_> {
             AlterConnectionOperation::ChangeOwner {
                 new_owner_name: owner_name,
             }
+        } else if self.parse_keyword(Keyword::CONNECTOR) {
+            let with_options = self.parse_with_properties()?;
+            AlterConnectionOperation::AlterConnectorProps {
+                alter_props: with_options,
+            }
         } else {
-            return self.expected("SET, or OWNER TO after ALTER CONNECTION");
+            return self.expected("SET, OWNER TO, or CONNECTOR WITH after ALTER CONNECTION");
         };
 
         Ok(Statement::AlterConnection {
@@ -3788,26 +4080,79 @@ impl Parser<'_> {
 
     pub fn parse_alter_secret(&mut self) -> ModalResult<Statement> {
         let secret_name = self.parse_object_name()?;
-        let with_options = self.parse_with_properties()?;
-        self.expect_keyword(Keyword::AS)?;
-        let new_credential = self.ensure_parse_value()?;
-        let operation = AlterSecretOperation::ChangeCredential { new_credential };
+        let operation = if self.parse_keyword(Keyword::WITH) {
+            let with_options = self.parse_options()?;
+            if self.parse_keyword(Keyword::AS) {
+                let new_credential = self.ensure_parse_value()?;
+                AlterSecretOperation::ChangeCredential {
+                    with_options,
+                    new_credential,
+                }
+            } else {
+                return self.expected("Keyword AS after Options");
+            }
+        } else if self.parse_keyword(Keyword::AS) {
+            let new_credential = self.ensure_parse_value()?;
+            AlterSecretOperation::ChangeCredential {
+                with_options: vec![],
+                new_credential,
+            }
+        } else if self.parse_keywords(&[Keyword::OWNER, Keyword::TO]) {
+            let owner_name: Ident = self.parse_identifier()?;
+            AlterSecretOperation::ChangeOwner {
+                new_owner_name: owner_name,
+            }
+        } else {
+            return self.expected("WITH, AS or OWNER TO after ALTER SECRET");
+        };
         Ok(Statement::AlterSecret {
             name: secret_name,
-            with_options,
             operation,
         })
     }
 
     pub fn parse_alter_fragment(&mut self) -> ModalResult<Statement> {
-        let fragment_id = self.parse_literal_u32()?;
+        let mut fragment_ids = vec![self.parse_literal_u32()?];
+        while self.consume_token(&Token::Comma) {
+            fragment_ids.push(self.parse_literal_u32()?);
+        }
         if !self.parse_keyword(Keyword::SET) {
             return self.expected("SET after ALTER FRAGMENT");
         }
-        let rate_limit = self.parse_alter_fragment_rate_limit()?;
-        let operation = AlterFragmentOperation::AlterBackfillRateLimit { rate_limit };
+        let operation = if self.parse_keyword(Keyword::PARALLELISM) {
+            if self.expect_keyword(Keyword::TO).is_err() && self.expect_token(&Token::Eq).is_err() {
+                return self.expected("TO or = after ALTER FRAGMENT SET PARALLELISM");
+            }
+            let parallelism = self.parse_set_variable()?;
+            AlterFragmentOperation::SetParallelism { parallelism }
+        } else {
+            let rate_limit = self.parse_alter_fragment_rate_limit()?;
+            AlterFragmentOperation::AlterBackfillRateLimit { rate_limit }
+        };
         Ok(Statement::AlterFragment {
-            fragment_id,
+            fragment_ids,
+            operation,
+        })
+    }
+
+    pub fn parse_alter_compaction_group(&mut self) -> ModalResult<Statement> {
+        if !self.parse_keyword(Keyword::GROUP) {
+            return self.expected("GROUP after ALTER COMPACTION");
+        }
+        let mut group_ids = vec![self.parse_literal_u64()?];
+        while self.consume_token(&Token::Comma) {
+            group_ids.push(self.parse_literal_u64()?);
+        }
+        if !self.parse_keyword(Keyword::SET) {
+            return self.expected("SET after ALTER COMPACTION GROUP <id>");
+        }
+        // NOTE: use the `no_list` variant here, because `parse_set_variable` allows comma-separated
+        // lists (e.g., `SET foo = 1,2,3`), which would conflict with our use of comma to separate
+        // multiple config assignments.
+        let configs = self.parse_comma_separated(Parser::parse_config_param_no_list)?;
+        let operation = AlterCompactionGroupOperation::Set { configs };
+        Ok(Statement::AlterCompactionGroup {
+            group_ids,
             operation,
         })
     }
@@ -3834,16 +4179,30 @@ impl Parser<'_> {
 
     /// Parse a copy statement
     pub fn parse_copy(&mut self) -> ModalResult<Statement> {
-        let table_name = self.parse_object_name()?;
-        let columns = self.parse_parenthesized_column_list(Optional)?;
-        self.expect_keywords(&[Keyword::FROM, Keyword::STDIN])?;
-        self.expect_token(&Token::SemiColon)?;
-        let values = self.parse_tsv();
-        Ok(Statement::Copy {
-            table_name,
-            columns,
-            values,
-        })
+        let entity = if self.consume_token(&Token::LParen) {
+            let query = self.parse_query()?;
+            self.expect_token(&Token::RParen)?;
+            CopyEntity::Query(query.into())
+        } else {
+            let table_name = self.parse_object_name()?;
+            let columns = self.parse_parenthesized_column_list(Optional)?;
+            CopyEntity::Table {
+                table_name,
+                columns,
+            }
+        };
+
+        let target = if self.parse_keywords(&[Keyword::FROM, Keyword::STDIN]) {
+            self.expect_token(&Token::SemiColon)?;
+            let values = self.parse_tsv();
+            CopyTarget::Stdin { values }
+        } else if self.parse_keywords(&[Keyword::TO, Keyword::STDOUT]) {
+            CopyTarget::Stdout
+        } else {
+            return self.expected("FROM STDIN or TO STDOUT");
+        };
+
+        Ok(Statement::Copy { entity, target })
     }
 
     /// Parse a tab separated values in
@@ -3955,6 +4314,16 @@ impl Parser<'_> {
                     |parser: &mut Self| {
                         let checkpoint = *parser;
                         let ident = parser.parse_identifier()?;
+                        if parser.consume_token(&Token::LParen) {
+                            let args = parser.parse_comma_separated(Parser::ensure_parse_value)?;
+                            parser.expect_token(&Token::RParen)?;
+                            let raw = format!(
+                                "{}({})",
+                                ident,
+                                args.iter().map(ToString::to_string).join(", ")
+                            );
+                            return Ok(SetVariableValueSingle::Raw(raw));
+                        }
                         if ident.value == "default" {
                             *parser = checkpoint;
                             return parser.expected("parameter list value").map_err(|e| e.cut());
@@ -4036,6 +4405,7 @@ impl Parser<'_> {
         let token = self.next_token();
         match token.token {
             Token::SingleQuotedString(s) => Ok(s),
+            Token::DollarQuotedString(s) => Ok(s.value),
             _ => self.expected_at(checkpoint, "literal string"),
         }
     }
@@ -4169,6 +4539,17 @@ impl Parser<'_> {
             }
         }
         Ok(ObjectName(idents))
+    }
+
+    /// Parse a parenthesized comma-separated list of object names
+    pub fn parse_parenthesized_object_name_list(&mut self) -> ModalResult<Vec<ObjectName>> {
+        if self.consume_token(&Token::LParen) {
+            let names = self.parse_comma_separated(Parser::parse_object_name)?;
+            self.expect_token(&Token::RParen)?;
+            Ok(names)
+        } else {
+            self.expected("a list of object names in parentheses")
+        }
     }
 
     /// Parse identifiers strictly i.e. don't parse keywords
@@ -4315,6 +4696,15 @@ impl Parser<'_> {
     }
 
     pub fn parse_delete(&mut self) -> ModalResult<Statement> {
+        if self.parse_keyword(Keyword::META) {
+            let Some(_) = self.parse_one_of_keywords(&[Keyword::SNAPSHOT, Keyword::SNAPSHOTS])
+            else {
+                return self.expected("SNAPSHOT or SNAPSHOTS");
+            };
+            let snapshot_ids = self.parse_comma_separated(Parser::parse_literal_u64)?;
+            return Ok(Statement::DeleteMetaSnapshots { snapshot_ids });
+        }
+
         self.expect_keyword(Keyword::FROM)?;
         let table_name = self.parse_object_name()?;
         let selection = if self.parse_keyword(Keyword::WHERE) {
@@ -4351,62 +4741,68 @@ impl Parser<'_> {
         let mut options = ExplainOptions::default();
         let mut analyze_duration = None;
 
-        let explain_key_words = [
-            Keyword::BACKFILL,
-            Keyword::VERBOSE,
-            Keyword::TRACE,
-            Keyword::TYPE,
-            Keyword::LOGICAL,
-            Keyword::PHYSICAL,
-            Keyword::DISTSQL,
-            Keyword::FORMAT,
-            Keyword::DURATION_SECS,
+        const BACKFILL: &str = "backfill";
+        const VERBOSE: &str = "verbose";
+        const TRACE: &str = "trace";
+        const TYPE: &str = "type";
+        const LOGICAL: &str = "logical";
+        const PHYSICAL: &str = "physical";
+        const DISTSQL: &str = "distsql";
+        const FORMAT: &str = "format";
+        const DURATION_SECS: &str = "duration_secs";
+
+        let explain_options_identifiers = [
+            BACKFILL,
+            VERBOSE,
+            TRACE,
+            TYPE,
+            LOGICAL,
+            PHYSICAL,
+            DISTSQL,
+            FORMAT,
+            DURATION_SECS,
         ];
 
         let parse_explain_option = |parser: &mut Parser<'_>| -> ModalResult<()> {
-            let keyword = parser.expect_one_of_keywords(&explain_key_words)?;
-            match keyword {
-                Keyword::VERBOSE => options.verbose = parser.parse_optional_boolean(true),
-                Keyword::TRACE => options.trace = parser.parse_optional_boolean(true),
-                Keyword::BACKFILL => options.backfill = parser.parse_optional_boolean(true),
-                Keyword::TYPE => {
-                    let explain_type = parser.expect_one_of_keywords(&[
-                        Keyword::LOGICAL,
-                        Keyword::PHYSICAL,
-                        Keyword::DISTSQL,
-                    ])?;
-                    match explain_type {
-                        Keyword::LOGICAL => options.explain_type = ExplainType::Logical,
-                        Keyword::PHYSICAL => options.explain_type = ExplainType::Physical,
-                        Keyword::DISTSQL => options.explain_type = ExplainType::DistSql,
-                        _ => unreachable!("{}", keyword),
-                    }
-                }
-                Keyword::LOGICAL => options.explain_type = ExplainType::Logical,
-                Keyword::PHYSICAL => options.explain_type = ExplainType::Physical,
-                Keyword::DISTSQL => options.explain_type = ExplainType::DistSql,
-                Keyword::FORMAT => {
-                    options.explain_format = {
-                        match parser.expect_one_of_keywords(&[
-                            Keyword::TEXT,
-                            Keyword::JSON,
-                            Keyword::XML,
-                            Keyword::YAML,
-                            Keyword::DOT,
-                        ])? {
-                            Keyword::TEXT => ExplainFormat::Text,
-                            Keyword::JSON => ExplainFormat::Json,
-                            Keyword::XML => ExplainFormat::Xml,
-                            Keyword::YAML => ExplainFormat::Yaml,
-                            Keyword::DOT => ExplainFormat::Dot,
-                            _ => unreachable!("{}", keyword),
+            match parser.parse_identifier()?.real_value().as_str() {
+                VERBOSE => options.verbose = parser.parse_optional_boolean(true),
+                TRACE => options.trace = parser.parse_optional_boolean(true),
+                BACKFILL => options.backfill = parser.parse_optional_boolean(true),
+                TYPE => {
+                    let explain_type = parser.parse_identifier()?.real_value();
+                    match explain_type.as_str() {
+                        LOGICAL => options.explain_type = ExplainType::Logical,
+                        PHYSICAL => options.explain_type = ExplainType::Physical,
+                        DISTSQL => options.explain_type = ExplainType::DistSql,
+                        unexpected => {
+                            parser_err!("unexpected explain type: [{unexpected}]")
                         }
                     }
                 }
-                Keyword::DURATION_SECS => {
+                LOGICAL => options.explain_type = ExplainType::Logical,
+                PHYSICAL => options.explain_type = ExplainType::Physical,
+                DISTSQL => options.explain_type = ExplainType::DistSql,
+                FORMAT => {
+                    options.explain_format = {
+                        let format = parser.parse_identifier()?.real_value();
+                        match format.as_str() {
+                            "text" => ExplainFormat::Text,
+                            "json" => ExplainFormat::Json,
+                            "xml" => ExplainFormat::Xml,
+                            "yaml" => ExplainFormat::Yaml,
+                            "dot" => ExplainFormat::Dot,
+                            unexpected => {
+                                parser_err!("unexpected explain format [{unexpected}]")
+                            }
+                        }
+                    }
+                }
+                DURATION_SECS => {
                     analyze_duration = Some(parser.parse_literal_u64()?);
                 }
-                _ => unreachable!("{}", keyword),
+                unexpected => {
+                    parser_err!("unexpected explain options: [{unexpected}]")
+                }
             };
             Ok(())
         };
@@ -4414,9 +4810,11 @@ impl Parser<'_> {
         // In order to support following statement, we need to peek before consume.
         // explain (select 1) union (select 1)
         if self.peek_token() == Token::LParen
-            && self.peek_nth_any_of_keywords(1, &explain_key_words)
-            && self.consume_token(&Token::LParen)
+            && let Token::Word(word) = self.peek_nth_token(1).token
+            && let Ok(ident) = word.to_ident()
+            && explain_options_identifiers.contains(&ident.real_value().as_str())
         {
+            assert!(self.consume_token(&Token::LParen));
             self.parse_comma_separated(parse_explain_option)?;
             self.expect_token(&Token::RParen)?;
         }
@@ -5226,7 +5624,6 @@ impl Parser<'_> {
             // followed by some joins or (B) another level of nesting.
             let table_and_joins = self.parse_table_and_joins()?;
 
-            #[allow(clippy::if_same_then_else)]
             if !table_and_joins.joins.is_empty() {
                 self.expect_token(&Token::RParen)?;
                 Ok(TableFactor::NestedJoin(Box::new(table_and_joins))) // (A)
@@ -5702,9 +6099,15 @@ impl Parser<'_> {
             let name = self.parse_identifier()?;
 
             self.expect_token(&Token::RArrow)?;
-            let arg = self.parse_wildcard_or_expr()?.into();
+            let arg = if self.parse_keyword(Keyword::SECRET) {
+                FunctionArgExpr::SecretRef(self.parse_secret_ref()?)
+            } else {
+                self.parse_wildcard_or_expr()?.into()
+            };
 
             FunctionArg::Named { name, arg }
+        } else if self.parse_keyword(Keyword::SECRET) {
+            FunctionArg::Unnamed(FunctionArgExpr::SecretRef(self.parse_secret_ref()?))
         } else {
             FunctionArg::Unnamed(self.parse_wildcard_or_expr()?.into())
         };
@@ -6033,6 +6436,23 @@ impl Parser<'_> {
             window_frame,
         })
     }
+
+    pub fn parse_wait(&mut self) -> ModalResult<Statement> {
+        let target = if self.parse_keyword(Keyword::TABLE) {
+            WaitTarget::Table(self.parse_object_name()?)
+        } else if self.parse_keyword(Keyword::MATERIALIZED) {
+            self.expect_keyword(Keyword::VIEW)?;
+            WaitTarget::MaterializedView(self.parse_object_name()?)
+        } else if self.parse_keyword(Keyword::SINK) {
+            WaitTarget::Sink(self.parse_object_name()?)
+        } else if self.parse_keyword(Keyword::INDEX) {
+            WaitTarget::Index(self.parse_object_name()?)
+        } else {
+            WaitTarget::All
+        };
+
+        Ok(Statement::Wait(target))
+    }
 }
 
 impl Word {
@@ -6062,6 +6482,50 @@ mod tests {
                 parser.parse_expr().unwrap(),
                 Expr::Value(Value::Number("-9223372036854775808".to_owned()))
             )
+        });
+    }
+
+    #[test]
+    fn test_parse_function_arg_secret_ref() {
+        use crate::ast::{FunctionArg, FunctionArgExpr, SecretRefAsType, SecretRefValue};
+
+        // Unnamed secret argument
+        run_parser_method("SECRET my_secret", |parser| {
+            let (_variadic, arg) = parser.parse_function_args().unwrap();
+            assert_eq!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::SecretRef(SecretRefValue {
+                    secret_name: ObjectName(vec![Ident::new_unchecked("my_secret")]),
+                    ref_as: SecretRefAsType::Text,
+                }))
+            );
+        });
+
+        // Unnamed secret argument with AS FILE
+        run_parser_method("SECRET my_secret AS FILE", |parser| {
+            let (_variadic, arg) = parser.parse_function_args().unwrap();
+            assert_eq!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::SecretRef(SecretRefValue {
+                    secret_name: ObjectName(vec![Ident::new_unchecked("my_secret")]),
+                    ref_as: SecretRefAsType::File,
+                }))
+            );
+        });
+
+        // Named secret argument
+        run_parser_method("header => SECRET my_secret", |parser| {
+            let (_variadic, arg) = parser.parse_function_args().unwrap();
+            assert_eq!(
+                arg,
+                FunctionArg::Named {
+                    name: Ident::new_unchecked("header"),
+                    arg: FunctionArgExpr::SecretRef(SecretRefValue {
+                        secret_name: ObjectName(vec![Ident::new_unchecked("my_secret")]),
+                        ref_as: SecretRefAsType::Text,
+                    }),
+                }
+            );
         });
     }
 }

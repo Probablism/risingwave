@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,7 +50,7 @@ use core::ops::{
 };
 use core::str::FromStr;
 use std::error::Error;
-use std::fmt::Debug;
+use std::fmt::{Debug, Formatter};
 
 use bytes::BytesMut;
 pub use num_traits::Float;
@@ -96,9 +96,15 @@ const CANONICAL_ZERO_BITS: u64 = 0x0u64;
 /// s.insert(OrderedFloat(NAN));
 /// assert!(s.contains(&OrderedFloat(NAN)));
 /// ```
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Default, Clone, Copy, Serialize)]
 #[repr(transparent)]
 pub struct OrderedFloat<T>(pub T);
+
+impl<T: Debug> Debug for OrderedFloat<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        T::fmt(&self.0, f)
+    }
+}
 
 impl<T: Float> OrderedFloat<T> {
     /// Get the value out.
@@ -569,6 +575,17 @@ impl<T: One> One for OrderedFloat<T> {
     #[inline]
     fn one() -> Self {
         OrderedFloat(T::one())
+    }
+}
+
+impl OrderedFloat<f64> {
+    pub fn gamma(self) -> Self {
+        OrderedFloat(self.0.gamma())
+    }
+
+    pub fn ln_gamma(self) -> (Self, i32) {
+        let (result, sign) = self.0.ln_gamma();
+        (OrderedFloat(result), sign)
     }
 }
 

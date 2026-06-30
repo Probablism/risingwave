@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -195,7 +195,6 @@ impl BoxedExecutorBuilder for NestedLoopJoinExecutor {
 }
 
 impl NestedLoopJoinExecutor {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         join_expr: BoxedExpression,
         join_type: JoinType,

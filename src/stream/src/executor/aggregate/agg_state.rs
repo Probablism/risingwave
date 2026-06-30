@@ -27,7 +27,7 @@ use super::minput::MaterializedInputState;
 use crate::common::StateTableColumnMapping;
 use crate::common::table::state_table::StateTable;
 use crate::executor::aggregate::agg_group::{AggStateCacheStats, GroupKey};
-use crate::executor::{PkIndices, StreamExecutorResult};
+use crate::executor::{StreamExecutorResult, StreamKeyRef};
 
 /// Represents the persistent storage of aggregation state.
 pub enum AggStateStorage<S: StateStore> {
@@ -66,14 +66,14 @@ impl EstimateSize for AggState {
 
 impl AggState {
     /// Create an [`AggState`] from a given [`AggCall`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn create(
         version: PbAggNodeVersion,
         agg_call: &AggCall,
         agg_func: &BoxedAggregateFunction,
         storage: &AggStateStorage<impl StateStore>,
         encoded_state: Option<&Datum>,
-        pk_indices: &PkIndices,
+        stream_key: StreamKeyRef<'_>,
         extreme_cache_size: usize,
         input_schema: &Schema,
     ) -> StreamExecutorResult<Self> {
@@ -92,7 +92,7 @@ impl AggState {
             } => Self::MaterializedInput(Box::new(MaterializedInputState::new(
                 version,
                 agg_call,
-                pk_indices,
+                stream_key,
                 order_columns,
                 mapping,
                 extreme_cache_size,

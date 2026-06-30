@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@ use risingwave_hummock_sdk::version::HummockVersionStateTableInfo;
 use risingwave_hummock_sdk::{
     FrontendHummockVersion, FrontendHummockVersionDelta, HummockVersionId, INVALID_VERSION_ID,
 };
+use risingwave_pb::batch_plan::plan_node::NodeBody;
 use risingwave_pb::common::{BatchQueryCommittedEpoch, BatchQueryEpoch, batch_query_epoch};
 use risingwave_pb::hummock::{HummockVersionDeltas, StateTableInfoDelta};
 use tokio::sync::watch;
@@ -29,7 +30,8 @@ use tokio::sync::watch;
 use crate::error::{ErrorCode, RwError};
 use crate::expr::InlineNowProcTime;
 use crate::meta_client::FrontendMetaClient;
-use crate::scheduler::SchedulerError;
+use crate::scheduler::plan_fragmenter::{ExecutionPlanNode, Query};
+use crate::scheduler::{SchedulerError, SchedulerResult};
 
 /// The storage snapshot to read from in a query, which can be freely cloned.
 #[derive(Clone)]
@@ -49,7 +51,7 @@ pub enum ReadSnapshot {
 
 impl ReadSnapshot {
     /// Get the [`BatchQueryEpoch`] for this snapshot.
-    pub fn batch_query_epoch(
+    fn batch_query_epoch(
         &self,
         read_storage_tables: &HashSet<TableId>,
     ) -> Result<BatchQueryEpoch, SchedulerError> {
@@ -58,17 +60,73 @@ impl ReadSnapshot {
                 epoch: Some(batch_query_epoch::Epoch::Committed(
                     BatchQueryCommittedEpoch {
                         epoch: snapshot.batch_query_epoch(read_storage_tables)?.0,
-                        hummock_version_id: snapshot.value.id.to_u64(),
+                        hummock_version_id: snapshot.value.id,
                     },
                 )),
             },
             ReadSnapshot::ReadUncommitted => BatchQueryEpoch {
-                epoch: Some(batch_query_epoch::Epoch::Current(u64::MAX)),
+                epoch: Some(batch_query_epoch::Epoch::Current(Epoch::now().0)),
             },
             ReadSnapshot::Other(e) => BatchQueryEpoch {
                 epoch: Some(batch_query_epoch::Epoch::Backup(e.0)),
             },
         })
+    }
+
+    pub fn fill_batch_query_epoch(&self, query: &mut Query) -> SchedulerResult<()> {
+        fn on_node(
+            execution_plan_node: &mut ExecutionPlanNode,
+            f: &mut impl FnMut(&mut Option<BatchQueryEpoch>, TableId),
+        ) {
+            for node in &mut execution_plan_node.children {
+                on_node(node, f);
+            }
+            let (query_epoch, table_id) = match &mut execution_plan_node.node {
+                NodeBody::RowSeqScan(scan) => (
+                    &mut scan.query_epoch,
+                    scan.table_desc.as_ref().unwrap().table_id,
+                ),
+                NodeBody::DistributedLookupJoin(join) => (
+                    &mut join.query_epoch,
+                    join.inner_side_table_desc.as_ref().unwrap().table_id,
+                ),
+                NodeBody::LocalLookupJoin(join) => (
+                    &mut join.query_epoch,
+                    join.inner_side_table_desc.as_ref().unwrap().table_id,
+                ),
+                NodeBody::VectorIndexNearest(vector_index_read) => (
+                    &mut vector_index_read.query_epoch,
+                    vector_index_read.reader_desc.as_ref().unwrap().table_id,
+                ),
+                _ => {
+                    return;
+                }
+            };
+            f(query_epoch, table_id);
+        }
+
+        fn on_query(query: &mut Query, mut f: impl FnMut(&mut Option<BatchQueryEpoch>, TableId)) {
+            for stage in query.stage_graph.stages.values_mut() {
+                on_node(&mut stage.root, &mut f);
+            }
+        }
+
+        let mut unspecified_epoch_table_ids = HashSet::new();
+        on_query(query, |query_epoch, table_id| {
+            if query_epoch.is_none() {
+                unspecified_epoch_table_ids.insert(table_id);
+            }
+        });
+
+        let query_epoch = self.batch_query_epoch(&unspecified_epoch_table_ids)?;
+
+        on_query(query, |node_query_epoch, _| {
+            if node_query_epoch.is_none() {
+                *node_query_epoch = Some(query_epoch);
+            }
+        });
+
+        Ok(())
     }
 
     pub fn inline_now_proc_time(&self) -> InlineNowProcTime {
@@ -140,20 +198,6 @@ impl PinnedSnapshot {
     pub fn version(&self) -> &FrontendHummockVersion {
         &self.value
     }
-
-    pub fn list_change_log_epochs(
-        &self,
-        table_id: u32,
-        min_epoch: u64,
-        max_count: u32,
-    ) -> Vec<u64> {
-        if let Some(table_change_log) = self.value.table_change_log.get(&TableId::new(table_id)) {
-            let table_change_log = table_change_log.clone();
-            table_change_log.get_non_empty_epochs(min_epoch, max_count as usize)
-        } else {
-            vec![]
-        }
-    }
 }
 
 /// Returns an invalid snapshot, used for initial values.
@@ -161,7 +205,6 @@ fn invalid_snapshot() -> FrontendHummockVersion {
     FrontendHummockVersion {
         id: INVALID_VERSION_ID,
         state_table_info: HummockVersionStateTableInfo::from_protobuf(&HashMap::new()),
-        table_change_log: Default::default(),
     }
 }
 
@@ -178,13 +221,7 @@ pub struct HummockSnapshotManager {
     /// of `committed_epoch`.
     latest_snapshot: watch::Sender<PinnedSnapshotRef>,
 
-    table_change_log_notification_sender: watch::Sender<TableChangeLogNotificationMsg>,
-}
-
-#[derive(Default)]
-struct TableChangeLogNotificationMsg {
-    updated_change_log_table_ids: HashSet<u32>,
-    deleted_table_ids: HashSet<u32>,
+    version_update_notification_sender: watch::Sender<()>,
 }
 
 pub type HummockSnapshotManagerRef = Arc<HummockSnapshotManager>;
@@ -197,12 +234,11 @@ impl HummockSnapshotManager {
 
         let (latest_snapshot, _) = watch::channel(latest_snapshot);
 
-        let (table_change_log_notification_sender, _) =
-            watch::channel(TableChangeLogNotificationMsg::default());
+        let (version_update_notification_sender, _) = watch::channel(());
 
         Self {
             latest_snapshot,
-            table_change_log_notification_sender,
+            version_update_notification_sender,
         }
     }
 
@@ -212,23 +248,7 @@ impl HummockSnapshotManager {
     }
 
     pub fn init(&self, version: FrontendHummockVersion) {
-        let updated_change_log_table_ids: HashSet<_> = version
-            .table_change_log
-            .iter()
-            .filter_map(|(table_id, change_log)| {
-                if change_log.get_non_empty_epochs(0, usize::MAX).is_empty() {
-                    None
-                } else {
-                    Some(table_id.table_id())
-                }
-            })
-            .collect();
-        self.table_change_log_notification_sender
-            .send(TableChangeLogNotificationMsg {
-                updated_change_log_table_ids,
-                deleted_table_ids: Default::default(),
-            })
-            .ok();
+        self.version_update_notification_sender.send(()).ok();
 
         self.update_inner(|_| Some(version));
     }
@@ -237,35 +257,6 @@ impl HummockSnapshotManager {
     ///
     /// Should only be called by the observer manager.
     pub fn update(&self, deltas: HummockVersionDeltas) {
-        let updated_change_log_table_ids: HashSet<_> = deltas
-            .version_deltas
-            .iter()
-            .flat_map(|version_deltas| &version_deltas.change_log_delta)
-            .filter_map(|(table_id, change_log)| match change_log.new_log.as_ref() {
-                Some(new_log) => {
-                    let new_value_empty = new_log.new_value.is_empty();
-                    let old_value_empty = new_log.old_value.is_empty();
-                    if !new_value_empty || !old_value_empty {
-                        Some(*table_id)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            })
-            .collect();
-        let deleted_table_ids: HashSet<_> = deltas
-            .version_deltas
-            .iter()
-            .flat_map(|version_deltas| version_deltas.removed_table_ids.clone())
-            .collect();
-        self.table_change_log_notification_sender
-            .send(TableChangeLogNotificationMsg {
-                updated_change_log_table_ids,
-                deleted_table_ids,
-            })
-            .ok();
-
         self.update_inner(|old_snapshot| {
             if deltas.version_deltas.is_empty() {
                 return None;
@@ -275,19 +266,20 @@ impl HummockSnapshotManager {
                 snapshot.apply_delta(FrontendHummockVersionDelta::from_protobuf(delta));
             }
             Some(snapshot)
-        })
+        });
+        self.version_update_notification_sender.send(()).ok();
     }
 
     pub fn add_table_for_test(&self, table_id: TableId) {
         self.update_inner(|version| {
             let mut version = version.clone();
-            version.id = version.id.next();
+            version.id += 1;
             version.state_table_info.apply_delta(
                 &HashMap::from_iter([(
                     table_id,
                     StateTableInfoDelta {
                         committed_epoch: INVALID_EPOCH,
-                        compaction_group_id: 0,
+                        compaction_group_id: 0.into(),
                     },
                 )]),
                 &HashSet::new(),
@@ -326,28 +318,33 @@ impl HummockSnapshotManager {
         }
     }
 
-    pub async fn wait_table_change_log_notification(&self, table_id: u32) -> Result<(), RwError> {
-        let mut rx = self.table_change_log_notification_sender.subscribe();
+    pub async fn wait_table_change_log_notification(
+        &self,
+        table_id: TableId,
+        seek_timestamp: u64,
+    ) -> Result<(), RwError> {
+        let mut rx = self.version_update_notification_sender.subscribe();
         loop {
             rx.changed()
                 .await
                 .map_err(|_| ErrorCode::InternalError("cursor notify channel is closed.".into()))?;
-            let table_change_log_notification_msg = rx.borrow_and_update();
-            if table_change_log_notification_msg
-                .deleted_table_ids
-                .contains(&table_id)
+            let _ = rx.borrow_and_update();
+            if let Some(info) = self
+                .acquire()
+                .version()
+                .state_table_info
+                .info()
+                .get(&table_id)
             {
+                if info.committed_epoch >= seek_timestamp {
+                    break;
+                }
+            } else {
                 return Err(ErrorCode::InternalError(format!(
                     "Cursor dependent table deleted: table_id is {:?}",
                     table_id
                 ))
                 .into());
-            }
-            if table_change_log_notification_msg
-                .updated_change_log_table_ids
-                .contains(&table_id)
-            {
-                break;
             }
         }
         Ok(())

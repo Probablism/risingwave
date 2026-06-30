@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,7 +50,6 @@ pub struct ColumnMapping {
     output_indices: Vec<usize>,
 }
 
-#[allow(clippy::len_without_is_empty)]
 impl ColumnMapping {
     /// Create a mapping with given `table_columns` projected on the `column_ids`.
     pub fn new(output_indices: Vec<usize>) -> Self {

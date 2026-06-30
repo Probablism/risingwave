@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,11 +49,12 @@ impl TryFrom<SinkParam> for ElasticSearchSink {
 
     fn try_from(param: SinkParam) -> std::result::Result<Self, Self::Error> {
         let schema = param.schema();
+        let pk_indices = param.downstream_pk_or_empty();
         let config = ElasticSearchConfig::from_btreemap(param.properties)?.inner;
         Ok(Self {
             config,
             schema,
-            pk_indices: param.downstream_pk,
+            pk_indices,
             is_append_only: param.sink_type.is_append_only(),
         })
     }
@@ -63,6 +64,10 @@ impl Sink for ElasticSearchSink {
     type LogSinker = AsyncTruncateLogSinkerOf<ElasticSearchOpenSearchSinkWriter>;
 
     const SINK_NAME: &'static str = ES_SINK;
+
+    fn support_schema_change() -> bool {
+        true
+    }
 
     async fn validate(&self) -> Result<()> {
         self.config.validate_config(&self.schema)?;

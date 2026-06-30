@@ -22,6 +22,7 @@ macro_rules! define_system_config {
             /// The section `[system]` in `risingwave.toml`. All these fields are used to initialize the [system
             /// parameters](crate::system_param) persisted in Meta store. Most fields are for testing purpose only and should not be
             /// documented.
+            #[serde_with::apply(Option => #[serde(with = "none_as_empty_string")])]
             #[derive(Clone, Debug, Serialize, Deserialize, DefaultFromSerde, ConfigDoc)]
             pub struct SystemConfig {
                 $(
@@ -37,7 +38,7 @@ macro_rules! define_system_config {
 for_all_params!(define_system_config);
 
 impl SystemConfig {
-    #![allow(deprecated)]
+    #[expect(deprecated)]
     pub fn into_init_system_params(self) -> SystemParams {
         macro_rules! fields {
             ($({ $field:ident, $($rest:tt)* },)*) => {

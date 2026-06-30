@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -76,7 +76,7 @@ pub async fn handle_create_database(
             .read_guard()
             .get_user_by_name(&owner)
             .map(|u| u.id)
-            .ok_or_else(|| CatalogError::NotFound("user", owner.clone()))?
+            .ok_or_else(|| CatalogError::not_found("user", &owner))?
     } else {
         session.user_id()
     };
@@ -87,13 +87,14 @@ pub async fn handle_create_database(
         .flatten();
 
     if resource_group.is_some() {
-        risingwave_common::license::Feature::ResourceGroup
-            .check_available()
-            .map_err(|e| anyhow::anyhow!(e))?;
+        risingwave_common::license::Feature::ResourceGroup.check_available()?;
     }
 
     let resource_group = resource_group.as_deref().unwrap_or(DEFAULT_RESOURCE_GROUP);
 
+    if barrier_interval_ms.is_some() || checkpoint_frequency.is_some() {
+        risingwave_common::license::Feature::DatabaseFailureIsolation.check_available()?;
+    }
     if let Some(interval) = barrier_interval_ms
         && interval >= NOTICE_BARRIER_INTERVAL_MS
     {

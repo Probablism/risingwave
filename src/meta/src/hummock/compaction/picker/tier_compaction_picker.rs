@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -123,6 +123,7 @@ impl TierCompactionPicker {
                 target_input_size: 0,
                 total_file_count: compact_file_count,
                 vnode_partition_count,
+                skip_target_range_conflict_check: true,
             };
 
             if !self.compaction_task_validator.valid_compact_task(

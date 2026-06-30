@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2023 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ use risingwave_common::bail;
 use risingwave_common::util::addr::HostAddr;
 use risingwave_common::util::iter_util::ZipEqFast;
 use risingwave_pb::catalog::connection::PrivateLinkService;
-use serde_derive::Deserialize;
+use serde::Deserialize;
 
 use crate::connector_common::{
     AwsPrivateLinkItem, PRIVATE_LINK_BROKER_REWRITE_MAP_KEY, PRIVATE_LINK_TARGETS_KEY,
@@ -168,7 +168,7 @@ pub fn insert_privatelink_broker_rewrite_map(
             // requires the NLB has enabled the cross-zone load balancing
             broker_rewrite_map.insert(
                 broker.to_owned(),
-                format!("{}:{}", &svc.endpoint_dns_name, link.port),
+                format!("{}:{}", svc.endpoint_dns_name, link.port),
             );
         }
     }

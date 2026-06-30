@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ use risingwave_hummock_sdk::compact_task::{ReportTask, is_compaction_task_expire
 use risingwave_hummock_sdk::compaction_group::{
     StateTableId, StaticCompactionGroupId, group_split,
 };
-use risingwave_hummock_sdk::version::{GroupDelta, GroupDeltas};
+use risingwave_hummock_sdk::version::{GroupDelta, GroupDeltas, HummockVersion};
 use risingwave_hummock_sdk::{CompactionGroupId, can_concat};
 use risingwave_pb::hummock::compact_task::TaskStatus;
 use risingwave_pb::hummock::rise_ctl_update_compaction_config_request::mutable_config::MutableConfig;
@@ -34,17 +34,138 @@ use risingwave_pb::hummock::{
 };
 use thiserror_ext::AsReport;
 
+use super::compaction_group_manager::CompactionGroupManager;
 use super::{CompactionGroupStatistic, GroupStateValidator};
 use crate::hummock::error::{Error, Result};
 use crate::hummock::manager::transaction::HummockVersionTransaction;
 use crate::hummock::manager::versioning::Versioning;
 use crate::hummock::manager::{HummockManager, commit_multi_var};
-use crate::hummock::metrics_utils::remove_compaction_group_in_sst_stat;
-use crate::hummock::sequence::{next_compaction_group_id, next_sstable_object_id};
+use crate::hummock::metrics_utils::remove_compaction_group_metrics;
+use crate::hummock::sequence::{next_compaction_group_id, next_sstable_id};
 use crate::hummock::table_write_throughput_statistic::{
     TableWriteThroughputStatistic, TableWriteThroughputStatisticManager,
 };
 use crate::manager::MetaOpts;
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizePlan {
+    parent_group_id: CompactionGroupId,
+    parent_table_ids: Vec<StateTableId>,
+    boundary_table_id: StateTableId,
+}
+
+impl NormalizePlan {
+    fn split_key(&self) -> Bytes {
+        group_split::build_split_full_key(self.boundary_table_id, VirtualNode::ZERO)
+            .encode()
+            .into()
+    }
+
+    fn split_table_ids(&self) -> (Vec<StateTableId>, Vec<StateTableId>) {
+        let split_full_key =
+            group_split::build_split_full_key(self.boundary_table_id, VirtualNode::ZERO);
+        let (table_ids_left, table_ids_right) =
+            group_split::split_table_ids_with_table_id_and_vnode(
+                &self.parent_table_ids,
+                split_full_key.user_key.table_id,
+                split_full_key.user_key.get_vnode_id(),
+            );
+        assert!(!table_ids_left.is_empty() && !table_ids_right.is_empty());
+        (table_ids_left, table_ids_right)
+    }
+}
+
+fn gen_normalize_plan(
+    left: &CompactionGroupStatistic,
+    right: &CompactionGroupStatistic,
+) -> Option<NormalizePlan> {
+    let left_table_ids = left.table_statistic.keys().copied().collect_vec();
+
+    if left_table_ids.len() <= 1 {
+        return None;
+    }
+
+    let left_max = *left_table_ids.last().unwrap();
+    let right_min = *right.table_statistic.keys().next().unwrap();
+    if left_max < right_min {
+        return None;
+    }
+
+    let boundary_index = left_table_ids.partition_point(|&table_id| table_id < right_min);
+    if boundary_index == 0 || boundary_index >= left_table_ids.len() {
+        return None;
+    }
+    let boundary_table_id = left_table_ids[boundary_index];
+
+    Some(NormalizePlan {
+        parent_group_id: left.group_id,
+        parent_table_ids: left_table_ids,
+        boundary_table_id,
+    })
+}
+
+fn build_normalize_plan_from_group_statistics(
+    groups: &[CompactionGroupStatistic],
+) -> Option<NormalizePlan> {
+    // `calculate_compaction_group_statistic()` iterates all version levels, so newly created or
+    // transiently empty groups can appear here without any member tables.
+    let mut groups = groups
+        .iter()
+        .filter(|group| !group.table_statistic.is_empty())
+        .collect_vec();
+    groups.sort_by_key(|group| *group.table_statistic.keys().next().unwrap());
+
+    groups
+        .split(|group| {
+            group
+                .compaction_group_config
+                .compaction_config
+                .disable_auto_group_scheduling
+                .unwrap_or(false)
+        })
+        .find_map(|segment| {
+            segment
+                .windows(2)
+                .find_map(|pair| gen_normalize_plan(pair[0], pair[1]))
+        })
+}
+
+fn collect_normalize_group_statistics(
+    version: &HummockVersion,
+    compaction_group_manager: &CompactionGroupManager,
+) -> Result<Vec<CompactionGroupStatistic>> {
+    let mut groups = vec![];
+    for group_id in version.levels.keys() {
+        let table_ids = version
+            .state_table_info
+            .compaction_group_member_table_ids(*group_id)
+            .iter()
+            .copied()
+            .collect_vec();
+        if table_ids.is_empty() {
+            continue;
+        }
+
+        let group_config = compaction_group_manager
+            .try_get_compaction_group_config(*group_id)
+            .ok_or_else(|| {
+                Error::CompactionGroup(format!(
+                    "group {} config not found during normalize",
+                    group_id
+                ))
+            })?;
+        groups.push(CompactionGroupStatistic {
+            group_id: *group_id,
+            group_size: 0,
+            table_statistic: table_ids
+                .into_iter()
+                .map(|table_id| (table_id, 0))
+                .collect(),
+            compaction_group_config: group_config,
+        });
+    }
+    Ok(groups)
+}
 
 impl HummockManager {
     pub async fn merge_compaction_group(
@@ -60,7 +181,7 @@ impl HummockManager {
         &self,
         group_1: CompactionGroupId,
         group_2: CompactionGroupId,
-        created_tables: HashSet<u32>,
+        created_tables: HashSet<TableId>,
     ) -> Result<()> {
         self.merge_compaction_group_impl(group_1, group_2, Some(created_tables))
             .await
@@ -70,7 +191,7 @@ impl HummockManager {
         &self,
         group_1: CompactionGroupId,
         group_2: CompactionGroupId,
-        created_tables: Option<HashSet<u32>>,
+        created_tables: Option<HashSet<TableId>>,
     ) -> Result<()> {
         let compaction_guard = self.compaction.write().await;
         let mut versioning_guard = self.versioning.write().await;
@@ -118,7 +239,10 @@ impl HummockManager {
 
         let created_tables = if let Some(created_tables) = created_tables {
             // if the created_tables is provided, use it directly, most for test
-            assert!(cfg!(debug_assertions));
+            #[expect(clippy::assertions_on_constants)]
+            {
+                assert!(cfg!(debug_assertions));
+            }
             created_tables
         } else {
             match self.metadata_manager.get_created_table_ids().await {
@@ -135,11 +259,11 @@ impl HummockManager {
 
         fn contains_creating_table(
             table_ids: &Vec<TableId>,
-            created_tables: &HashSet<u32>,
+            created_tables: &HashSet<TableId>,
         ) -> bool {
             table_ids
                 .iter()
-                .any(|table_id| !created_tables.contains(&table_id.table_id()))
+                .any(|table_id| !created_tables.contains(table_id))
         }
 
         // do not merge the compaction group which is creating
@@ -147,7 +271,7 @@ impl HummockManager {
             || contains_creating_table(&member_table_ids_2, &created_tables)
         {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge creating group {} next_group {} member_table_ids_1 {:?} member_table_ids_2 {:?}",
+                "Cannot merge creating group {} next_group {} member_table_ids_1 {:?} member_table_ids_2 {:?}",
                 group_1, group_2, member_table_ids_1, member_table_ids_2
             )));
         }
@@ -161,10 +285,13 @@ impl HummockManager {
                 (group_2, group_1)
             };
 
-        // We can only merge two groups with non-overlapping member table ids
+        // We can only merge two groups with non-overlapping member table ids.
+        // After the swap above, member_table_ids_1 has the smaller first element.
+        // If the last element of member_table_ids_1 >= the first element of member_table_ids_2,
+        // the two groups' table id ranges overlap and cannot be merged.
         if member_table_ids_1.last().unwrap() >= member_table_ids_2.first().unwrap() {
             return Err(Error::CompactionGroup(format!(
-                "invalid merge group_1 {} group_2 {}",
+                "invalid merge group_1 {} group_2 {}: table id ranges overlap",
                 left_group_id, right_group_id
             )));
         }
@@ -240,9 +367,12 @@ impl HummockManager {
         let mut version = HummockVersionTransaction::new(
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
+            &mut versioning.table_change_log,
             self.env.notification_manager(),
             None,
             &self.metrics,
+            &self.env.opts,
+            &self.version_stat_tx,
         );
         let mut new_version_delta = version.new_delta();
 
@@ -263,8 +393,7 @@ impl HummockManager {
         // TODO: remove compaciton group_id from state_table_info
         // rewrite compaction_group_id for all tables
         new_version_delta.with_latest_version(|version, new_version_delta| {
-            for table_id in combined_member_table_ids {
-                let table_id = TableId::new(table_id.table_id());
+            for &table_id in combined_member_table_ids {
                 let info = version
                     .state_table_info
                     .info()
@@ -297,12 +426,16 @@ impl HummockManager {
                     .levels
                     .len();
 
-                remove_compaction_group_in_sst_stat(
+                remove_compaction_group_metrics(
                     &self.metrics,
                     right_group_id,
                     right_group_max_level,
                 );
             }
+
+            // clean up compaction schedule state for the merged group
+            self.compaction_state
+                .remove_compaction_group(right_group_id);
 
             // clear `partition_vnode_count` for the hybrid group
             {
@@ -337,22 +470,27 @@ impl HummockManager {
         compact_task_assignments
             .into_iter()
             .for_each(|task_assignment| {
-                if let Some(task) = task_assignment.compact_task.as_ref() {
-                    assert_eq!(task.compaction_group_id, right_group_id);
-                    canceled_tasks.push(ReportTask {
-                        task_id: task.task_id,
-                        task_status: TaskStatus::ManualCanceled,
-                        table_stats_change: HashMap::default(),
-                        sorted_output_ssts: vec![],
-                        object_timestamps: HashMap::default(),
-                    });
-                }
+                let task = &task_assignment.compact_task;
+                assert_eq!(task.compaction_group_id, right_group_id);
+                canceled_tasks.push(ReportTask {
+                    task_id: task.task_id,
+                    task_status: TaskStatus::ManualCanceled,
+                    table_stats_change: HashMap::default(),
+                    sorted_output_ssts: vec![],
+                    object_timestamps: HashMap::default(),
+                });
             });
 
         if !canceled_tasks.is_empty() {
             self.report_compact_tasks_impl(canceled_tasks, compaction_guard, versioning_guard)
                 .await?;
+        } else {
+            drop(versioning_guard);
+            drop(compaction_guard);
         }
+
+        self.try_update_write_limits(&[left_group_id, right_group_id])
+            .await;
 
         self.metrics
             .merge_compaction_group_count
@@ -360,6 +498,99 @@ impl HummockManager {
             .inc();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use risingwave_hummock_sdk::CompactionGroupId;
+    use risingwave_pb::hummock::CompactionConfig;
+
+    use super::{
+        CompactionGroupStatistic, NormalizePlan, build_normalize_plan_from_group_statistics,
+        gen_normalize_plan,
+    };
+    use crate::hummock::model::CompactionGroup;
+
+    fn group(
+        group_id: CompactionGroupId,
+        table_ids: &[u32],
+        disable_auto_group_scheduling: bool,
+    ) -> CompactionGroupStatistic {
+        let config = CompactionConfig {
+            disable_auto_group_scheduling: Some(disable_auto_group_scheduling),
+            ..Default::default()
+        };
+        CompactionGroupStatistic {
+            group_id,
+            group_size: 0,
+            table_statistic: table_ids
+                .iter()
+                .copied()
+                .map(|table_id| (table_id.into(), 0_u64))
+                .collect::<BTreeMap<_, _>>(),
+            compaction_group_config: CompactionGroup::new(group_id, config),
+        }
+    }
+
+    #[test]
+    fn test_gen_normalize_plan_returns_none_for_single_table_group() {
+        let left = group(1.into(), &[10], false);
+        let right = group(2.into(), &[5, 20], false);
+
+        assert_eq!(None, gen_normalize_plan(&left, &right));
+    }
+
+    #[test]
+    fn test_gen_normalize_plan_returns_none_for_non_overlapping_groups() {
+        let left = group(1.into(), &[1, 2, 3], false);
+        let right = group(2.into(), &[4, 5, 6], false);
+
+        assert_eq!(None, gen_normalize_plan(&left, &right));
+    }
+
+    #[test]
+    fn test_gen_normalize_plan_returns_none_when_boundary_cannot_split_parent() {
+        let left = group(1.into(), &[5, 6, 7], false);
+        let right = group(2.into(), &[4, 8], false);
+
+        assert_eq!(None, gen_normalize_plan(&left, &right));
+    }
+
+    #[test]
+    fn test_gen_normalize_plan_generates_expected_boundary() {
+        let left = group(1.into(), &[1, 4, 7], false);
+        let right = group(2.into(), &[2, 5, 8], false);
+
+        assert_eq!(
+            Some(NormalizePlan {
+                parent_group_id: 1.into(),
+                parent_table_ids: vec![1.into(), 4.into(), 7.into()],
+                boundary_table_id: 4.into(),
+            }),
+            gen_normalize_plan(&left, &right)
+        );
+    }
+
+    #[test]
+    fn test_build_normalize_plan_skips_disabled_boundary_and_continues_later_segment() {
+        let groups = vec![
+            group(1.into(), &[1, 4, 7], false),
+            group(2.into(), &[2, 5, 8], true),
+            group(3.into(), &[10, 13, 16], false),
+            group(4.into(), &[11, 14, 17], false),
+        ];
+
+        assert_eq!(
+            Some(NormalizePlan {
+                parent_group_id: 3.into(),
+                parent_table_ids: vec![10.into(), 13.into(), 16.into()],
+                boundary_table_id: 13.into(),
+            }),
+            build_normalize_plan_from_group_statistics(&groups)
+        );
     }
 }
 
@@ -404,7 +635,7 @@ impl HummockManager {
             .state_table_info
             .compaction_group_member_table_ids(parent_group_id)
             .iter()
-            .map(|table_id| table_id.table_id)
+            .copied()
             .collect::<BTreeSet<_>>();
 
         if !member_table_ids.contains(&table_id_to_split) {
@@ -428,7 +659,7 @@ impl HummockManager {
         let (table_ids_left, table_ids_right) =
             group_split::split_table_ids_with_table_id_and_vnode(
                 &table_ids,
-                split_full_key.user_key.table_id.table_id(),
+                split_full_key.user_key.table_id,
                 split_full_key.user_key.get_vnode_id(),
             );
         if table_ids_left.is_empty() || table_ids_right.is_empty() {
@@ -450,9 +681,12 @@ impl HummockManager {
         let mut version = HummockVersionTransaction::new(
             &mut versioning.current_version,
             &mut versioning.hummock_version_deltas,
+            &mut versioning.table_change_log,
             self.env.notification_manager(),
             None,
             &self.metrics,
+            &self.env.opts,
+            &self.version_stat_tx,
         );
         let mut new_version_delta = version.new_delta();
 
@@ -460,16 +694,23 @@ impl HummockManager {
             .latest_version()
             .count_new_ssts_in_group_split(parent_group_id, split_key.clone());
 
-        let new_sst_start_id = next_sstable_object_id(&self.env, split_sst_count).await?;
+        let new_sst_start_id = next_sstable_id(&self.env, split_sst_count).await?;
         let (new_compaction_group_id, config) = {
             // All NewCompactionGroup pairs are mapped to one new compaction group.
             let new_compaction_group_id = next_compaction_group_id(&self.env).await?;
-            // The new config will be persisted later.
+            // Inherit config from parent group
             let config = self
                 .compaction_group_manager
                 .read()
                 .await
-                .default_compaction_config()
+                .try_get_compaction_group_config(parent_group_id)
+                .ok_or_else(|| {
+                    Error::CompactionGroup(format!(
+                        "parent group {} config not found",
+                        parent_group_id
+                    ))
+                })?
+                .compaction_config()
                 .as_ref()
                 .clone();
 
@@ -482,7 +723,7 @@ impl HummockManager {
                         group_config: Some(config.clone()),
                         group_id: new_compaction_group_id,
                         parent_group_id,
-                        new_sst_start_id: new_sst_start_id.inner(),
+                        new_sst_start_id,
                         table_ids: vec![],
                         version: CompatibilityVersion::LATEST as _, // for compatibility
                         split_key: Some(split_key.into()),
@@ -493,8 +734,7 @@ impl HummockManager {
         };
 
         new_version_delta.with_latest_version(|version, new_version_delta| {
-            for table_id in &table_ids_right {
-                let table_id = TableId::new(*table_id);
+            for &table_id in &table_ids_right {
                 let info = version
                     .state_table_info
                     .info()
@@ -561,27 +801,32 @@ impl HummockManager {
         compact_task_assignments
             .into_iter()
             .for_each(|task_assignment| {
-                if let Some(task) = task_assignment.compact_task.as_ref() {
-                    let is_expired = is_compaction_task_expired(
-                        task.compaction_group_version_id,
-                        levels.compaction_group_version_id,
-                    );
-                    if is_expired {
-                        canceled_tasks.push(ReportTask {
-                            task_id: task.task_id,
-                            task_status: TaskStatus::ManualCanceled,
-                            table_stats_change: HashMap::default(),
-                            sorted_output_ssts: vec![],
-                            object_timestamps: HashMap::default(),
-                        });
-                    }
+                let task = &task_assignment.compact_task;
+                let is_expired = is_compaction_task_expired(
+                    task.compaction_group_version_id,
+                    levels.compaction_group_version_id,
+                );
+                if is_expired {
+                    canceled_tasks.push(ReportTask {
+                        task_id: task.task_id,
+                        task_status: TaskStatus::ManualCanceled,
+                        table_stats_change: HashMap::default(),
+                        sorted_output_ssts: vec![],
+                        object_timestamps: HashMap::default(),
+                    });
                 }
             });
 
         if !canceled_tasks.is_empty() {
             self.report_compact_tasks_impl(canceled_tasks, compaction_guard, versioning_guard)
                 .await?;
+        } else {
+            drop(versioning_guard);
+            drop(compaction_guard);
         }
+
+        let affected_group_ids = result.iter().map(|(cg_id, _)| *cg_id).collect_vec();
+        self.try_update_write_limits(&affected_group_ids).await;
 
         self.metrics
             .split_compaction_group_count
@@ -621,7 +866,7 @@ impl HummockManager {
                 .state_table_info
                 .compaction_group_member_table_ids(parent_group_id)
                 .iter()
-                .map(|table_id| table_id.table_id)
+                .copied()
                 .collect_vec()
         };
 
@@ -632,7 +877,7 @@ impl HummockManager {
             )));
         }
 
-        fn check_table_ids_valid(cg_id_to_table_ids: &BTreeMap<u64, Vec<u32>>) {
+        fn check_table_ids_valid(cg_id_to_table_ids: &BTreeMap<CompactionGroupId, Vec<TableId>>) {
             // 1. table_ids in different cg are sorted.
             {
                 cg_id_to_table_ids
@@ -667,9 +912,9 @@ impl HummockManager {
         // The new compaction group id is always generate on the right side
         // Hence, we return the first compaction group id as the result
         // split 1
-        let mut cg_id_to_table_ids: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        let mut cg_id_to_table_ids: BTreeMap<CompactionGroupId, Vec<TableId>> = BTreeMap::new();
         let table_id_to_split = *table_ids.first().unwrap();
-        let mut target_compaction_group_id = 0;
+        let mut target_compaction_group_id: CompactionGroupId = 0.into();
         let result_vec = self
             .split_compaction_group_impl(
                 parent_group_id,
@@ -725,6 +970,208 @@ impl HummockManager {
 }
 
 impl HummockManager {
+    async fn build_normalize_plan(&self) -> Option<NormalizePlan> {
+        let groups = self.calculate_compaction_group_statistic().await;
+        build_normalize_plan_from_group_statistics(&groups)
+    }
+
+    async fn apply_normalize_plan(&self, plan: &NormalizePlan) -> Result<bool> {
+        let (table_ids_right, boundary_table_id, new_compaction_group_id) = {
+            let mut versioning_guard = self.versioning.write().await;
+            let versioning = versioning_guard.deref_mut();
+            let mut compaction_group_manager = self.compaction_group_manager.write().await;
+
+            let groups = collect_normalize_group_statistics(
+                &versioning.current_version,
+                &compaction_group_manager,
+            )?;
+            let Some(current_plan) = build_normalize_plan_from_group_statistics(&groups) else {
+                return Ok(false);
+            };
+
+            if &current_plan != plan {
+                return Ok(false);
+            }
+
+            let (_table_ids_left, table_ids_right) = plan.split_table_ids();
+
+            let config = compaction_group_manager
+                .try_get_compaction_group_config(plan.parent_group_id)
+                .ok_or_else(|| {
+                    Error::CompactionGroup(format!(
+                        "parent group {} config not found",
+                        plan.parent_group_id
+                    ))
+                })?
+                .compaction_config()
+                .as_ref()
+                .clone();
+
+            let mut compaction_groups_txn = compaction_group_manager.start_compaction_groups_txn();
+            let mut version = HummockVersionTransaction::new(
+                &mut versioning.current_version,
+                &mut versioning.hummock_version_deltas,
+                &mut versioning.table_change_log,
+                self.env.notification_manager(),
+                None,
+                &self.metrics,
+                &self.env.opts,
+                &self.version_stat_tx,
+            );
+            let mut new_version_delta = version.new_delta();
+            let split_key = plan.split_key();
+            let split_sst_count = new_version_delta
+                .latest_version()
+                .count_new_ssts_in_group_split(plan.parent_group_id, split_key.clone());
+            let new_sst_start_id = next_sstable_id(&self.env, split_sst_count).await?;
+            let new_compaction_group_id = next_compaction_group_id(&self.env).await?;
+
+            #[expect(deprecated)]
+            new_version_delta.group_deltas.insert(
+                new_compaction_group_id,
+                GroupDeltas {
+                    group_deltas: vec![GroupDelta::GroupConstruct(Box::new(PbGroupConstruct {
+                        group_config: Some(config.clone()),
+                        group_id: new_compaction_group_id,
+                        parent_group_id: plan.parent_group_id,
+                        new_sst_start_id,
+                        table_ids: vec![],
+                        version: CompatibilityVersion::LATEST as _,
+                        split_key: Some(split_key.into()),
+                    }))],
+                },
+            );
+
+            new_version_delta.with_latest_version(|version, new_version_delta| {
+                for &table_id in &table_ids_right {
+                    let info = version
+                        .state_table_info
+                        .info()
+                        .get(&table_id)
+                        .expect("table should exist before normalize split");
+                    assert!(
+                        new_version_delta
+                            .state_table_info_delta
+                            .insert(
+                                table_id,
+                                PbStateTableInfoDelta {
+                                    committed_epoch: info.committed_epoch,
+                                    compaction_group_id: new_compaction_group_id,
+                                }
+                            )
+                            .is_none()
+                    );
+                }
+            });
+            new_version_delta.pre_apply();
+            compaction_groups_txn
+                .create_compaction_groups(new_compaction_group_id, Arc::new(config));
+
+            commit_multi_var!(self.meta_store_ref(), version, compaction_groups_txn)?;
+            versioning.mark_next_time_travel_version_snapshot();
+
+            (
+                table_ids_right,
+                plan.boundary_table_id,
+                new_compaction_group_id,
+            )
+        };
+
+        self.cancel_expired_normalize_split_tasks(plan.parent_group_id)
+            .await?;
+        self.try_update_write_limits(&[plan.parent_group_id, new_compaction_group_id])
+            .await;
+        self.metrics
+            .split_compaction_group_count
+            .with_label_values(&[&plan.parent_group_id.to_string()])
+            .inc();
+        tracing::info!(
+            "normalize split success: parent_group={} boundary_table_id={} moved_tables={:?} new_group_id={}",
+            plan.parent_group_id,
+            boundary_table_id,
+            table_ids_right,
+            new_compaction_group_id
+        );
+
+        Ok(true)
+    }
+
+    async fn cancel_expired_normalize_split_tasks(
+        &self,
+        parent_group_id: CompactionGroupId,
+    ) -> Result<()> {
+        let mut canceled_tasks = vec![];
+        let compaction_guard = self.compaction.write().await;
+        let mut versioning_guard = self.versioning.write().await;
+        let versioning = versioning_guard.deref_mut();
+        let compact_task_assignments =
+            compaction_guard.get_compact_task_assignments_by_group_id(parent_group_id);
+        let levels = versioning
+            .current_version
+            .get_compaction_group_levels(parent_group_id);
+        compact_task_assignments
+            .into_iter()
+            .for_each(|task_assignment| {
+                let task = &task_assignment.compact_task;
+                if is_compaction_task_expired(
+                    task.compaction_group_version_id,
+                    levels.compaction_group_version_id,
+                ) {
+                    canceled_tasks.push(ReportTask {
+                        task_id: task.task_id,
+                        task_status: TaskStatus::ManualCanceled,
+                        table_stats_change: HashMap::default(),
+                        sorted_output_ssts: vec![],
+                        object_timestamps: HashMap::default(),
+                    });
+                }
+            });
+        canceled_tasks.sort_by_key(|task| task.task_id);
+        canceled_tasks.dedup_by_key(|task| task.task_id);
+
+        if !canceled_tasks.is_empty() {
+            self.report_compact_tasks_impl(canceled_tasks, compaction_guard, versioning_guard)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Normalize overlapping adjacent compaction groups by split only.
+    ///
+    /// The algorithm repeatedly scans adjacent groups by `min(table_id)` and if
+    /// `max(left) >= min(right)`, it splits `left` at the first table id `>= min(right)`.
+    /// Each step is planned from a read snapshot, then revalidated and applied with a short write
+    /// transaction.
+    pub async fn normalize_overlapping_compaction_groups(&self) -> Result<usize> {
+        self.normalize_overlapping_compaction_groups_with_limit(usize::MAX)
+            .await
+    }
+
+    pub async fn normalize_overlapping_compaction_groups_with_limit(
+        &self,
+        max_splits: usize,
+    ) -> Result<usize> {
+        let mut split_count = 0usize;
+        while split_count < max_splits {
+            let Some(plan) = self.build_normalize_plan().await else {
+                break;
+            };
+
+            if !self.apply_normalize_plan(&plan).await? {
+                tracing::debug!(
+                    parent_group_id = %plan.parent_group_id,
+                    boundary_table_id = %plan.boundary_table_id,
+                    "normalize plan became stale before apply"
+                );
+                break;
+            }
+            split_count += 1;
+        }
+
+        Ok(split_count)
+    }
+
     /// Split the compaction group if the group is too large or contains high throughput tables.
     pub async fn try_split_compaction_group(
         &self,
@@ -758,9 +1205,9 @@ impl HummockManager {
     pub async fn try_move_high_throughput_table_to_dedicated_cg(
         &self,
         table_write_throughput_statistic_manager: &TableWriteThroughputStatisticManager,
-        table_id: u32,
+        table_id: TableId,
         _table_size: &u64,
-        parent_group_id: u64,
+        parent_group_id: CompactionGroupId,
     ) {
         let mut table_throughput = table_write_throughput_statistic_manager
             .get_table_throughput_descending(
@@ -828,7 +1275,11 @@ impl HummockManager {
                 // split if the accumulated size is greater than half of the group size
                 // avoid split a small table to dedicated compaction group and trigger multiple merge
                 assert!(table_ids.is_sorted());
-                if accumulated_size * 2 > group_max_size {
+                let remaining_size = group.group_size.saturating_sub(accumulated_size);
+                if accumulated_size > group_max_size / 2
+                    && remaining_size > 0
+                    && table_ids.len() < group.table_statistic.len()
+                {
                     let ret = self
                         .move_state_tables_to_dedicated_compaction_group(
                             group.group_id,
@@ -869,7 +1320,7 @@ impl HummockManager {
         table_write_throughput_statistic_manager: &TableWriteThroughputStatisticManager,
         group: &CompactionGroupStatistic,
         next_group: &CompactionGroupStatistic,
-        created_tables: &HashSet<u32>,
+        created_tables: &HashSet<TableId>,
     ) -> Result<()> {
         GroupMergeValidator::validate_group_merge(
             group,
@@ -881,10 +1332,11 @@ impl HummockManager {
         )
         .await?;
 
-        match self
+        let result = self
             .merge_compaction_group(group.group_id, next_group.group_id)
-            .await
-        {
+            .await;
+
+        match &result {
             Ok(()) => {
                 tracing::info!(
                     "merge group-{} to group-{}",
@@ -903,11 +1355,11 @@ impl HummockManager {
                     "failed to merge group-{} group-{}",
                     next_group.group_id,
                     group.group_id,
-                )
+                );
             }
         }
 
-        Ok(())
+        result
     }
 }
 
@@ -915,6 +1367,29 @@ impl HummockManager {
 struct GroupMergeValidator {}
 
 impl GroupMergeValidator {
+    /// Check if two groups have compatible compaction configs for merging.
+    /// Ignores `split_weight_by_vnode` since it's per-table and will be reset after merge.
+    fn is_merge_compatible_by_semantics(
+        group: &CompactionGroupStatistic,
+        next_group: &CompactionGroupStatistic,
+    ) -> bool {
+        let (mut left, mut right) = (
+            group
+                .compaction_group_config
+                .compaction_config
+                .as_ref()
+                .clone(),
+            next_group
+                .compaction_group_config
+                .compaction_config
+                .as_ref()
+                .clone(),
+        );
+        left.split_weight_by_vnode = 0;
+        right.split_weight_by_vnode = 0;
+        left == right
+    }
+
     /// Check if the table is high write throughput with the given threshold and ratio.
     pub fn is_table_high_write_throughput(
         table_throughput: impl Iterator<Item = &TableWriteThroughputStatistic>,
@@ -987,7 +1462,7 @@ impl GroupMergeValidator {
 
     fn check_is_creating_compaction_group(
         group: &CompactionGroupStatistic,
-        created_tables: &HashSet<u32>,
+        created_tables: &HashSet<TableId>,
     ) -> bool {
         group
             .table_statistic
@@ -998,16 +1473,16 @@ impl GroupMergeValidator {
     async fn validate_group_merge(
         group: &CompactionGroupStatistic,
         next_group: &CompactionGroupStatistic,
-        created_tables: &HashSet<u32>,
+        created_tables: &HashSet<TableId>,
         table_write_throughput_statistic_manager: &TableWriteThroughputStatisticManager,
         opts: &Arc<MetaOpts>,
         versioning: &MonitoredRwLock<Versioning>,
     ) -> Result<()> {
         // TODO: remove this check after refactor group id
-        if (group.group_id == StaticCompactionGroupId::StateDefault as u64
-            && next_group.group_id == StaticCompactionGroupId::MaterializedView as u64)
-            || (group.group_id == StaticCompactionGroupId::MaterializedView as u64
-                && next_group.group_id == StaticCompactionGroupId::StateDefault as u64)
+        if (group.group_id == StaticCompactionGroupId::StateDefault
+            && next_group.group_id == StaticCompactionGroupId::MaterializedView)
+            || (group.group_id == StaticCompactionGroupId::MaterializedView
+                && next_group.group_id == StaticCompactionGroupId::StateDefault)
         {
             return Err(Error::CompactionGroup(format!(
                 "group-{} and group-{} are both StaticCompactionGroupId",
@@ -1020,6 +1495,27 @@ impl GroupMergeValidator {
                 "group-{} or group-{} is empty",
                 group.group_id, next_group.group_id
             )));
+        }
+
+        // Check non-overlapping table ids early to avoid acquiring heavyweight write locks
+        // in merge_compaction_group_impl only to fail at the overlap check.
+        // Sort both sides and ensure table_ids_1 has the smaller first element,
+        // then reject if table_ids_1's last element >= table_ids_2's first element (overlap).
+        {
+            let mut table_ids_1: Vec<TableId> = group.table_statistic.keys().cloned().collect_vec();
+            let mut table_ids_2: Vec<TableId> =
+                next_group.table_statistic.keys().cloned().collect_vec();
+            table_ids_1.sort();
+            table_ids_2.sort();
+            if table_ids_1.first().unwrap() > table_ids_2.first().unwrap() {
+                std::mem::swap(&mut table_ids_1, &mut table_ids_2);
+            }
+            if table_ids_1.last().unwrap() >= table_ids_2.first().unwrap() {
+                return Err(Error::CompactionGroup(format!(
+                    "group-{} and group-{} have overlapping table id ranges, not mergeable",
+                    group.group_id, next_group.group_id
+                )));
+            }
         }
 
         if group
@@ -1039,10 +1535,33 @@ impl GroupMergeValidator {
             )));
         }
 
+        // Keep merge compatibility as a feature, but ignore split_weight_by_vnode, because it is
+        // only used for per-table split behavior and will be reset after merge.
+        if !Self::is_merge_compatible_by_semantics(group, next_group) {
+            let left_config = group.compaction_group_config.compaction_config.as_ref();
+            let right_config = next_group
+                .compaction_group_config
+                .compaction_config
+                .as_ref();
+
+            tracing::warn!(
+                group_id = %group.group_id,
+                next_group_id = %next_group.group_id,
+                left_config = ?left_config,
+                right_config = ?right_config,
+                "compaction config semantic mismatch detected while merging compaction groups"
+            );
+
+            return Err(Error::CompactionGroup(format!(
+                "Cannot merge group {} and next_group {} with different compaction config (split_weight_by_vnode is excluded from comparison). left_config: {:?}, right_config: {:?}",
+                group.group_id, next_group.group_id, left_config, right_config
+            )));
+        }
+
         // do not merge the compaction group which is creating
         if Self::check_is_creating_compaction_group(group, created_tables) {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge creating group {} next_group {}",
+                "Cannot merge creating group {} next_group {}",
                 group.group_id, next_group.group_id
             )));
         }
@@ -1054,7 +1573,7 @@ impl GroupMergeValidator {
             opts,
         ) {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge high throughput group {} next_group {}",
+                "Cannot merge high throughput group {} next_group {}",
                 group.group_id, next_group.group_id
             )));
         }
@@ -1064,7 +1583,7 @@ impl GroupMergeValidator {
 
         if (group.group_size + next_group.group_size) > size_limit {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge huge group {} group_size {} next_group {} next_group_size {} size_limit {}",
+                "Cannot merge huge group {} group_size {} next_group {} next_group_size {} size_limit {}",
                 group.group_id,
                 group.group_size,
                 next_group.group_id,
@@ -1075,7 +1594,7 @@ impl GroupMergeValidator {
 
         if Self::check_is_creating_compaction_group(next_group, created_tables) {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge creating group {} next group {}",
+                "Cannot merge creating group {} next group {}",
                 group.group_id, next_group.group_id
             )));
         }
@@ -1086,7 +1605,7 @@ impl GroupMergeValidator {
             opts,
         ) {
             return Err(Error::CompactionGroup(format!(
-                "Not Merge high throughput group {} next group {}",
+                "Cannot merge high throughput group {} next group {}",
                 group.group_id, next_group.group_id
             )));
         }
@@ -1097,14 +1616,14 @@ impl GroupMergeValidator {
             let levels = &versioning_guard.current_version.levels;
             if !levels.contains_key(&group.group_id) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge group {} not exist",
+                    "Cannot merge group {} not exist",
                     group.group_id
                 )));
             }
 
             if !levels.contains_key(&next_group.group_id) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge next group {} not exist",
+                    "Cannot merge next group {} not exist",
                     next_group.group_id
                 )));
             }
@@ -1124,7 +1643,7 @@ impl GroupMergeValidator {
 
             if group_state.is_write_stop() || group_state.is_emergency() {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge write limit group {} next group {}",
+                    "Cannot merge write limit group {} next group {}",
                     group.group_id, next_group.group_id
                 )));
             }
@@ -1139,7 +1658,7 @@ impl GroupMergeValidator {
 
             if next_group_state.is_write_stop() || next_group_state.is_emergency() {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge write limit next group {} group {}",
+                    "Cannot merge write limit next group {} group {}",
                     next_group.group_id, group.group_id
                 )));
             }
@@ -1147,26 +1666,31 @@ impl GroupMergeValidator {
             // check whether the group is in the write stop state after merge
             let l0_sub_level_count_after_merge =
                 group_levels.l0.sub_levels.len() + next_group_levels.l0.sub_levels.len();
-            if GroupStateValidator::write_stop_l0_file_count(
+            if GroupStateValidator::write_stop_sub_level_count(
                 (l0_sub_level_count_after_merge as f64
                     * opts.compaction_group_merge_dimension_threshold) as usize,
                 group.compaction_group_config.compaction_config().deref(),
             ) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge write limit group {} next group {}, will trigger write stop after merge",
+                    "Cannot merge write limit group {} next group {}, will trigger write stop after merge",
                     group.group_id, next_group.group_id
                 )));
             }
 
-            let l0_file_count_after_merge =
-                group_levels.l0.sub_levels.len() + next_group_levels.l0.sub_levels.len();
+            let l0_file_count_after_merge = group_levels
+                .l0
+                .sub_levels
+                .iter()
+                .chain(next_group_levels.l0.sub_levels.iter())
+                .map(|level| level.table_infos.len())
+                .sum::<usize>();
             if GroupStateValidator::write_stop_l0_file_count(
                 (l0_file_count_after_merge as f64 * opts.compaction_group_merge_dimension_threshold)
                     as usize,
                 group.compaction_group_config.compaction_config().deref(),
             ) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge write limit next group {} group {}, will trigger write stop after merge",
+                    "Cannot merge write limit next group {} group {}, will trigger write stop after merge",
                     next_group.group_id, group.group_id
                 )));
             }
@@ -1180,19 +1704,19 @@ impl GroupMergeValidator {
                 group.compaction_group_config.compaction_config().deref(),
             ) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge write limit next group {} group {}, will trigger write stop after merge",
+                    "Cannot merge write limit next group {} group {}, will trigger write stop after merge",
                     next_group.group_id, group.group_id
                 )));
             }
 
             // check whether the group is in the emergency state after merge
             if GroupStateValidator::emergency_l0_file_count(
-                (l0_sub_level_count_after_merge as f64
-                    * opts.compaction_group_merge_dimension_threshold) as usize,
+                (l0_file_count_after_merge as f64 * opts.compaction_group_merge_dimension_threshold)
+                    as usize,
                 group.compaction_group_config.compaction_config().deref(),
             ) {
                 return Err(Error::CompactionGroup(format!(
-                    "Not Merge emergency group {} next group {}, will trigger emergency after merge",
+                    "Cannot merge emergency group {} next group {}, will trigger emergency after merge",
                     group.group_id, next_group.group_id
                 )));
             }

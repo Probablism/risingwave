@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,11 +25,12 @@ use super::{
     BatchHashAgg, BatchSimpleAgg, ColPrunable, ExprRewritable, Logical, LogicalPlanRef as PlanRef,
     PlanBase, PlanTreeNodeUnary, PredicatePushdown, StreamHashAgg, StreamPlanRef, StreamProject,
     StreamShare, StreamSimpleAgg, StreamStatelessSimpleAgg, ToBatch, ToStream,
+    try_enforce_locality_requirement,
 };
 use crate::error::{ErrorCode, Result, RwError};
 use crate::expr::{
     AggCall, Expr, ExprImpl, ExprRewriter, ExprType, ExprVisitor, FunctionCall, InputRef, Literal,
-    OrderBy, WindowFunction,
+    OrderBy, OrderByExpr, WindowFunction,
 };
 use crate::optimizer::plan_node::expr_visitable::ExprVisitable;
 use crate::optimizer::plan_node::generic::GenericPlanNode;
@@ -83,7 +84,7 @@ impl LogicalAgg {
             approx_percentile_col_mapping,
             approx_percentile,
             core,
-        ) = self.prepare_approx_percentile(stream_input.clone())?;
+        ) = self.prepare_approx_percentile(stream_input)?;
 
         if core.agg_calls.is_empty() {
             if let Some(approx_percentile) = approx_percentile {
@@ -103,7 +104,7 @@ impl LogicalAgg {
                 agg_call.partial_to_total_agg_call(partial_output_idx)
             })
             .collect_vec();
-        let local_agg = StreamStatelessSimpleAgg::new(core);
+        let local_agg = StreamStatelessSimpleAgg::new(core)?;
         let exchange =
             RequiredDist::single().streaming_enforce_if_not_satisfies(local_agg.into())?;
 
@@ -111,7 +112,7 @@ impl LogicalAgg {
         let global_agg = new_stream_simple_agg(
             Agg::new(total_agg_calls, IndexSet::empty(), exchange),
             must_output_per_barrier,
-        );
+        )?;
 
         // ====== Merge approx percentile and normal aggs
         Self::add_row_merge_if_needed(
@@ -156,9 +157,9 @@ impl LogicalAgg {
         local_group_key.insert(vnode_col_idx);
         let n_local_group_key = local_group_key.len();
         let local_agg = new_stream_hash_agg(
-            Agg::new(core.agg_calls.to_vec(), local_group_key, project.into()),
+            Agg::new(core.agg_calls.clone(), local_group_key, project.into()),
             Some(vnode_col_idx),
-        );
+        )?;
         // Global group key excludes vnode.
         let local_agg_group_key_cardinality = local_agg.group_key().len();
         let local_group_key_without_vnode =
@@ -187,7 +188,7 @@ impl LogicalAgg {
                     exchange,
                 ),
                 must_output_per_barrier,
-            );
+            )?;
             global_agg.into()
         } else {
             // the `RowMergeExec` has not supported keyed merge
@@ -210,7 +211,7 @@ impl LogicalAgg {
                     exchange,
                 ),
                 None,
-            );
+            )?;
             global_agg.into()
         };
         Self::add_row_merge_if_needed(
@@ -224,7 +225,7 @@ impl LogicalAgg {
     fn gen_single_plan(&self, stream_input: StreamPlanRef) -> Result<StreamPlanRef> {
         let input = RequiredDist::single().streaming_enforce_if_not_satisfies(stream_input)?;
         let core = self.core.clone_with_input(input);
-        Ok(new_stream_simple_agg(core, false).into())
+        Ok(new_stream_simple_agg(core, false)?.into())
     }
 
     fn gen_shuffle_plan(&self, stream_input: StreamPlanRef) -> Result<StreamPlanRef> {
@@ -232,7 +233,7 @@ impl LogicalAgg {
             RequiredDist::shard_by_key(stream_input.schema().len(), &self.group_key().to_vec())
                 .streaming_enforce_if_not_satisfies(stream_input)?;
         let core = self.core.clone_with_input(input);
-        Ok(new_stream_hash_agg(core, None).into())
+        Ok(new_stream_hash_agg(core, None)?.into())
     }
 
     /// Generates distributed stream plan.
@@ -348,7 +349,7 @@ impl LogicalAgg {
             || approx_percentile_agg_calls.len() >= 2;
         let input = if needs_row_merge {
             // If there's row merge, we need to share the input.
-            StreamShare::new_from_input(stream_input.clone()).into()
+            StreamShare::new_from_input(stream_input).into()
         } else {
             stream_input
         };
@@ -432,7 +433,7 @@ impl LogicalAgg {
         approx_percentile_agg_call: &PlanAggCall,
     ) -> Result<StreamPlanRef> {
         let local_approx_percentile =
-            StreamLocalApproxPercentile::new(input, approx_percentile_agg_call);
+            StreamLocalApproxPercentile::new(input, approx_percentile_agg_call)?;
         let exchange = RequiredDist::single()
             .streaming_enforce_if_not_satisfies(local_approx_percentile.into())?;
         let global_approx_percentile =
@@ -474,8 +475,7 @@ impl LogicalAgg {
                 plan,
                 ColIndexMapping::identity_or_none(current_size, new_size),
                 ColIndexMapping::new(vec![Some(current_size)], new_size),
-            )
-            .expect("failed to build row merge");
+            )?;
             acc = row_merge.into();
         }
         Ok(Some(acc))
@@ -624,6 +624,7 @@ impl LogicalAggBuilder {
             // Rewrite avg to cast(sum as avg_return_type) / count.
             AggType::Builtin(PbAggKind::Avg) => {
                 assert_eq!(agg_call.args.len(), 1);
+                let return_type = agg_call.return_type();
 
                 let sum = ExprImpl::from(push_agg_call(AggCall::new(
                     PbAggKind::Sum.into(),
@@ -641,10 +642,21 @@ impl LogicalAggBuilder {
                     agg_call.distinct,
                     agg_call.order_by.clone(),
                     agg_call.filter.clone(),
-                    agg_call.direct_args.clone(),
+                    agg_call.direct_args,
                 )?)?);
 
-                Ok(FunctionCall::new(ExprType::Divide, Vec::from([sum, count]))?.into())
+                let target = ExprImpl::from(FunctionCall::new(
+                    ExprType::Divide,
+                    Vec::from([sum, count.clone()]),
+                )?);
+                let null = ExprImpl::from(Literal::new(None, return_type));
+                let zero = ExprImpl::literal_int(0);
+                let case_cond =
+                    ExprImpl::from(FunctionCall::new(ExprType::Equal, vec![count, zero])?);
+                Ok(ExprImpl::from(FunctionCall::new(
+                    ExprType::Case,
+                    vec![case_cond, null, target],
+                )?))
             }
             // We compute `var_samp` as
             // (sum(sq) - sum * sum / count) / (count - 1)
@@ -660,7 +672,7 @@ impl LogicalAggBuilder {
                 | PbAggKind::VarPop
                 | PbAggKind::VarSamp),
             ) => {
-                let arg = agg_call.args().iter().exactly_one().unwrap();
+                let arg = Itertools::exactly_one(agg_call.args().iter()).unwrap();
                 let squared_arg = ExprImpl::from(FunctionCall::new(
                     ExprType::Multiply,
                     vec![arg.clone(), arg.clone()],
@@ -782,6 +794,61 @@ impl LogicalAggBuilder {
                     };
                     Ok(push_agg_call(new_agg_call)?.into())
                 }
+            }
+            AggType::Builtin(PbAggKind::ArgMin | PbAggKind::ArgMax) => {
+                let mut agg_call = agg_call;
+
+                let comparison_arg_type = agg_call.args[1].return_type();
+                match comparison_arg_type {
+                    DataType::Struct(_)
+                    | DataType::List(_)
+                    | DataType::Map(_)
+                    | DataType::Vector(_)
+                    | DataType::Jsonb => {
+                        bail!(format!(
+                            "{} does not support struct, array, map, vector, jsonb for comparison argument, got {}",
+                            agg_call.agg_type.to_string(),
+                            comparison_arg_type
+                        ));
+                    }
+                    _ => {}
+                }
+
+                let not_null_exprs: Vec<ExprImpl> = agg_call
+                    .args
+                    .iter()
+                    .map(|arg| -> Result<ExprImpl> {
+                        Ok(FunctionCall::new(ExprType::IsNotNull, vec![arg.clone()])?.into())
+                    })
+                    .try_collect()?;
+
+                let comparison_expr = agg_call.args[1].clone();
+                let mut order_exprs = vec![OrderByExpr {
+                    expr: comparison_expr,
+                    order_type: if agg_call.agg_type == AggType::Builtin(PbAggKind::ArgMin) {
+                        OrderType::ascending()
+                    } else {
+                        OrderType::descending()
+                    },
+                }];
+
+                order_exprs.extend(agg_call.order_by.sort_exprs);
+
+                let order_by = OrderBy::new(order_exprs);
+
+                let filter = agg_call.filter.clone().and(Condition {
+                    conjunctions: not_null_exprs,
+                });
+
+                agg_call.args.truncate(1);
+
+                let new_agg_call = AggCall {
+                    agg_type: AggType::Builtin(PbAggKind::FirstValue),
+                    order_by,
+                    filter,
+                    ..agg_call
+                };
+                Ok(push_agg_call(new_agg_call)?.into())
             }
             _ => Ok(push_agg_call(agg_call)?.into()),
         }
@@ -1138,7 +1205,7 @@ impl PlanTreeNodeUnary<Logical> for LogicalAgg {
     }
 
     fn clone_with_input(&self, input: PlanRef) -> Self {
-        Agg::new(self.agg_calls().to_vec(), self.group_key().clone(), input)
+        Agg::new(self.agg_calls().clone(), self.group_key().clone(), input)
             .with_grouping_sets(self.grouping_sets().clone())
             .with_enable_two_phase(self.core().enable_two_phase)
             .into()
@@ -1344,12 +1411,15 @@ fn find_or_append_row_count(mut logical: Agg<StreamPlanRef>) -> (Agg<StreamPlanR
 fn new_stream_simple_agg(
     core: Agg<StreamPlanRef>,
     must_output_per_barrier: bool,
-) -> StreamSimpleAgg {
+) -> Result<StreamSimpleAgg> {
     let (logical, row_count_idx) = find_or_append_row_count(core);
     StreamSimpleAgg::new(logical, row_count_idx, must_output_per_barrier)
 }
 
-fn new_stream_hash_agg(core: Agg<StreamPlanRef>, vnode_col_idx: Option<usize>) -> StreamHashAgg {
+fn new_stream_hash_agg(
+    core: Agg<StreamPlanRef>,
+    vnode_col_idx: Option<usize>,
+) -> Result<StreamHashAgg> {
     let (logical, row_count_idx) = find_or_append_row_count(core);
     StreamHashAgg::new(logical, vnode_col_idx, row_count_idx)
 }
@@ -1358,30 +1428,22 @@ impl ToStream for LogicalAgg {
     fn to_stream(&self, ctx: &mut ToStreamContext) -> Result<StreamPlanRef> {
         use super::stream::prelude::*;
 
-        for agg_call in self.agg_calls() {
-            if matches!(agg_call.agg_type, agg_types::unimplemented_in_stream!()) {
-                bail_not_implemented!("{} aggregation in materialized view", agg_call.agg_type);
-            }
-        }
         let eowc = ctx.emit_on_window_close();
-        let stream_input = self.input().to_stream(ctx)?;
+        let input = self.input();
+
+        let stream_input = input.to_stream(ctx)?;
 
         // Use Dedup operator, if possible.
         if stream_input.append_only() && self.agg_calls().is_empty() && !self.group_key().is_empty()
         {
-            let input = if self.group_key().len() != self.input().schema().len() {
-                let cols = &self.group_key().to_vec();
-                LogicalProject::with_mapping(
-                    self.input(),
-                    ColIndexMapping::with_remaining_columns(cols, self.input().schema().len()),
-                )
-                .into()
-            } else {
-                self.input()
-            };
+            let group_key = self.group_key().to_vec();
             let input_schema_len = input.schema().len();
-            let logical_dedup = LogicalDedup::new(input, (0..input_schema_len).collect());
-            return logical_dedup.to_stream(ctx);
+            let dedup: PlanRef = LogicalDedup::new(input, group_key.clone()).into();
+            let project = LogicalProject::with_mapping(
+                dedup,
+                ColIndexMapping::with_remaining_columns(&group_key, input_schema_len),
+            );
+            return project.to_stream(ctx);
         }
 
         if self.agg_calls().iter().any(|call| {
@@ -1451,24 +1513,50 @@ impl ToStream for LogicalAgg {
         } else {
             // a `count(*)` is appended, should project the output
             assert_eq!(self.agg_calls().len() + 1, n_final_agg_calls);
-            Ok(StreamProject::new(generic::Project::with_out_col_idx(
+
+            let mut project = StreamProject::new(generic::Project::with_out_col_idx(
                 plan,
                 0..self.schema().len(),
-            ))
+            ));
             // If there's no agg call, then `count(*)` will be the only column in the output besides keys.
             // Since it'll be pruned immediately in `StreamProject`, the update records are likely to be
             // no-op. So we set the hint to instruct the executor to eliminate them.
             // See https://github.com/risingwavelabs/risingwave/issues/17030.
-            .with_noop_update_hint(self.agg_calls().is_empty())
-            .into())
+            if self.agg_calls().is_empty() {
+                project = project.with_noop_update_hint(true);
+            }
+            Ok(project.into())
         }
+    }
+
+    fn try_better_locality(&self, columns: &[usize]) -> Option<PlanRef> {
+        if columns.is_empty() {
+            return None;
+        }
+
+        // Check if the given columns are a prefix of group keys.
+        let group_key = self.group_key().to_vec();
+        if columns.len() > group_key.len() || columns != &group_key[..columns.len()] {
+            return None;
+        }
+
+        // Return the same plan directly without calling `try_better_locality` on input.
+        // Because in `logical_rewrite_for_stream`, we will enforce the locality requirement on the group keys anyway.
+        // If we call `try_better_locality` on input, it would miss the chance to utilize the locality of the current agg,
+        // since the agg's input doesn't have the locality yet at that moment.
+        Some(self.clone_with_input(self.input()).into())
     }
 
     fn logical_rewrite_for_stream(
         &self,
         ctx: &mut RewriteStreamContext,
     ) -> Result<(PlanRef, ColIndexMapping)> {
-        let (input, input_col_change) = self.input().logical_rewrite_for_stream(ctx)?;
+        let logical_input = if self.group_key().is_empty() {
+            self.input()
+        } else {
+            try_enforce_locality_requirement(self.input(), &self.group_key().to_vec())
+        };
+        let (input, input_col_change) = logical_input.logical_rewrite_for_stream(ctx)?;
         let (agg, out_col_change) = self.rewrite_with_input(input, input_col_change);
         let (map, _) = out_col_change.into_parts();
         let out_col_change = ColIndexMapping::new(map, agg.schema().len());
@@ -1488,7 +1576,7 @@ mod tests {
     #[tokio::test]
     async fn test_create() {
         let ty = DataType::Int32;
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
             Field::with_name(ty.clone(), "v2"),
@@ -1498,7 +1586,7 @@ mod tests {
         let input = PlanRef::from(values);
         let input_ref_1 = InputRef::new(0, ty.clone());
         let input_ref_2 = InputRef::new(1, ty.clone());
-        let input_ref_3 = InputRef::new(2, ty.clone());
+        let input_ref_3 = InputRef::new(2, ty);
 
         let gen_internal_value = |select_exprs: Vec<ExprImpl>,
                                   group_exprs|
@@ -1512,7 +1600,7 @@ mod tests {
             .unwrap();
 
             let logical_agg = plan.as_logical_agg().unwrap();
-            let agg_calls = logical_agg.agg_calls().to_vec();
+            let agg_calls = logical_agg.agg_calls().clone();
             let group_key = logical_agg.group_key().clone();
 
             (exprs, agg_calls, group_key)
@@ -1640,14 +1728,14 @@ mod tests {
     /// Agg(min(input_ref(2))) group by (input_ref(1))
     ///   TableScan(v1, v2, v3)
     /// ```
-    async fn generate_agg_call(ty: DataType, fields: Vec<Field>) -> LogicalAgg {
-        let ctx = OptimizerContext::mock().await;
+    fn generate_agg_call(ty: DataType, fields: Vec<Field>) -> LogicalAgg {
+        let ctx = OptimizerContext::mock();
 
         let values = LogicalValues::new(vec![], Schema { fields }, ctx);
         let agg_call = PlanAggCall {
             agg_type: PbAggKind::Min.into(),
             return_type: ty.clone(),
-            inputs: vec![InputRef::new(2, ty.clone())],
+            inputs: vec![InputRef::new(2, ty)],
             distinct: false,
             order_by: vec![],
             filter: Condition::true_cond(),
@@ -1674,7 +1762,7 @@ mod tests {
             Field::with_name(ty.clone(), "v2"),
             Field::with_name(ty.clone(), "v3"),
         ];
-        let agg: PlanRef = generate_agg_call(ty.clone(), fields.clone()).await.into();
+        let agg: PlanRef = generate_agg_call(ty.clone(), fields.clone()).into();
         // Perform the prune
         let required_cols = vec![0, 1];
         let plan = agg.prune_col(&required_cols, &mut ColumnPruningContext::new(agg.clone()));
@@ -1713,7 +1801,7 @@ mod tests {
             Field::with_name(ty.clone(), "v2"),
             Field::with_name(ty.clone(), "v3"),
         ];
-        let agg: PlanRef = generate_agg_call(ty.clone(), fields.clone()).await.into();
+        let agg: PlanRef = generate_agg_call(ty.clone(), fields.clone()).into();
         // Perform the prune
         let required_cols = vec![1, 0];
         let plan = agg.prune_col(&required_cols, &mut ColumnPruningContext::new(agg.clone()));
@@ -1750,7 +1838,7 @@ mod tests {
     ///     TableScan(v2, v3)
     /// ```
     async fn test_prune_group_key() {
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let ty = DataType::Int32;
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
@@ -1813,7 +1901,7 @@ mod tests {
     /// ```
     async fn test_prune_agg() {
         let ty = DataType::Int32;
-        let ctx = OptimizerContext::mock().await;
+        let ctx = OptimizerContext::mock();
         let fields: Vec<Field> = vec![
             Field::with_name(ty.clone(), "v1"),
             Field::with_name(ty.clone(), "v2"),

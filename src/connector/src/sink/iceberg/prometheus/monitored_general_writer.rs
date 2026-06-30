@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use iceberg::Result;
-use iceberg::spec::DataFile;
-use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::spec::{DataFile, PartitionKey};
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder, PositionDeleteInput};
 use risingwave_common::array::arrow::arrow_array_iceberg::RecordBatch;
 use risingwave_common::metrics::{LabelGuardedHistogram, LabelGuardedIntCounter};
 
 #[derive(Clone)]
 pub struct MonitoredGeneralWriterBuilder<B: IcebergWriterBuilder> {
-    inner: B,
+    inner: Arc<B>,
     write_qps: LabelGuardedIntCounter,
     write_latency: LabelGuardedHistogram,
 }
@@ -32,7 +34,7 @@ impl<B: IcebergWriterBuilder> MonitoredGeneralWriterBuilder<B> {
         write_latency: LabelGuardedHistogram,
     ) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             write_qps,
             write_latency,
         }
@@ -43,12 +45,15 @@ impl<B: IcebergWriterBuilder> MonitoredGeneralWriterBuilder<B> {
 impl<B: IcebergWriterBuilder> IcebergWriterBuilder for MonitoredGeneralWriterBuilder<B> {
     type R = MonitoredGeneralWriter<B::R>;
 
-    async fn build(self) -> Result<MonitoredGeneralWriter<B::R>> {
-        let inner = self.inner.build().await?;
+    async fn build(
+        &self,
+        partition_key: Option<PartitionKey>,
+    ) -> Result<MonitoredGeneralWriter<B::R>> {
+        let inner = self.inner.build(partition_key).await?;
         Ok(MonitoredGeneralWriter {
             inner,
-            write_qps: self.write_qps,
-            write_latency: self.write_latency,
+            write_qps: self.write_qps.clone(),
+            write_latency: self.write_latency.clone(),
         })
     }
 }
@@ -65,6 +70,15 @@ impl<F: IcebergWriter> IcebergWriter for MonitoredGeneralWriter<F> {
         self.write_qps.inc();
         let _timer = self.write_latency.start_timer();
         self.inner.write(record).await
+    }
+
+    async fn write_with_position(
+        &mut self,
+        record: RecordBatch,
+    ) -> Result<Vec<PositionDeleteInput>> {
+        self.write_qps.inc();
+        let _timer = self.write_latency.start_timer();
+        self.inner.write_with_position(record).await
     }
 
     async fn close(&mut self) -> Result<Vec<DataFile>> {

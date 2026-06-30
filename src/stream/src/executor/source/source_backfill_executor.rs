@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2024 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +21,8 @@ use either::Either;
 use futures::stream::{PollNext, select_with_strategy};
 use itertools::Itertools;
 use risingwave_common::bitmap::BitmapBuilder;
-use risingwave_common::catalog::{ColumnId, TableId};
+use risingwave_common::catalog::ColumnId;
+use risingwave_common::id::SourceId;
 use risingwave_common::metrics::{GLOBAL_ERROR_METRICS, LabelGuardedIntCounter};
 use risingwave_common::system_param::local_manager::SystemParamsReaderRef;
 use risingwave_common::system_param::reader::SystemParamsRead;
@@ -29,17 +30,18 @@ use risingwave_common::types::JsonbVal;
 use risingwave_common::util::epoch::EpochPair;
 use risingwave_connector::source::reader::desc::{SourceDesc, SourceDescBuilder};
 use risingwave_connector::source::{
-    BackfillInfo, BoxSourceChunkStream, SourceContext, SourceCtrlOpts, SplitId, SplitImpl,
-    SplitMetaData,
+    BackfillInfo, BoxSourceReaderEventStream, SourceContext, SourceCtrlOpts, SourceReaderEvent,
+    SplitId, SplitImpl, SplitMetaData,
 };
 use risingwave_hummock_sdk::HummockReadEpoch;
+use risingwave_pb::common::ThrottleType;
 use risingwave_storage::store::TryWaitEpochOptions;
 use serde::{Deserialize, Serialize};
 use thiserror_ext::AsReport;
 
 use super::executor_core::StreamSourceCore;
 use super::source_backfill_state_table::BackfillStateTableHandler;
-use super::{apply_rate_limit, get_split_offset_col_idx};
+use super::{apply_rate_limit_to_source_reader_event, get_split_offset_col_idx};
 use crate::common::rate_limit::limited_chunk_size;
 use crate::executor::UpdateMutation;
 use crate::executor::prelude::*;
@@ -90,7 +92,7 @@ pub struct SourceBackfillExecutorInner<S: StateStore> {
     info: ExecutorInfo,
 
     /// Streaming source for external
-    source_id: TableId,
+    source_id: SourceId,
     source_name: String,
     column_ids: Vec<ColumnId>,
     source_desc_builder: Option<SourceDescBuilder>,
@@ -140,8 +142,7 @@ impl BackfillStage {
 
     fn debug_assert_consistent(&self) {
         if cfg!(debug_assertions) {
-            let all_splits: HashSet<_> =
-                self.splits.iter().map(|split| split.id().clone()).collect();
+            let all_splits: HashSet<_> = self.splits.iter().map(|split| split.id()).collect();
             assert_eq!(
                 self.states.keys().cloned().collect::<HashSet<_>>(),
                 all_splits
@@ -167,7 +168,13 @@ impl BackfillStage {
         Ok(unfinished_splits)
     }
 
-    /// Updates backfill states and `target_offsets` and returns whether the row from upstream `SourceExecutor` is visible.
+    /// Updates backfill states and `target_offsets` from upstream `SourceExecutor` chunks, and
+    /// returns whether the row is visible.
+    ///
+    /// Note that the online catch-up logic intentionally relies on the upstream chunk stream
+    /// carrying split/offset columns. We do not reconcile live upstream progress from source state
+    /// tables here, because source backfill is designed to advance according to the upstream data
+    /// stream instead of a side channel.
     fn handle_upstream_row(&mut self, split_id: &str, offset: &str) -> bool {
         let mut vis = false;
         let state = self.states.get_mut(split_id).unwrap();
@@ -254,6 +261,37 @@ impl BackfillStage {
             }
         }
     }
+
+    /// Updates backfill state with split progress emitted by the backfill reader when there are no
+    /// corresponding visible rows.
+    ///
+    /// This is needed for connectors such as Kafka under `read_committed`, where the reader can
+    /// reach a later offset because of EOF/control records without yielding a data chunk. This
+    /// supplements `handle_backfill_row`, but does not replace the upstream-chunk-based progress
+    /// tracking in `handle_upstream_row`.
+    fn handle_backfill_progress(&mut self, split_id: &str, offset: &str) {
+        let Some(state) = self.states.get_mut(split_id) else {
+            return;
+        };
+        let state_inner = &mut state.state;
+        match state_inner {
+            BackfillState::Backfilling(_old_offset) => {
+                if let Some(target_offset) = &state.target_offset
+                    && compare_kafka_offset(offset, target_offset).is_ge()
+                {
+                    *state_inner = BackfillState::SourceCachingUp(offset.to_owned());
+                } else {
+                    *state_inner = BackfillState::Backfilling(Some(offset.to_owned()));
+                }
+            }
+            BackfillState::SourceCachingUp(backfill_offset) => {
+                if compare_kafka_offset(backfill_offset, offset).is_lt() {
+                    *backfill_offset = offset.to_owned();
+                }
+            }
+            BackfillState::Finished => {}
+        }
+    }
 }
 
 impl<S: StateStore> SourceBackfillExecutorInner<S> {
@@ -268,11 +306,18 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         rate_limit_rps: Option<u32>,
         progress: CreateMviewProgressReporter,
     ) -> Self {
+        let StreamSourceCore {
+            source_id,
+            source_name,
+            column_ids,
+            source_desc_builder,
+            ..
+        } = stream_source_core;
         let source_split_change_count = metrics
             .source_split_change_count
             .with_guarded_label_values(&[
-                &stream_source_core.source_id.to_string(),
-                &stream_source_core.source_name,
+                &source_id.to_string(),
+                &source_name,
                 &actor_ctx.id.to_string(),
                 &actor_ctx.fragment_id.to_string(),
             ]);
@@ -280,10 +325,10 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         Self {
             actor_ctx,
             info,
-            source_id: stream_source_core.source_id,
-            source_name: stream_source_core.source_name,
-            column_ids: stream_source_core.column_ids,
-            source_desc_builder: stream_source_core.source_desc_builder,
+            source_id,
+            source_name,
+            column_ids,
+            source_desc_builder,
             backfill_state_store,
             metrics,
             source_split_change_count,
@@ -297,7 +342,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         &self,
         source_desc: &SourceDesc,
         splits: Vec<SplitImpl>,
-    ) -> StreamExecutorResult<(BoxSourceChunkStream, HashMap<SplitId, BackfillInfo>)> {
+    ) -> StreamExecutorResult<(BoxSourceReaderEventStream, HashMap<SplitId, BackfillInfo>)> {
         let column_ids = source_desc
             .columns
             .iter()
@@ -329,7 +374,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
             .await
             .map_err(StreamExecutorError::connector_error)?;
         Ok((
-            apply_rate_limit(stream, self.rate_limit_rps).boxed(),
+            apply_rate_limit_to_source_reader_event(stream, self.rate_limit_rps).boxed(),
             res.backfill_info,
         ))
     }
@@ -359,7 +404,9 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         let mut source_desc = source_desc_builder
             .build()
             .map_err(StreamExecutorError::connector_error)?;
-        let (Some(split_idx), Some(offset_idx)) = get_split_offset_col_idx(&source_desc.columns)
+
+        // source backfill only applies to kafka, so we don't need to get pulsar's `message_id_data_idx`.
+        let (Some(split_idx), Some(offset_idx), _) = get_split_offset_col_idx(&source_desc.columns)
         else {
             unreachable!("Partition and offset columns must be set.");
         };
@@ -470,7 +517,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
             .state_store()
             .state_store()
             .clone();
-        let table_id = self.backfill_state_store.state_store().table_id().into();
+        let table_id = self.backfill_state_store.state_store().table_id();
         let mut state_table_initialized = false;
         {
             let source_backfill_row_count = self
@@ -497,7 +544,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                     Either::Left(msg) => {
                         let Ok(msg) = msg else {
                             let e = msg.unwrap_err();
-                            tracing::warn!(
+                            tracing::error!(
                                 error = ?e.as_report(),
                                 source_id = %self.source_id,
                                 "stream source reader error",
@@ -505,7 +552,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                             GLOBAL_ERROR_METRICS.user_source_error.report([
                                 "SourceReaderError".to_owned(),
                                 self.source_id.to_string(),
-                                self.source_name.to_owned(),
+                                self.source_name.clone(),
                                 self.actor_ctx.fragment_id.to_string(),
                             ]);
 
@@ -531,7 +578,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                     resume_reader!();
                                 }
 
-                                let mut maybe_muatation = None;
+                                let mut maybe_mutation = None;
                                 if let Some(ref mutation) = barrier.mutation.as_deref() {
                                     match mutation {
                                         Mutation::Pause => {
@@ -557,7 +604,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                                 actor_splits = ?actor_splits,
                                                 "source change split received"
                                             );
-                                            maybe_muatation = actor_splits
+                                            maybe_mutation = actor_splits
                                                 .get(&self.actor_ctx.id)
                                                 .cloned()
                                                 .map(|target_splits| {
@@ -570,7 +617,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                         Mutation::Update(UpdateMutation {
                                             actor_splits, ..
                                         }) => {
-                                            maybe_muatation = actor_splits
+                                            maybe_mutation = actor_splits
                                                 .get(&self.actor_ctx.id)
                                                 .cloned()
                                                 .map(|target_splits| {
@@ -580,29 +627,30 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                                     }
                                                 });
                                         }
-                                        Mutation::ConnectorPropsChange(maybe_mutation) => {
+                                        Mutation::ConnectorPropsChange(props_change) => {
                                             if let Some(props_plaintext) =
-                                                maybe_mutation.get(&self.source_id.table_id())
+                                                props_change.get(&self.source_id.as_raw_id())
                                             {
                                                 source_desc
                                                     .update_reader(props_plaintext.clone())?;
 
-                                                maybe_muatation = Some(
+                                                maybe_mutation = Some(
                                                     ApplyMutationAfterBarrier::ConnectorPropsChange,
                                                 );
                                             }
                                         }
-                                        Mutation::Throttle(actor_to_apply) => {
-                                            if let Some(new_rate_limit) =
-                                                actor_to_apply.get(&self.actor_ctx.id)
-                                                && *new_rate_limit != self.rate_limit_rps
+                                        Mutation::Throttle(fragment_to_apply) => {
+                                            if let Some(entry) =
+                                                fragment_to_apply.get(&self.actor_ctx.fragment_id)
+                                                && entry.throttle_type() == ThrottleType::Backfill
+                                                && entry.rate_limit != self.rate_limit_rps
                                             {
                                                 tracing::info!(
                                                     "updating rate limit from {:?} to {:?}",
                                                     self.rate_limit_rps,
-                                                    *new_rate_limit
+                                                    entry.rate_limit
                                                 );
-                                                self.rate_limit_rps = *new_rate_limit;
+                                                self.rate_limit_rps = entry.rate_limit;
                                                 // rebuild reader
                                                 let (reader, _backfill_info) = self
                                                     .build_stream_source_reader(
@@ -626,7 +674,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                     this: &SourceBackfillExecutorInner<impl StateStore>,
                                     backfill_stage: &BackfillStage,
                                     source_desc: &SourceDesc,
-                                ) -> StreamExecutorResult<BoxSourceChunkStream>
+                                ) -> StreamExecutorResult<BoxSourceReaderEventStream>
                                 {
                                     // rebuild backfill_stream
                                     // Note: we don't put this part in a method, due to some complex lifetime issues.
@@ -673,7 +721,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                     // yield barrier after reporting progress
                                     yield Message::Barrier(barrier);
 
-                                    if let Some(to_apply_mutation) = maybe_muatation {
+                                    if let Some(to_apply_mutation) = maybe_mutation {
                                         self.apply_split_change_after_yield_barrier(
                                             barrier_epoch,
                                             &mut backfill_stage,
@@ -719,7 +767,7 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                                     // yield barrier after reporting progress
                                     yield Message::Barrier(barrier);
 
-                                    if let Some(to_apply_mutation) = maybe_muatation
+                                    if let Some(to_apply_mutation) = maybe_mutation
                                         && self
                                             .apply_split_change_after_yield_barrier(
                                                 barrier_epoch,
@@ -768,7 +816,36 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
                     }
                     // backfill
                     Either::Right(msg) => {
-                        let chunk = msg?;
+                        let chunk = match msg? {
+                            SourceReaderEvent::DataChunk(chunk) => chunk,
+                            SourceReaderEvent::SplitProgress(split_progress) => {
+                                // `SplitProgress` is consumed only from the backfill reader side.
+                                // The upstream side of source backfill still advances based on
+                                // normal chunks with split/offset columns.
+                                for (split_id, offset) in split_progress {
+                                    let previous_state =
+                                        backfill_stage.states.get(&split_id).cloned();
+                                    backfill_stage
+                                        .handle_backfill_progress(split_id.as_ref(), &offset);
+                                    let updated_state =
+                                        backfill_stage.states.get(&split_id).cloned();
+                                    if previous_state != updated_state {
+                                        tracing::info!(
+                                            actor_id = %self.actor_ctx.id,
+                                            fragment_id = %self.actor_ctx.fragment_id,
+                                            source_id = %self.source_id,
+                                            source_name = self.source_name,
+                                            split_id = %split_id,
+                                            applied_offset = %offset,
+                                            previous_state = ?previous_state,
+                                            updated_state = ?updated_state,
+                                            "source backfill executor applied split progress offset"
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        };
 
                         if last_barrier_time.elapsed().as_millis() > max_wait_barrier_time_ms {
                             // Pause to let barrier catch up via backpressure of snapshot stream.
@@ -1058,10 +1135,8 @@ impl<S: StateStore> SourceBackfillExecutorInner<S> {
         states: &mut BackfillStates,
         should_trim_state: bool,
     ) -> StreamExecutorResult<()> {
-        let target_splits: HashSet<SplitId> = target_splits
-            .into_iter()
-            .map(|split| (split.id()))
-            .collect();
+        let target_splits: HashSet<SplitId> =
+            target_splits.into_iter().map(|split| split.id()).collect();
 
         let mut split_changed = false;
         let mut newly_added_splits = vec![];
@@ -1174,7 +1249,7 @@ impl<S: StateStore> Debug for SourceBackfillExecutorInner<S> {
         f.debug_struct("SourceBackfillExecutor")
             .field("source_id", &self.source_id)
             .field("column_ids", &self.column_ids)
-            .field("pk_indices", &self.info.pk_indices)
+            .field("stream_key", &self.info.stream_key)
             .finish()
     }
 }

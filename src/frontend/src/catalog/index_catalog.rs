@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,28 +18,23 @@ use std::sync::Arc;
 
 use educe::Educe;
 use itertools::Itertools;
-use risingwave_common::catalog::{Field, IndexId, Schema};
+use risingwave_common::catalog::{ColumnDesc, CreateType, Field, IndexId, Schema};
+use risingwave_common::session_config::SessionConfig;
 use risingwave_common::util::epoch::Epoch;
 use risingwave_common::util::sort_util::ColumnOrder;
-use risingwave_pb::catalog::{PbIndex, PbIndexColumnProperties, PbStreamJobStatus};
+use risingwave_pb::catalog::{
+    PbCreateType, PbIndex, PbIndexColumnProperties, PbVectorIndexInfo, vector_index_info,
+};
 
-use crate::catalog::{DatabaseId, OwnedByUserCatalog, SchemaId, TableCatalog};
-use crate::expr::{Expr, ExprDisplay, ExprImpl, ExprRewriter as _, FunctionCall};
+use crate::catalog::table_catalog::TableType;
+use crate::catalog::{OwnedByUserCatalog, TableCatalog};
+use crate::expr::{ExprDisplay, ExprImpl, ExprRewriter as _, FunctionCall};
 use crate::user::UserId;
 
 #[derive(Clone, Debug, Educe)]
 #[educe(PartialEq, Eq, Hash)]
-pub struct IndexCatalog {
-    pub id: IndexId,
-
+pub struct TableIndex {
     pub name: String,
-
-    /// Only `InputRef` and `FuncCall` type index is supported Now.
-    /// The index of `InputRef` is the column index of the primary table.
-    /// The `index_item` size is equal to the index table columns size
-    /// The input args of `FuncCall` is also the column index of the primary table.
-    pub index_item: Vec<ExprImpl>,
-
     /// The properties of the index columns.
     /// <https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-INFO-INDEX-COLUMN-PROPS>
     pub index_column_properties: Vec<PbIndexColumnProperties>,
@@ -62,6 +57,60 @@ pub struct IndexCatalog {
     pub function_mapping: HashMap<FunctionCall, usize>,
 
     pub index_columns_len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Educe)]
+#[educe(Hash)]
+pub struct VectorIndex {
+    pub index_table: Arc<TableCatalog>,
+    pub vector_expr: ExprImpl,
+    #[educe(Hash(ignore))]
+    pub primary_to_included_info_column_mapping: HashMap<usize, usize>,
+    pub primary_key_idx_in_info_columns: Vec<usize>,
+    pub included_info_columns: Vec<usize>,
+    pub vector_index_info: PbVectorIndexInfo,
+}
+
+impl VectorIndex {
+    pub fn info_column_desc(&self) -> Vec<ColumnDesc> {
+        self.index_table.columns[1..=self.included_info_columns.len()]
+            .iter()
+            .map(|col| col.column_desc.clone())
+            .collect()
+    }
+
+    pub fn resolve_hnsw_ef_search(&self, config: &SessionConfig) -> Option<usize> {
+        match self.vector_index_info.config.as_ref().unwrap() {
+            vector_index_info::Config::Flat(_) => None,
+            vector_index_info::Config::HnswFlat(_) => Some(config.batch_hnsw_ef_search()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum IndexType {
+    Table(Arc<TableIndex>),
+    Vector(Arc<VectorIndex>),
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct IndexCatalog {
+    pub id: IndexId,
+
+    pub name: String,
+
+    /// Only `InputRef` and `FuncCall` type index is supported Now.
+    /// The index of `InputRef` is the column index of the primary table.
+    /// The `index_item` size is equal to the index table columns size
+    /// The input args of `FuncCall` is also the column index of the primary table.
+    pub index_item: Vec<ExprImpl>,
+
+    pub index_type: IndexType,
+
+    pub primary_table: Arc<TableCatalog>,
+
+    /// Indicate whether to create index in background or foreground.
+    pub create_type: CreateType,
 
     pub created_at_epoch: Option<Epoch>,
 
@@ -75,8 +124,8 @@ pub struct IndexCatalog {
 impl IndexCatalog {
     pub fn build_from(
         index_prost: &PbIndex,
-        index_table: &TableCatalog,
-        primary_table: &TableCatalog,
+        index_table: &Arc<TableCatalog>,
+        primary_table: &Arc<TableCatalog>,
     ) -> Self {
         let index_item: Vec<ExprImpl> = index_prost
             .index_item
@@ -85,51 +134,101 @@ impl IndexCatalog {
             .map(|expr| item_rewriter::CompositeCastEliminator.rewrite_expr(expr))
             .collect();
 
-        let primary_to_secondary_mapping: BTreeMap<usize, usize> = index_item
-            .iter()
-            .enumerate()
-            .filter_map(|(i, expr)| match expr {
-                ExprImpl::InputRef(input_ref) => Some((input_ref.index, i)),
-                ExprImpl::FunctionCall(_) => None,
-                _ => unreachable!(),
-            })
-            .collect();
+        let create_type = index_prost
+            .get_create_type()
+            .unwrap_or(PbCreateType::Foreground);
 
-        let secondary_to_primary_mapping = BTreeMap::from_iter(
-            primary_to_secondary_mapping
-                .clone()
-                .into_iter()
-                .map(|(x, y)| (y, x)),
-        );
+        let index_type = match index_table.table_type {
+            TableType::Index => {
+                let primary_to_secondary_mapping: BTreeMap<usize, usize> = index_item
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, expr)| match expr {
+                        ExprImpl::InputRef(input_ref) => Some((input_ref.index, i)),
+                        ExprImpl::FunctionCall(_) => None,
+                        _ => unreachable!(),
+                    })
+                    .collect();
 
-        let function_mapping: HashMap<FunctionCall, usize> = index_item
-            .iter()
-            .enumerate()
-            .filter_map(|(i, expr)| match expr {
-                ExprImpl::InputRef(_) => None,
-                ExprImpl::FunctionCall(func) => Some((func.deref().clone(), i)),
-                _ => unreachable!(),
-            })
-            .collect();
+                let secondary_to_primary_mapping = BTreeMap::from_iter(
+                    primary_to_secondary_mapping
+                        .clone()
+                        .into_iter()
+                        .map(|(x, y)| (y, x)),
+                );
+
+                let function_mapping: HashMap<FunctionCall, usize> = index_item
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, expr)| match expr {
+                        ExprImpl::InputRef(_) => None,
+                        ExprImpl::FunctionCall(func) => Some((func.deref().clone(), i)),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                IndexType::Table(Arc::new(TableIndex {
+                    name: index_prost.name.clone(),
+                    index_column_properties: index_prost.index_column_properties.clone(),
+                    index_columns_len: index_prost.index_columns_len,
+                    index_table: index_table.clone(),
+                    primary_table: primary_table.clone(),
+                    primary_to_secondary_mapping,
+                    secondary_to_primary_mapping,
+                    function_mapping,
+                }))
+            }
+            TableType::VectorIndex => {
+                assert_eq!(index_prost.index_columns_len, 1);
+                let included_info_columns = index_item[1..].iter().map(|item| {
+                    let ExprImpl::InputRef(input) = item else {
+                        panic!("vector index included columns must be from direct input column, but got: {:?}", item);
+                    };
+                    input.index
+                }).collect_vec();
+                let primary_to_included_info_column_mapping: HashMap<_, _> = included_info_columns
+                    .iter()
+                    .enumerate()
+                    .map(|(included_info_column_idx, primary_column_idx)| {
+                        (*primary_column_idx, included_info_column_idx)
+                    })
+                    .collect();
+                let primary_key_idx_in_info_columns = primary_table
+                    .pk()
+                    .iter()
+                    .map(|order| primary_to_included_info_column_mapping[&order.column_index])
+                    .collect();
+                IndexType::Vector(Arc::new(VectorIndex {
+                    index_table: index_table.clone(),
+                    vector_expr: index_item[0].clone(),
+                    primary_to_included_info_column_mapping,
+                    primary_key_idx_in_info_columns,
+                    included_info_columns,
+                    vector_index_info: index_table
+                        .vector_index_info
+                        .expect("should exist for vector index"),
+                }))
+            }
+            TableType::Table | TableType::MaterializedView | TableType::Internal => {
+                unreachable!()
+            }
+        };
 
         IndexCatalog {
-            id: index_prost.id.into(),
+            id: index_prost.id,
             name: index_prost.name.clone(),
             index_item,
-            index_column_properties: index_prost.index_column_properties.clone(),
-            index_table: Arc::new(index_table.clone()),
-            primary_table: Arc::new(primary_table.clone()),
-            primary_to_secondary_mapping,
-            secondary_to_primary_mapping,
-            function_mapping,
-            index_columns_len: index_prost.index_columns_len,
+            index_type,
+            primary_table: primary_table.clone(),
             created_at_epoch: index_prost.created_at_epoch.map(Epoch::from),
             initialized_at_epoch: index_prost.initialized_at_epoch.map(Epoch::from),
             created_at_cluster_version: index_prost.created_at_cluster_version.clone(),
             initialized_at_cluster_version: index_prost.initialized_at_cluster_version.clone(),
+            create_type: CreateType::from_proto(create_type),
         }
     }
+}
 
+impl TableIndex {
     pub fn primary_table_pk_ref_to_index_table(&self) -> Vec<ColumnOrder> {
         let mapping = self.primary_to_secondary_mapping();
 
@@ -169,42 +268,37 @@ impl IndexCatalog {
     pub fn function_mapping(&self) -> &HashMap<FunctionCall, usize> {
         &self.function_mapping
     }
+}
 
-    pub fn to_prost(&self, schema_id: SchemaId, database_id: DatabaseId) -> PbIndex {
-        PbIndex {
-            id: self.id.index_id,
-            schema_id,
-            database_id,
-            name: self.name.clone(),
-            owner: self.index_table.owner,
-            index_table_id: self.index_table.id.table_id,
-            primary_table_id: self.primary_table.id.table_id,
-            index_item: self
-                .index_item
-                .iter()
-                .map(|expr| expr.to_expr_proto())
-                .collect_vec(),
-            index_column_properties: self.index_column_properties.clone(),
-            index_columns_len: self.index_columns_len,
-            initialized_at_epoch: self.initialized_at_epoch.map(|e| e.0),
-            created_at_epoch: self.created_at_epoch.map(|e| e.0),
-            stream_job_status: PbStreamJobStatus::Creating.into(),
-            initialized_at_cluster_version: self.initialized_at_cluster_version.clone(),
-            created_at_cluster_version: self.created_at_cluster_version.clone(),
+impl IndexCatalog {
+    pub fn index_table(&self) -> &Arc<TableCatalog> {
+        match &self.index_type {
+            IndexType::Table(index) => &index.index_table,
+            IndexType::Vector(index) => &index.index_table,
         }
     }
 
     /// Get the column properties of the index column.
     pub fn get_column_properties(&self, column_idx: usize) -> Option<PbIndexColumnProperties> {
-        self.index_column_properties.get(column_idx).cloned()
+        match &self.index_type {
+            IndexType::Table(index) => index.index_column_properties.get(column_idx).cloned(),
+            IndexType::Vector { .. } => {
+                if column_idx == 0 {
+                    // return with the default value defined in [https://www.postgresql.org/docs/current/sql-createindex.html]
+                    Some(PbIndexColumnProperties {
+                        is_desc: false,
+                        nulls_first: false,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn get_column_def(&self, column_idx: usize) -> Option<String> {
-        if let Some(col) = self.index_table.columns.get(column_idx) {
-            if col.is_hidden {
-                return None;
-            }
-        } else {
+        let col = self.index_table().columns.get(column_idx)?;
+        if col.is_hidden {
             return None;
         }
         let expr_display = ExprDisplay {
@@ -224,7 +318,7 @@ impl IndexCatalog {
     }
 
     pub fn display(&self) -> IndexDisplay {
-        let index_table = self.index_table.clone();
+        let index_table = self.index_table().clone();
         let index_columns_with_ordering = index_table
             .pk
             .iter()
@@ -262,6 +356,10 @@ impl IndexCatalog {
             distributed_by_columns,
         }
     }
+
+    pub fn is_created(&self) -> bool {
+        self.index_table().is_created()
+    }
 }
 
 pub struct IndexDisplay {
@@ -272,7 +370,7 @@ pub struct IndexDisplay {
 
 impl OwnedByUserCatalog for IndexCatalog {
     fn owner(&self) -> UserId {
-        self.index_table.owner
+        self.index_table().owner
     }
 }
 

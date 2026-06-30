@@ -1,4 +1,4 @@
-// Copyright 2025 RisingWave Labs
+// Copyright 2022 RisingWave Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -130,9 +130,11 @@ impl BlockIterator {
         }
         self.prev_until_key(key);
     }
-}
 
-impl BlockIterator {
+    pub(crate) fn finish_block(&mut self) {
+        self.invalidate();
+    }
+
     /// Invalidates current state after reaching a invalid state.
     fn invalidate(&mut self) {
         self.offset = self.block.len();
